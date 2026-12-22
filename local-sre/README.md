@@ -49,7 +49,7 @@ of their listed apps (HTTP 403), so use the paid `thinkingmachines/inkling` if y
 | `k8s/holmes-readonly-rbac.yaml` | Read-only Kubernetes identity (no Secrets) for the production stack |
 | `FLEET_PLAN.md` | Fleet SRE design (control plane + one node agent per server) and build phases |
 | `FLEET_FEATURES.md` | Fleet SRE features, responsibilities of each part, and status (draft) |
-| `../holmes_node/` | Fleet node agent: non-root discovery, detection and evidence capture (`python3 -m holmes_node`) |
+| `../holmes_node/` | Fleet node agent: non-root discovery, detection, evidence capture and the SSH endpoint for the control plane (`python3 -m holmes_node`; install with `sh holmes_node/install.sh`) |
 
 Edits to `config.yaml` or `toolsets/` take effect on `docker compose restart agent` from the repo root (they are mounted).
 UI or agent code changes need `docker compose up -d --build`.

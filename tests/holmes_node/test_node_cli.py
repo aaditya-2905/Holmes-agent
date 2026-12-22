@@ -1,6 +1,8 @@
+import base64
 import io
 import json
 import os
+import struct
 import time
 
 from holmes_node import cli
@@ -111,3 +113,21 @@ def test_unknown_app_is_a_clear_error(capsys, monkeypatch):
     monkeypatch.setattr(cli, "Discovery", lambda: type("D", (), {"inventory": staticmethod(_inv_simple)})())
     assert cli.main(["inventory", "nope"]) == 1
     assert "no app matches 'nope'" in capsys.readouterr().err
+
+
+def test_authorize_command(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    blob = base64.b64encode(struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + b"k" * 32).decode()
+    key = f"ssh-ed25519 {blob} me@laptop"
+    assert cli.main(["authorize", "--launcher", "/opt/x/holmes-node", "--from", "10.0.0.5", key]) == 0
+    assert "can only run 'holmes-node serve'" in capsys.readouterr().out
+    line = (tmp_path / ".ssh" / "authorized_keys").read_text()
+    assert line.startswith('restrict,command="/opt/x/holmes-node serve",from="10.0.0.5" ssh-ed25519 ')
+    assert cli.main(["authorize"]) == 0
+    assert "from 10.0.0.5" in capsys.readouterr().out
+    assert cli.main(["authorize", "not a key", "--launcher", "/x/holmes-node"]) == 1
+    assert cli.main(["authorize", "--remove", "all"]) == 0
+    assert "Removed 1" in capsys.readouterr().out
+    out = io.StringIO()
+    out.write(cli.control_plane_line(str(tmp_path / "state"), time.time()))
+    assert "not connected yet" in out.getvalue()

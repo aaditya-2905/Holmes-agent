@@ -2,6 +2,7 @@ import json
 import os
 import struct
 import subprocess
+import threading
 
 import pytest
 
@@ -590,3 +591,17 @@ def test_container_log_overflow_skips_ahead(monkeypatch):
     monkeypatch.setattr(logwatch.ContainerApi, "get_raw", too_big)
     assert reader.read_new("/x.sock", CID, 200.0) == []
     assert reader._since[CID] == 200.0
+
+
+def test_watcher_applies_reloaded_config(watcher):
+    _step(watcher)
+    assert "docker:api" in watcher.apps
+    stop = threading.Event()
+    reloads = iter([Config.from_dict({"apps": {"docker:api": {"ignore": True}}})])
+
+    def reload():
+        stop.set()  # one cycle is enough
+        return next(reloads, None)
+
+    watcher.run(stop, reload=reload)
+    assert "docker:api" not in watcher.apps

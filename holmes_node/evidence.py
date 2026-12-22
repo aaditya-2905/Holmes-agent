@@ -25,6 +25,7 @@ from holmes_node.rules import Signal
 
 MAX_FILE_BYTES = 512 * 1024
 LOG_LINES = 300
+AFTER_LINES = 5000
 BEFORE_MINUTES = 30
 
 
@@ -143,26 +144,34 @@ class EvidenceCollector:
         return written
 
     def _log(self, kind: str, ref: str, since: Optional[float]) -> str:
-        since_arg = ["--since", f"@{int(since)}"] if since else ["-n", str(LOG_LINES)]
-        if kind == "journal":
-            return _journalctl(ref.split() + since_arg)
-        if kind in ("file", "glob"):
-            paths = sorted(glob.glob(ref)) if kind == "glob" else [ref]
-            paths = [p for p in paths if is_path_allowed(p)]
-            paths.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
-            return "".join(f"## {p}\n{_tail_file(p)}" for p in paths[:3])
-        if kind == "container":
-            runtime, _, rest = ref.partition(":")
-            sock, _, cid = rest.rpartition(":")
-            query = f"&since={int(since)}" if since else f"&tail={LOG_LINES}"
-            try:
-                raw = ContainerApi(sock).get_raw(
-                    f"/containers/{quote(cid, safe='')}/logs?stdout=1&stderr=1&timestamps=1{query}", MAX_FILE_BYTES * 2
-                )
-            except ApiError as e:
-                return f"[{e}]\n"
-            return "\n".join(demux_docker_stream(raw)) + "\n"
-        return ""
+        # "after" logs: everything since the trigger (the file cap still applies)
+        return read_log(kind, ref, since, AFTER_LINES if since else LOG_LINES)
+
+
+def read_log(kind: str, ref: str, since: Optional[float] = None, lines: int = LOG_LINES) -> str:
+    """Recent lines of one discovered log source (raw; callers redact). With ``since`` (unix
+    time): the lines after it, at most ``lines``; files have no timestamps, so they give the tail."""
+    lines_arg = ["-n", str(lines)]
+    since_arg = ["--since", f"@{int(since)}"] if since else []
+    if kind == "journal":
+        return _journalctl(ref.split() + since_arg + lines_arg)
+    if kind in ("file", "glob"):
+        paths = sorted(glob.glob(ref)) if kind == "glob" else [ref]
+        paths = [p for p in paths if is_path_allowed(p)]
+        paths.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+        return "".join(f"## {p}\n{_tail_file(p, lines)}" for p in paths[:3])
+    if kind == "container":
+        runtime, _, rest = ref.partition(":")
+        sock, _, cid = rest.rpartition(":")
+        query = (f"&since={int(since)}" if since else "") + f"&tail={lines}"
+        try:
+            raw = ContainerApi(sock).get_raw(
+                f"/containers/{quote(cid, safe='')}/logs?stdout=1&stderr=1&timestamps=1{query}", MAX_FILE_BYTES * 2
+            )
+        except ApiError as e:
+            return f"[{e}]\n"
+        return "\n".join(demux_docker_stream(raw)) + "\n"
+    return ""
 
 
 def _safe(s: str) -> str:

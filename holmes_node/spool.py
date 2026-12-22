@@ -88,6 +88,20 @@ class Spool:
         out.sort(key=lambda d: d["seq"])
         return out[:limit]
 
+    def oldest_seq(self) -> Optional[int]:
+        """The first seq still kept; a reader whose cursor is older has missed some signals."""
+        for path in (self.signals_path + ".1", self.signals_path):
+            try:
+                with open(path) as f:
+                    for line in f:
+                        try:
+                            return int(json.loads(line)["seq"])
+                        except (ValueError, KeyError, TypeError):
+                            continue
+            except OSError:
+                continue
+        return None
+
     def evidence_dir(self, signal_id: str, create: bool = False) -> Optional[str]:
         if not signal_id or "/" in signal_id or signal_id.startswith("."):
             return None

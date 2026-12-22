@@ -91,9 +91,9 @@ A Podman container started by a systemd unit is merged into that unit's app.
 |---|---|---|
 | **1a** | `holmes_node` package (stdlib only, Python ≥ 3.8): host info, app discovery from cgroups + systemd + Docker/Podman APIs, dynamic log-source discovery, capability report, local path policy, `holmes-node inventory` CLI | **done**: `python3 -m holmes_node inventory [APP]`, tests in `tests/holmes_node/` |
 | **1b** | Sampler + rules engine (host memory/CPU/PSI/disk, per-app memory/CPU/OOM, unit failed, container died/restarting, error-rate in logs) → signals + evidence spool | **done**: `python3 -m holmes_node` (overview), `watch`, `signals` |
-| **1c** | `holmes-node serve` JSON-RPC over stdio: `hello`, `inventory`, `signals.since(cursor)`, `evidence.get`, `logs.tail`, `tool.run` (allow-listed), `config.set` (policy-checked) | next |
-| **1d** | Install script (non-root: user service + linger, or system unit with `User=`), `authorized_keys` line generator | |
-| **2a** | Control plane: server registry and enrollment (host key pinning), SSH puller using the OpenSSH client, SQLite store, evidence storage | |
+| **1c** | `holmes-node serve` JSON-RPC over stdio: `hello`, `inventory`, `signals.since(cursor)`, `evidence.list`/`evidence.get`, `logs.tail`, `tools.list`/`tool.run` (15 allow-listed read-only tools), `config.get`/`config.set` (policy-checked; servers can lock it with `"remote_changes": false`); every call written to `audit.log` | **done**: tested over a real sshd with the locked-down key |
+| **1d** | Install script (non-root: user service + linger, or system unit with `User=`), `authorized_keys` line generator | **done**: `sh holmes_node/install.sh --key …`, `holmes-node authorize` |
+| **2a** | Control plane: server registry and enrollment (host key pinning), SSH puller using the OpenSSH client, SQLite store, evidence storage | next |
 | **2b** | Incident engine: fingerprinting, dedupe, correlation window, lifecycle (open → investigating → investigated → acknowledged → resolved, reopen), "server unreachable" incidents | |
 | **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | |
 | **3** | UI: Fleet (servers, apps, capabilities), Incidents (list, filters, detail with evidence/timeline/chat), per-app pages, log-source overrides | |

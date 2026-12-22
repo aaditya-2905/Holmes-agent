@@ -101,11 +101,14 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Feature | Status |
 |---|---|
 | Control plane pulls over SSH; no new ports, no hub, works across networks | 📋 |
-| SSH key locked to the agent only (`restrict,command=…`): no shell, no forwarding | 📋 |
-| Optional SSH certificate authority (`cert-authority`), no root needed on the server | 📋 |
+| SSH key locked to the agent only (`restrict,command=…`): no shell, no forwarding; optional `from=` address limit | ✅ |
+| Optional SSH certificate authority (`cert-authority`), no root needed on the server | ✅ server side · 📋 signing |
 | Server host keys pinned when a server is added | 📋 |
-| Each server enforces its own read-only command allow-list and file path policy | ✅ path policy · 📋 commands |
-| Non-root install: user service with linger, or a system unit with `User=` | 📋 |
+| Each server enforces its own read-only command allow-list and file path policy | ✅ |
+| The control plane names apps, log sources, evidence and tools by id; it never sends a path to read or a command to run | ✅ |
+| Every request from the control plane recorded on the server (`audit.log`) | ✅ |
+| Config changes from the control plane are validated; a server can refuse them (`"remote_changes": false`) | ✅ |
+| Non-root install, upgrade and uninstall in one script: user service with linger, or a system unit with `User=` | ✅ |
 
 ### 6. Incidents (control plane)
 

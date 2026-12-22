@@ -24,14 +24,13 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from holmes_node.cgroups import CgroupReader
-from holmes_node.config import Config
+from holmes_node.config import Config, apply_log_overrides
 from holmes_node.containers import ApiError, ContainerApi, ContainerInfo
 from holmes_node.discovery import Discovery
 from holmes_node.evidence import EvidenceCollector, HistoryBuffer
 from holmes_node.logwatch import LogWatcher
 from holmes_node.metrics import AppSampler, HostSampler
-from holmes_node.models import App, Inventory, LogSource
-from holmes_node.policy import is_log_override_allowed
+from holmes_node.models import App, Inventory
 from holmes_node.rules import (
     Cooldown,
     ErrorBurstDetector,
@@ -120,7 +119,7 @@ class Watcher:
         """Re-discover apps. Returns "resolved" signals for alerts on apps that are gone."""
         inv = self.discovery.inventory()
         for app in inv.apps:
-            self._apply_log_overrides(app)
+            apply_log_overrides(self.config, app)
         old = self.apps
         self.inventory = inv
         self.apps = {a.id: a for a in inv.apps if not self.config.ignored(a.id)}
@@ -151,20 +150,6 @@ class Watcher:
                    f"{subject.name} {why}; closing the alert", now, details={"reason": "subject_gone"})
             for rule in rules
         ]
-
-    def _apply_log_overrides(self, app: App) -> None:
-        override = self.config.logs.get(app.id)
-        if not override:
-            return
-        disabled = set(override.get("disable", []))
-        app.log_sources = [s for s in app.log_sources if s.ref not in disabled]
-        for ref in override.get("add", []):
-            is_glob = any(c in ref for c in "*?[")
-            if not is_log_override_allowed(ref):
-                log.warning("log override %s for %s refused by the local path policy", ref, app.id)
-                continue
-            readable = os.access(os.path.dirname(ref) if is_glob else ref, os.R_OK)
-            app.log_sources.append(LogSource("glob" if is_glob else "file", ref, "override", readable))
 
     def _watched(self) -> List[App]:
         return [a for a in self.apps.values() if a.role == "app"]
@@ -481,11 +466,20 @@ class Watcher:
             json.dump(self.last_cycle, f)
         os.replace(tmp, path)
 
-    def run(self, stop: Optional[threading.Event] = None) -> None:
+    def apply_config(self, config: Config) -> None:
+        """Use a changed config from the next cycle on (log overrides and ignores need a re-scan)."""
+        self.config = config
+        self._inventory_due = True
+
+    def run(self, stop: Optional[threading.Event] = None, reload: Optional[Callable[[], Optional[Config]]] = None) -> None:
         stop = stop or threading.Event()
         self.running = True
         while not stop.is_set():
             started = self.clock()
+            if reload is not None:
+                changed = reload()
+                if changed is not None:
+                    self.apply_config(changed)
             try:
                 self.cycle()
             except Exception:

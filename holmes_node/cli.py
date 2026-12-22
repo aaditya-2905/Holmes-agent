@@ -4,6 +4,8 @@
   holmes-node inventory [APP]    apps on this server (or one app in detail)
   holmes-node watch              start watching (run it as a service; see FLEET_PLAN.md)
   holmes-node signals            what the watcher has detected
+  holmes-node authorize KEY      let the control plane connect (adds its key, locked down)
+  holmes-node serve              what the control plane talks to over SSH (not for people)
 
 Every command prints for people by default; add --json for machines.
 """
@@ -23,9 +25,11 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from holmes_node import __version__
-from holmes_node.config import ConfigError, default_state_dir, load
+from holmes_node.access import AccessError, allowed_keys, authorize, default_command, revoke
+from holmes_node.config import ConfigError, Reloader, default_path, default_state_dir, load
 from holmes_node.discovery import Discovery
 from holmes_node.models import App, Inventory
+from holmes_node.serve import Session, last_contact
 from holmes_node.spool import Spool
 from holmes_node.watcher import Watcher
 
@@ -239,6 +243,21 @@ def print_app(app: App, out=sys.stdout) -> None:
             out.write(f"    {p.pid:>7}  {p.user:<12} {p.cmdline or p.comm}\n")
 
 
+def control_plane_line(state_dir: str, now: float) -> str:
+    keys = allowed_keys()
+    if not keys:
+        return ("  Control plane:  not connected yet\n"
+                "                  allow it with:  holmes-node authorize '<its public key>'\n")
+    kinds = "CA" if all(k.ca for k in keys) else ("key" if len(keys) == 1 else "keys")
+    text = f"  Control plane:  {len(keys)} {kinds} allowed"
+    contact = last_contact(state_dir)
+    if contact:
+        text += f" · last contact {_ago(float(contact.get('ts', 0)), now)} from {contact.get('peer', '?')}"
+    else:
+        text += " · has not connected yet"
+    return text + "\n"
+
+
 def print_overview(state_dir: str, out=sys.stdout) -> int:
     now = time.time()
     out.write(f"holmes-node {__version__} on {os.uname().nodename}\n\n")
@@ -249,13 +268,14 @@ def print_overview(state_dir: str, out=sys.stdout) -> int:
     except (OSError, ValueError):
         pass
     if status is None:
-        out.write("  Watcher:  not started yet\n            start it with:  holmes-node watch\n")
+        out.write("  Watcher:        not started yet\n                  start it with:  holmes-node watch\n")
     else:
         last = "last check " + _ago(float(status.get("ts", 0)), now)
         if _alive(status.get("pid")) and now - float(status.get("ts", 0)) < 3 * 60:
-            out.write(f"  Watcher:  running · {status.get('apps_watched', 0)} apps watched · {last}\n")
+            out.write(f"  Watcher:        running · {status.get('apps_watched', 0)} apps watched · {last}\n")
         else:
-            out.write(f"  Watcher:  NOT RUNNING ({last})\n            start it with:  holmes-node watch\n")
+            out.write(f"  Watcher:        NOT RUNNING ({last})\n                  start it with:  holmes-node watch\n")
+    out.write(control_plane_line(state_dir, now))
     items = Spool(state_dir).since(0, limit=100000) if os.path.isdir(state_dir) else []
     alerts = open_alerts(items)
     out.write("\n")
@@ -311,7 +331,54 @@ def _watch(args: argparse.Namespace) -> int:
     logging.getLogger("holmes_node").info(
         "watching every %.0fs; data in %s; press Ctrl+C to stop", config.sample_interval, args.state_dir
     )
-    watcher.run(stop)
+    watcher.run(stop, reload=Reloader(args.config or default_path()))
+    return 0
+
+
+def _serve(args: argparse.Namespace) -> int:
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    # stdout carries the protocol: keep stray prints off it.
+    wfile = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+    sys.stdout = sys.stderr
+    if sys.stdin.isatty():
+        sys.stderr.write(
+            "holmes-node serve answers the control plane (one JSON-RPC request per line). To try it:\n"
+            '  {"jsonrpc":"2.0","id":1,"method":"hello"}\n'
+        )
+    return Session(args.state_dir).serve(sys.stdin.buffer, wfile)
+
+
+def _authorize(args: argparse.Namespace, out=None) -> int:
+    out = out or sys.stdout
+    try:
+        if args.remove:
+            removed = revoke(args.remove)
+            out.write(f"Removed {removed} control plane key(s).\n" if removed else "No matching control plane key.\n")
+            return 0
+        if not args.key:
+            keys = allowed_keys()
+            if not keys:
+                out.write("No control plane key yet. Add one with:  holmes-node authorize '<its public key>'\n")
+            for k in keys:
+                what = "CA (any key it signs)" if k.ca else "key"
+                out.write(f"  {k.key_type} {k.fingerprint}  {what}" + (f"  from {k.source}" if k.source else "") + "\n")
+            return 0
+        launcher = args.launcher or default_command()
+        if not launcher:
+            sys.stderr.write("holmes-node: install it first (sh install.sh); the key needs the installed command\n")
+            return 1
+        result = authorize(args.key, launcher, ca=args.ca, source=args.source)
+    except AccessError as e:
+        sys.stderr.write(f"holmes-node: {e}\n")
+        return 1
+    except OSError as e:
+        sys.stderr.write(f"holmes-node: cannot update ~/.ssh/authorized_keys: {e}\n")
+        return 1
+    out.write({
+        "added": "Control plane key added. It can only run 'holmes-node serve': no shell, no forwarding.\n",
+        "updated": "Control plane key updated.\n",
+        "unchanged": "Control plane key was already there.\n",
+    }[result])
     return 0
 
 
@@ -342,7 +409,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     sigs.add_argument("--limit", type=int, default=50, help="how many (newest), default 50")
     sigs.add_argument("--json", action="store_true", help="machine-readable output (one per line)")
 
-    for p in (watch, sigs):
+    auth = sub.add_parser("authorize", help="let the control plane connect (no KEY: list allowed keys)")
+    auth.add_argument("key", nargs="?", help="its public key, or the path of its .pub file")
+    auth.add_argument("--ca", action="store_true", help="the key is an SSH CA: trust any key it signs")
+    auth.add_argument("--from", dest="source", help="only from these addresses, e.g. 203.0.113.7")
+    auth.add_argument("--remove", metavar="KEY", help="remove a key ('all' removes every control plane key)")
+    auth.add_argument("--launcher", help=argparse.SUPPRESS)
+
+    srv = sub.add_parser("serve", help="answer the control plane over stdin/stdout (started by sshd)")
+
+    for p in (watch, sigs, srv):
         p.add_argument("--state-dir", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
@@ -375,6 +451,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if args.command == "watch":
         return _watch(args)
+    if args.command == "serve":
+        return _serve(args)
+    if args.command == "authorize":
+        return _authorize(args)
     if args.command == "signals":
         items = Spool(args.state_dir).since(args.since, limit=1000000) if os.path.isdir(args.state_dir) else []
         items = items[-args.limit:]
