@@ -125,6 +125,41 @@ def test_tool_output_is_redacted(protected):
     assert result.data.count("[REDACTED]") == 2
 
 
+def test_passthrough_keeps_listed_credentials_for_tools(protected, monkeypatch):
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-0123456789abcdef")
+    monkeypatch.setenv("HOLMES_PROTECT_SECRETS_PASSTHROUGH", " AWS_SECRET_ACCESS_KEY , ")
+    env = secret_guard.tool_subprocess_env()
+    assert env["AWS_SECRET_ACCESS_KEY"] == "aws-secret-0123456789abcdef"
+    assert "OPENAI_API_KEY" not in env
+    # still redacted if a tool prints it
+    assert secret_guard.redact("k=aws-secret-0123456789abcdef") == "k=[REDACTED]"
+
+
+def test_redact_other_objects_through_str(protected):
+    class Blob:
+        def __str__(self):
+            return f"blob {LLM_KEY}"
+
+    assert secret_guard.redact(Blob()) == "blob [REDACTED]"
+    clean = object()
+    assert secret_guard.redact(clean) is clean
+    assert secret_guard.redact(42) == 42
+
+
+def test_transformers_never_see_secrets(protected, monkeypatch):
+    seen = []
+    tool = YAMLTool(name="leaky", description="test", command=f"echo {LLM_KEY}")
+
+    def spy(result):
+        seen.append(result.data)
+        return result
+
+    monkeypatch.setattr(tool, "_apply_transformers", spy, raising=False)
+    result = tool.invoke({}, _context(tool.name))
+    assert seen and LLM_KEY not in seen[0] and "[REDACTED]" in seen[0]
+    assert LLM_KEY not in result.data
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="prctl is Linux-only")
 def test_undumpable_server_environ_unreadable_to_children():
     """A child running as the same user can't read the non-dumpable parent's environ."""

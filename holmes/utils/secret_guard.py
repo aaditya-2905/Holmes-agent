@@ -55,11 +55,20 @@ def is_sensitive_name(name: str) -> bool:
     return bool(_SENSITIVE_NAME.search(name))
 
 
+def _passthrough() -> FrozenSet[str]:
+    """Credential variables that tools genuinely need (e.g. AWS keys for `aws eks get-token`),
+    from HOLMES_PROTECT_SECRETS_PASSTHROUGH="AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY".
+    They stay in tool environments; their values are still redacted from tool output."""
+    raw = os.environ.get("HOLMES_PROTECT_SECRETS_PASSTHROUGH", "")
+    return frozenset(n.strip() for n in raw.split(",") if n.strip())
+
+
 def tool_subprocess_env() -> Optional[Dict[str, str]]:
     """Environment for tool subprocesses: None (inherit) unless protection is enabled."""
     if not PROTECT_SECRETS:
         return None
-    return {k: v for k, v in os.environ.items() if not is_sensitive_name(k)}
+    keep = _passthrough()
+    return {k: v for k, v in os.environ.items() if k in keep or not is_sensitive_name(k)}
 
 
 def make_process_undumpable() -> bool:
@@ -130,7 +139,11 @@ _cache = _SecretCache()
 
 
 def redact(data: Any) -> Any:
-    """Replace known secret values in tool output (str, or str leaves of dicts/lists)."""
+    """Replace known secret values in tool output.
+
+    Strings and the string leaves of dicts, lists and tuples are scrubbed in place. Any other
+    object is checked through str(); if that contains a secret, the redacted string is
+    returned instead of the object."""
     if not PROTECT_SECRETS or data is None:
         return data
     secrets = _cache.values()
@@ -151,4 +164,9 @@ def _redact(data: Any, secrets: Tuple[str, ...]) -> Any:
         return [_redact(v, secrets) for v in data]
     if isinstance(data, tuple):
         return tuple(_redact(v, secrets) for v in data)
+    if isinstance(data, (int, float, bool)):
+        return data
+    text = str(data)
+    if any(secret in text for secret in secrets):
+        return _redact(text, secrets)
     return data

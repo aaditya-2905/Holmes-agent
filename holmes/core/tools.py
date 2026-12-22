@@ -421,9 +421,13 @@ class Tool(ABC, BaseModel):
         start_time = time.time()
         result = self._invoke(params=params, context=context)
         result.icon_url = self.icon_url
+        # No-op unless HOLMES_PROTECT_SECRETS is set (see holmes/utils/secret_guard.py).
+        # Redact before the transformers: an llm_summarize transformer sends the raw
+        # output to a model, so secrets must already be gone.
+        result.data = redact(result.data)
+        result.error = redact(result.error)
 
         transformed_result = self._apply_transformers(result)
-        # No-op unless HOLMES_PROTECT_SECRETS is set (see holmes/utils/secret_guard.py).
         transformed_result.data = redact(transformed_result.data)
         transformed_result.error = redact(transformed_result.error)
         elapsed = time.time() - start_time

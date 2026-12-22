@@ -166,6 +166,11 @@ provider. With it:
 - the exact values of those variables and of the kubeconfig's tokens and keys are replaced
   with `[REDACTED]` in every tool result.
 
+If a tool genuinely needs one of those variables (for example AWS keys for an EKS kubeconfig
+that runs `aws eks get-token`), list it in `.env`:
+`HOLMES_PROTECT_SECRETS_PASSTHROUGH=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY`. Listed variables
+reach the tools, and their values are still redacted from tool output.
+
 `local_scheduled_jobs` also masks passwords, tokens and `user:pass` pairs in crontab lines.
 
 ## Known limits and residual risks
