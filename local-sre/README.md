@@ -1,6 +1,7 @@
 # Holmes Local SRE
 
-A web UI plus the Holmes agent, both in Docker, that investigates **this machine**:
+A web UI plus the Holmes agent, both in Docker, that investigates **this machine**
+(for servers, see [PRODUCTION.md](PRODUCTION.md)):
 processes, CPU/memory/IO pressure, disks, systemd services, the system journal, the network
 path (interfaces, DNS, gateway, traceroute, TLS, HTTP) and Docker containers. It uses
 read-only tools, and anything outside the allow list needs your approval in the UI.
@@ -42,6 +43,10 @@ of their listed apps (HTTP 403), so use the paid `thinkingmachines/inkling` if y
 | `toolsets/local_machine.yaml` | `local/system`, `local/services`, `local/network`, `local/docker` tools |
 | `ui/` | Preact + Vite app, served by unprivileged nginx, which also proxies `/api` to the agent |
 | `run.sh` | Runs the agent natively instead (no Docker), using `config.yaml` |
+| `../docker-compose.prod.yaml` | Production / internal-server stack. See [PRODUCTION.md](PRODUCTION.md) |
+| `config.prod.yaml` | Agent config for the production stack (same allow list, no `internet` toolset) |
+| `server-setup.sh` | Production setup: keys, UI users, group IDs, read-only kubeconfig |
+| `k8s/holmes-readonly-rbac.yaml` | Read-only Kubernetes identity (no Secrets) for the production stack |
 
 Edits to `config.yaml` or `toolsets/` take effect on `docker compose restart agent` from the repo root (they are mounted).
 UI or agent code changes need `docker compose up -d --build`.

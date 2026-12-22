@@ -1,8 +1,9 @@
-"""Tests for the bash approval rules used by the local SRE stack (local-sre/config.yaml).
+"""Tests for the bash approval rules used by the local SRE stacks: local-sre/config.yaml
+(workstation) and local-sre/config.prod.yaml (production / internal servers).
 
-Prefix allow/deny entries only see the first words of a command, so the local config
-pairs a few broad allow entries (`ip`, `journalctl`, `dig`) with argument checks in
-command_arg_rules.py. These tests load the real config, so they fail if the config and
+Prefix allow/deny entries only see the first words of a command, so the local configs
+pair a few broad allow entries (`ip`, `journalctl`, `dig`) with argument checks in
+command_arg_rules.py. These tests load the real configs, so they fail if a config and
 the checks drift apart.
 """
 
@@ -20,9 +21,18 @@ from holmes.plugins.toolsets.bash.validation import (
     validate_command,
 )
 
-_CONFIG_PATH = Path(__file__).resolve().parents[4] / "local-sre" / "config.yaml"
-_BASH_CONFIG = yaml.safe_load(_CONFIG_PATH.read_text())["toolsets"]["bash"]["config"]
-_ALLOW, _DENY = get_effective_lists(BashExecutorConfig(**_BASH_CONFIG))
+_LOCAL_SRE = Path(__file__).resolve().parents[4] / "local-sre"
+_CONFIG_FILES = ["config.yaml", "config.prod.yaml"]
+
+
+def _load(name: str) -> dict:
+    return yaml.safe_load((_LOCAL_SRE / name).read_text())
+
+
+_LISTS = {
+    name: get_effective_lists(BashExecutorConfig(**_load(name)["toolsets"]["bash"]["config"]))
+    for name in _CONFIG_FILES
+}
 
 
 @pytest.fixture(autouse=True)
@@ -30,8 +40,14 @@ def _default_deny_env(monkeypatch):
     monkeypatch.delenv("HOLMES_BASH_UNSAFE_ARGS_MODE", raising=False)
 
 
-def _validate(command: str):
-    return validate_command(command, [command.split()[0]], _ALLOW, _DENY)
+@pytest.fixture(params=_CONFIG_FILES)
+def config_name(request):
+    return request.param
+
+
+def _validate(command: str, config_name: str):
+    allow, deny = _LISTS[config_name]
+    return validate_command(command, [command.split()[0]], allow, deny)
 
 
 MUST_DENY = [
@@ -71,12 +87,18 @@ MUST_DENY = [
     "dig example.com -f names",
     "dig -4f names",
     "dig -k /tmp/key example.com",
+    # kubectl config view is allow-listed but --raw/--flatten print credentials
+    "kubectl config view --raw",
+    "kubectl config view --flatten",
+    "kubectl config view --raw=true",
+    "kubectl --context prod config view --minify --raw",
+    "kubectl config view -o jsonpath={.users} --raw",
 ]
 
 
 @pytest.mark.parametrize("command", MUST_DENY)
-def test_dangerous_commands_denied(command):
-    result = _validate(command)
+def test_dangerous_commands_denied(command, config_name):
+    result = _validate(command, config_name)
     assert result.status == ValidationStatus.DENIED, (
         f"expected DENIED for {command!r}, got {result.status} ({result.message})"
     )
@@ -114,12 +136,19 @@ MUST_ALLOW = [
     "docker ps -a",
     "docker logs --tail 50 web",
     "docker stats --no-stream",
+    "kubectl config view",
+    "kubectl config view --minify",
+    "kubectl config view --raw=false",
+    "kubectl get pods -A",
+    "kubectl get configmap raw -o yaml",
+    # a variable is fine outside `kubectl config`, which is the only form with a rule
+    "kubectl get pods -n $NS -o wide",
 ]
 
 
 @pytest.mark.parametrize("command", MUST_ALLOW)
-def test_read_only_commands_allowed(command):
-    result = _validate(command)
+def test_read_only_commands_allowed(command, config_name):
+    result = _validate(command, config_name)
     assert result.status == ValidationStatus.ALLOWED, (
         f"expected ALLOWED for {command!r}, got {result.status} ({result.message})"
     )
@@ -140,19 +169,30 @@ MUST_NEED_APPROVAL = [
     "nmcli device wifi connect Home password hunter2",
     # a shell expansion in an argv-checked command can hide a blocked argument
     "ip addr show dev $IFACE",
+    "kubectl config view $FLAGS",
 ]
 
 
 @pytest.mark.parametrize("command", MUST_NEED_APPROVAL)
-def test_risky_commands_need_approval(command):
-    result = _validate(command)
+def test_risky_commands_need_approval(command, config_name):
+    result = _validate(command, config_name)
     assert result.status == ValidationStatus.APPROVAL_REQUIRED, (
         f"expected APPROVAL_REQUIRED for {command!r}, got {result.status} ({result.message})"
     )
 
 
-def test_docker_inspect_not_in_allow_list():
-    assert not any(entry.startswith("docker inspect") for entry in _ALLOW)
+def test_docker_inspect_not_in_allow_list(config_name):
+    allow, _ = _LISTS[config_name]
+    assert not any(entry.startswith("docker inspect") for entry in allow)
+
+
+def test_prod_config_matches_workstation_allow_list():
+    """The production config is the workstation config minus toolsets, never a looser list."""
+    assert set(_LISTS["config.prod.yaml"][0]) <= set(_LISTS["config.yaml"][0])
+
+
+def test_prod_config_disables_web_fetch():
+    assert _load("config.prod.yaml")["toolsets"]["internet"]["enabled"] is False
 
 
 class TestArgvCheckers:
@@ -168,6 +208,8 @@ class TestArgvCheckers:
             ["ip", "-force", "addr", "add", "10.0.0.1/24", "dev", "lo"],
             ["ip", "netns", "exec", "red", "id"],
             ["dig", "-f", "names"],
+            ["kubectl", "config", "view", "--raw"],
+            ["/usr/local/bin/kubectl", "--kubeconfig", "/kube/config", "config", "view", "--flatten"],
         ],
     )
     def test_flagged(self, argv):
@@ -184,6 +226,10 @@ class TestArgvCheckers:
             ["ip", "route", "get", "1.1.1.1"],
             ["dig", "-q", "example.com", "-t", "A"],
             ["dig", "-x", "8.8.8.8"],
+            ["kubectl", "config", "view"],
+            ["kubectl", "config", "view", "--raw=false"],
+            ["kubectl", "get", "--raw", "/healthz"],
+            ["kubectl", "get", "configmap", "config", "-o", "yaml"],
         ],
     )
     def test_not_flagged(self, argv):

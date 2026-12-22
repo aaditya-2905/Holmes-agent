@@ -15,8 +15,12 @@ Modifications to the upstream code:
   - Added:    .env.example
   - Modified: docker-compose.yaml (replaced with the local agent + UI stack)
   - Modified: holmes/plugins/toolsets/bash/command_arg_rules.py (added argument
-              checks for journalctl, ip and dig)
+              checks for journalctl, ip, dig and kubectl config view)
+  - Modified: holmes/plugins/toolsets/bash/validation.py (shell expansions need
+              approval only in argument-checked forms of kubectl)
+  - Added:    docker-compose.prod.yaml (production / internal-server stack)
   - Added:    tests/plugins/toolsets/bash/test_local_sre_bash_rules.py
+  - Added:    tests/plugins/toolsets/test_local_sre_toolsets.py
   - Replaced: README.md
 
 All other files are unmodified from upstream HolmesGPT.

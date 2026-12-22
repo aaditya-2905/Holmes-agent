@@ -19,10 +19,13 @@ toolsets:
     prerequisites:
       - command: "command -v ps && command -v free && command -v df"
     llm_instructions: |
-      Holmes runs directly on the user's local Linux machine (not in Kubernetes).
+      Holmes runs directly on this Linux host (a server or a workstation), not in Kubernetes.
       For "machine is slow" / "something is hogging resources" questions, start with
       local_system_overview, then local_resource_pressure, then drill into a process with
       local_process_details. Report exact process names, PIDs and numbers.
+      When a process or container died, restarted or vanished, check local_kernel_events for
+      OOM kills before blaming the application. For "the server rebooted" questions use
+      local_boot_history.
     tools:
       - name: local_system_overview
         user_description: "System overview"
@@ -256,6 +259,87 @@ toolsets:
           echo; echo "== kernel (dmesg) =="; journalctl -k -p warning --no-pager -o short-iso --since "$T_SINCE" -n 50 -r 2>&1 | tac
           exit 0
 
+      - name: local_kernel_events
+        user_description: "Kernel events: OOM kills, hardware and filesystem errors"
+        description: >
+          Kernel messages that explain crashes and outages: OOM kills (with the killed process and
+          its memory), memory cgroup limits hit, hung tasks, segfaults, disk / NVMe / filesystem I/O
+          errors, read-only remounts, hardware (MCE/EDAC) errors and NIC link flaps. Use it when a
+          process or container died, restarted or hung, or a disk misbehaves.
+        parameters:
+          since:
+            type: string
+            required: false
+            description: "journalctl --since value, e.g. '6 hours ago', 'yesterday', '2026-10-28 09:00'. Default '24 hours ago'"
+        script: |
+          #!/bin/bash
+          T_SINCE={{ since }}
+          { [ "$T_SINCE" = "None" ] || [ -z "$T_SINCE" ]; } && T_SINCE="24 hours ago"
+          printf '%s' "$T_SINCE" | grep -Eq '^[A-Za-z0-9 :+-]+$' || { echo "ERROR: since contains invalid characters: '$T_SINCE'"; exit 2; }
+          T_J=(journalctl -k --no-pager -o short-iso --since "$T_SINCE" --case-sensitive=false)
+          echo "Kernel messages since '$T_SINCE'"
+          echo; echo "== OOM kills =="
+          T_OOM=$("${T_J[@]}" --grep 'out of memory|oom-kill|oom_reaper|killed process' 2>&1)
+          if printf '%s' "$T_OOM" | grep -qi 'killed process'; then
+            printf '%s\n' "$T_OOM" | grep -Ei 'killed process|memory cgroup out of memory|oom-kill:' | tail -40
+          else
+            printf '%s\n' "$T_OOM" | tail -5
+          fi
+          echo; echo "== hung tasks, segfaults, kernel bugs =="
+          "${T_J[@]}" --grep 'blocked for more than|hung_task|segfault|general protection|kernel bug|oops|soft lockup|rcu.*stall|call trace' 2>&1 | tail -40
+          echo; echo "== disk / filesystem errors =="
+          "${T_J[@]}" --grep 'i/o error|blk_update_request|buffer i/o|ext4-fs error|xfs.*(error|corrupt)|btrfs.*error|remount.*read-only|nvme.*(timeout|reset|error)|ata[0-9.]+: (exception|error|failed)|medium error|critical (medium|target) error' 2>&1 | tail -40
+          echo; echo "== hardware (MCE / EDAC / thermal) =="
+          "${T_J[@]}" --grep 'mce:|machine check|hardware error|edac.*(error|[cu]e[ :]|corrected|uncorrected)|temperature above threshold|clock throttled|critical temperature' 2>&1 | tail -20
+          echo; echo "== network link changes =="
+          "${T_J[@]}" --grep 'link is (down|up)|nic link|carrier (lost|acquired)|tx timeout|transmit queue.*timed out' 2>&1 | tail -20
+          exit 0
+
+      - name: local_boot_history
+        user_description: "Boot and shutdown history"
+        description: >
+          Recent boots with their time ranges, and the last log lines of the previous boot, to tell
+          a clean shutdown/reboot from a crash, power loss or watchdog reset.
+        script: |
+          #!/bin/bash
+          echo "== uptime =="; uptime
+          echo; echo "== recent boots (journal) =="; journalctl --list-boots --no-pager 2>&1 | tail -10
+          echo; echo "== end of the previous boot (a clean shutdown ends with 'Reached target ... Shutdown/Power-Off/Reboot' or 'Journal stopped') =="
+          journalctl -b -1 -n 25 --no-pager -o short-iso 2>&1
+          echo; echo "== shutdown / reboot requests in the previous boot =="
+          journalctl -b -1 --no-pager -o short-iso --grep 'system is (rebooting|powering down)|reboot|shutdown|power key|watchdog' --case-sensitive=false 2>&1 | tail -15
+          exit 0
+
+      - name: local_scheduled_jobs
+        user_description: "Scheduled jobs (systemd timers, cron)"
+        description: >
+          systemd timers with last and next run and the result of each timer's service, plus the
+          system crontabs. Use for "did the backup / cleanup / cert renewal job run?" questions.
+        script: |
+          #!/bin/bash
+          T_ROOT="${HOST_ROOT:-}"
+          echo "== systemd timers =="; systemctl list-timers --all --no-pager 2>&1 | head -50
+          echo; echo "== services started by timers that failed =="
+          T_FAILED=0
+          for T_TIMER in $(systemctl list-timers --all --no-legend --no-pager 2>/dev/null | grep -Eo '[A-Za-z0-9@._-]+\.timer' | sort -u); do
+            T_UNIT=$(systemctl show -p Unit --value -- "$T_TIMER" 2>/dev/null)
+            [ -n "$T_UNIT" ] || continue
+            T_RESULT=$(systemctl show -p Result --value -- "$T_UNIT" 2>/dev/null)
+            if [ -n "$T_RESULT" ] && [ "$T_RESULT" != "success" ]; then
+              echo "$T_TIMER -> $T_UNIT: Result=$T_RESULT"; T_FAILED=1
+            fi
+          done
+          [ "$T_FAILED" = 0 ] && echo "(none)"
+          echo; echo "== system crontabs (comments removed) =="
+          for T_F in "$T_ROOT/etc/crontab" "$T_ROOT"/etc/cron.d/*; do
+            [ -f "$T_F" ] || continue
+            if [ -r "$T_F" ]; then echo "-- ${T_F#$T_ROOT}"; grep -Ev '^[[:space:]]*(#|$)' "$T_F" | head -30; else echo "-- ${T_F#$T_ROOT}: not readable"; fi
+          done
+          echo; echo "== cron.daily / weekly / monthly =="
+          for T_D in daily weekly monthly; do [ -d "$T_ROOT/etc/cron.$T_D" ] && echo "cron.$T_D: $(ls "$T_ROOT/etc/cron.$T_D" 2>/dev/null | tr '\n' ' ')"; done
+          echo; echo "(per-user crontabs in /var/spool/cron are not readable by the agent)"
+          exit 0
+
   local/network:
     description: "Read-only network diagnostics from the local machine: interfaces, routes, DNS, ping, traceroute, sockets, HTTP and TLS checks"
     tags:
@@ -264,7 +348,7 @@ toolsets:
     prerequisites:
       - command: "command -v ip && command -v ss && command -v ping"
     llm_instructions: |
-      Holmes runs directly on the user's machine, so these tools see the real LAN/VPN/Internet path.
+      Holmes runs directly on this host, so these tools see its real LAN/VPN/Internet path.
       For "can't reach X" problems, walk the layers bottom-up and stop explaining only once you find the
       broken layer: (1) local_network_overview - link up, IP assigned, default route, DNS servers;
       (2) local_dns_lookup on the target name, also against a public resolver (1.1.1.1) to separate

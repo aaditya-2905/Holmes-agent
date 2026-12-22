@@ -22,15 +22,16 @@ changes below. Every other file, including the rest of `holmes/`, `server.py`, `
 
 | Change | Path | What it does |
 |---|---|---|
-| Added | `local-sre/toolsets/local_machine.yaml` | Four new toolsets for the host: `local/system`, `local/services`, `local/network`, `local/docker` (21 tools) |
+| Added | `local-sre/toolsets/local_machine.yaml` | Four new toolsets for the host: `local/system`, `local/services`, `local/network`, `local/docker` (24 tools) |
 | Added | `local-sre/config.yaml` | Enables the local toolsets plus Kubernetes, connectivity and bash, with a read-only bash allow/deny list |
 | Added | `local-sre/ui/` | Chat web UI (Preact + Vite) with streamed tool calls, an approval flow, a toolsets panel and local history, served by unprivileged nginx |
 | Added | `local-sre/agent.Dockerfile` | Agent image with kubectl, the docker CLI and host-diagnostics tools (`dig`, `mtr`, `iproute2`, `systemctl`, `journalctl`, `sysstat`) |
 | Added | `local-sre/setup.sh`, `local-sre/run.sh` | One-time setup (group IDs, kubeconfig) and a way to run the agent without Docker |
 | Added | `.env.example` | API key, model, reasoning effort, ports, host group IDs |
-| Changed | `holmes/plugins/toolsets/bash/command_arg_rules.py` | Argument checks for `journalctl` (no `--vacuum-*`, `--rotate`, `--flush`), `ip` (read verbs only, no `-batch`) and `dig` (no `-f`/`-k`), so the bash allow-list can't be used to change the host or read local files |
-| Added | `tests/plugins/toolsets/bash/test_local_sre_bash_rules.py` | Tests for those checks and for which commands `local-sre/config.yaml` auto-approves |
+| Changed | `holmes/plugins/toolsets/bash/command_arg_rules.py`, `validation.py` | Argument checks for `journalctl` (no `--vacuum-*`, `--rotate`, `--flush`), `ip` (read verbs only, no `-batch`), `dig` (no `-f`/`-k`) and `kubectl config view` (no `--raw`/`--flatten`), so the bash allow-list can't be used to change the host, read local files or print kubeconfig credentials |
+| Added | `tests/plugins/toolsets/bash/test_local_sre_bash_rules.py`, `tests/plugins/toolsets/test_local_sre_toolsets.py` | Tests for those checks, for which commands both local configs auto-approve, for the toolset scripts' parameter handling and for the production compose file's security settings |
 | Changed | `docker-compose.yaml` | Replaced upstream's single prebuilt-image service with a hardened `agent` + `ui` stack that can see the host |
+| Added | `docker-compose.prod.yaml`, `local-sre/config.prod.yaml`, `local-sre/server-setup.sh`, `local-sre/k8s/`, `local-sre/PRODUCTION.md` | Production / internal-server stack: read-only Docker socket proxy, API key and UI logins, audit log, resource limits, read-only Kubernetes identity |
 | Replaced | `README.md` | This file. Upstream's README is [on GitHub](https://github.com/HolmesGPT/holmesgpt#readme) |
 
 ### The local toolsets
@@ -38,7 +39,7 @@ changes below. Every other file, including the rest of `holmes/`, `server.py`, `
 | Toolset | Tools |
 |---|---|
 | `local/system` | system overview, top processes, process details, CPU/memory/IO pressure, disk usage |
-| `local/services` | failed services, service status, service logs, journal errors |
+| `local/services` | failed services, service status, service logs, journal errors, kernel events (OOM kills, disk/hardware errors), boot history, scheduled jobs (timers, cron) |
 | `local/network` | network overview, ping, traceroute, DNS lookup, listening ports, connections, HTTP check, TLS check, interface stats |
 | `local/docker` | containers, container details, container logs |
 
@@ -65,6 +66,22 @@ listens on `127.0.0.1:5050`. Both bind to localhost only.
 
 If the port is already taken (`bind() ... Address in use` in `docker compose logs ui`),
 change `UI_PORT` in `.env` and run `docker compose up -d`.
+
+## Running on servers (production / internal)
+
+For servers that run real workloads, use the production stack instead. It reaches Docker through
+a read-only proxy instead of the root-equivalent socket, requires a login for the UI and an API
+key for the agent, logs who asked what, and caps the agent's CPU and memory:
+
+```bash
+./local-sre/server-setup.sh       # keys, group IDs, your UI login; switches `docker compose` to the prod stack
+nano .env                         # LLM key and MODEL
+docker compose up -d --build
+ssh -L 8088:127.0.0.1:8088 you@server   # from your laptop, then open http://127.0.0.1:8088
+```
+
+[`local-sre/PRODUCTION.md`](local-sre/PRODUCTION.md) covers users, Kubernetes access, self-hosted
+models, building images once for many servers, and exactly what the agent can and can't do.
 
 ## Everyday use
 

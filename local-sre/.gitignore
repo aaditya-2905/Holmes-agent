@@ -7,3 +7,6 @@ ui/dist/
 config_hashes
 toolsets_status.json
 bash_approved_prefixes.yaml
+# UI logins for the production stack (written by server-setup.sh)
+ui-users.htpasswd
+.htpasswd.*

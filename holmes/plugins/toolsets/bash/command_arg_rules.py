@@ -194,6 +194,25 @@ def _dig_reason(args: List[str]) -> Optional[str]:
     return None
 
 
+# --- kubectl ------------------------------------------------------------------
+# `kubectl config view` is allow-listed and redacts credentials, but --raw and
+# --flatten print the kubeconfig's tokens, client keys and certificates, which
+# would then be sent to the LLM provider. pflag accepts `--raw` and `--raw=<bool>`.
+KUBECTL_SECRET_REVEALING_FLAGS = ("--raw", "--flatten")
+
+
+def _kubectl_reason(args: List[str]) -> Optional[str]:
+    """`kubectl config view --raw/--flatten` prints kubeconfig credentials."""
+    positionals = [a for a in args if not a.startswith("-")]
+    if "config" not in positionals or "view" not in positionals[positionals.index("config") :]:
+        return None
+    for arg in args:
+        name, _, value = arg.partition("=")
+        if name in KUBECTL_SECRET_REVEALING_FLAGS and value.lower() not in ("false", "0"):
+            return f"'kubectl config view {name}' prints kubeconfig credentials"
+    return None
+
+
 # --- dispatch -----------------------------------------------------------------
 # Command basename -> checker. Private: callers use the functions below rather
 # than reaching into the registry.
@@ -204,6 +223,7 @@ _ARGV_CHECKERS = {
     "journalctl": _journalctl_reason,
     "ip": _ip_reason,
     "dig": _dig_reason,
+    "kubectl": _kubectl_reason,
 }
 
 
@@ -220,3 +240,16 @@ def dangerous_argv_reason(argv: List[str]) -> Optional[str]:
 def is_argv_checked_command(name: str) -> bool:
     """True if `name` (a command basename) has per-argument rules here."""
     return name in _ARGV_CHECKERS
+
+
+def dynamic_args_need_approval(argv: List[str]) -> bool:
+    """True if a shell expansion in argv's arguments could hide a blocked argument.
+
+    kubectl's rule only covers `kubectl config ...`, so `kubectl get pods -n $NS`
+    stays auto-approved; every other argv-checked command needs approval."""
+    if not argv:
+        return False
+    name = os.path.basename(argv[0])
+    if name == "kubectl":
+        return "config" in argv[1:]
+    return is_argv_checked_command(name)

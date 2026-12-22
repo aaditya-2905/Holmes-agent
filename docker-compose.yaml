@@ -48,7 +48,7 @@ services:
       HOST_ROOT: /host            # local/* tools read host df / os-release through this
       # Forwarded request headers containing shell metacharacters (e.g. "Accept: */*")
       # make every script tool refuse to run; don't forward standard client headers.
-      HOLMES_PASSTHROUGH_BLOCKED_HEADERS: "authorization,cookie,set-cookie,accept,accept-encoding,accept-language,user-agent,content-type,content-length,connection,host,origin,referer,x-forwarded-for,x-real-ip"
+      HOLMES_PASSTHROUGH_BLOCKED_HEADERS: "authorization,x-api-key,cookie,set-cookie,accept,accept-encoding,accept-language,user-agent,content-type,content-length,connection,host,origin,referer,x-forwarded-for,x-real-ip"
     volumes:
       - ./local-sre/config.yaml:/data/config.yaml:ro
       - ./local-sre/toolsets:/app/local-sre/toolsets:ro

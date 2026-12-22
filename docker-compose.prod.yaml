@@ -1,0 +1,157 @@
+# HolmesGPT SRE agent: production / internal-server stack.
+#
+#   ./local-sre/server-setup.sh          # once per server: keys, UI login, group IDs, .env
+#   docker compose up -d                 # server-setup.sh sets COMPOSE_FILE so this file is used
+#
+# Reach the UI through an SSH tunnel; nothing listens on a public interface:
+#   ssh -L 8088:127.0.0.1:8088 you@server      then open http://127.0.0.1:8088
+#
+# Differences from the workstation stack in docker-compose.yaml:
+#   - Docker is reached through a read-only socket proxy (GET on containers, logs, stats, info),
+#     not the root-equivalent /var/run/docker.sock. Approved bash commands can't start, stop,
+#     exec into or create containers.
+#   - The agent API requires HOLMES_API_KEY; only the UI's nginx holds it. The UI requires a
+#     login (htpasswd), so other local users on the server can't drive the agent.
+#   - CPU / memory / PID limits, low CPU weight, and a high OOM score so the kernel kills the
+#     agent before your workloads.
+#   - JSON logs with rotation, and an audit line per API call with the UI user.
+#   - local-sre/config.prod.yaml: no `internet` (arbitrary web fetch) toolset.
+# Details: local-sre/PRODUCTION.md
+
+name: holmes-sre
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  docker-proxy:
+    image: wollomatic/socket-proxy:1.14.0
+    restart: unless-stopped
+    network_mode: none            # serves a unix socket only
+    user: "65534:${DOCKER_GID:?set DOCKER_GID in .env (getent group docker)}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    pids_limit: 64
+    logging: *logging
+    command:
+      - -proxysocketendpoint=/run/docker-proxy/docker.sock
+      - -proxysocketendpointfilemode=0600
+      # Read-only Docker API: ping, version, info, container list / inspect / logs / stats /
+      # top, image list. Not allowed: exec, attach, export, archive (file copy), and every
+      # non-GET method, so nothing can be created, started, stopped or changed.
+      - -allowGET=^(/v[0-9.]+)?/(_ping|version|info|containers/json|images/json|containers/[A-Za-z0-9_.-]+/(json|logs|stats|top))$$
+      - -allowHEAD=^(/v[0-9.]+)?/_ping$$
+      - -watchdoginterval=30
+      - -stoponwatchdog
+      - -logjson
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - docker-proxy:/run/docker-proxy
+
+  agent:
+    build:
+      context: .
+      dockerfile: local-sre/agent.Dockerfile
+    image: ${AGENT_IMAGE:-holmes-local-agent:latest}
+    restart: unless-stopped
+    network_mode: host            # real interfaces, routes and sockets; API binds 127.0.0.1
+    pid: host                     # see the host's processes
+    user: "65534:65534"
+    group_add:
+      - "${JOURNAL_GID:?set JOURNAL_GID in .env (getent group systemd-journal)}"   # full system journal
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]            # ping / mtr
+    # Docker's default AppArmor profile blocks D-Bus, which systemctl needs.
+    security_opt:
+      - apparmor=unconfined
+    # Stay out of the way of the workloads being diagnosed.
+    mem_limit: ${AGENT_MEM_LIMIT:-2g}
+    cpus: ${AGENT_CPUS:-1.0}
+    cpu_shares: 256               # a quarter of the default weight under CPU contention
+    pids_limit: 512
+    oom_score_adj: 500            # killed before normal processes if the host runs out of memory
+    logging: *logging
+    tmpfs:
+      - /tmp:exec,mode=1777       # script tools are written to /tmp and executed
+      - /data
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      HOLMES_HOST: 127.0.0.1
+      # Required: the agent API rejects calls without it (X-API-Key or Bearer).
+      HOLMES_API_KEY: ${HOLMES_API_KEY:?run local-sre/server-setup.sh to set HOLMES_API_KEY}
+      DOCKER_HOST: unix:///run/docker-proxy/docker.sock
+      KUBECONFIG: /kube/config
+      HOST_ROOT: /host
+      ENABLE_JSON_LOGS_FORMAT: "true"
+      # Robusta SaaS features; this stack doesn't connect to Robusta.
+      ENABLE_CONVERSATION_WORKER: "false"
+      ENABLED_SCHEDULED_PROMPTS: "false"
+      # Request headers are forwarded to tools; never forward credentials or standard client
+      # headers (a shell metacharacter in any forwarded header makes script tools refuse to run).
+      HOLMES_PASSTHROUGH_BLOCKED_HEADERS: "authorization,x-api-key,cookie,set-cookie,accept,accept-encoding,accept-language,user-agent,content-type,content-length,connection,host,origin,referer,x-forwarded-for,x-real-ip"
+    volumes:
+      - ./local-sre/config.prod.yaml:/data/config.yaml:ro
+      - ./local-sre/toolsets:/app/local-sre/toolsets:ro
+      - ./local-sre/.kube:/kube:ro
+      - docker-proxy:/run/docker-proxy
+      # Host filesystem read-only, for disk usage and OS identity. As 'nobody' the agent only
+      # reads world-readable files here.
+      - /:/host:ro,rslave
+      - /var/log/journal:/var/log/journal:ro
+      - /run/log/journal:/run/log/journal:ro
+      - /etc/machine-id:/etc/machine-id:ro
+      - /etc/localtime:/etc/localtime:ro
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+      - /run/systemd/system:/run/systemd/system:ro
+    depends_on:
+      docker-proxy:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${HOLMES_PORT}/healthz >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
+
+  ui:
+    build: ./local-sre/ui
+    image: ${UI_IMAGE:-holmes-local-ui:latest}
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 128
+    logging: *logging
+    tmpfs:
+      - /tmp
+    environment:
+      UI_PORT: "${UI_PORT:-8088}"
+      HOLMES_PORT: "${HOLMES_PORT:-5050}"
+      HOLMES_API_KEY: ${HOLMES_API_KEY:?run local-sre/server-setup.sh to set HOLMES_API_KEY}
+      UI_REQUIRE_AUTH: "true"
+    volumes:
+      - ./local-sre/ui-users.htpasswd:/etc/nginx/htpasswd:ro
+    depends_on:
+      agent:
+        condition: service_healthy
+
+volumes:
+  # tmpfs shared by the proxy and the agent, owned by 'nobody' so only they can use the socket.
+  docker-proxy:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=65534,gid=65534,mode=0700"

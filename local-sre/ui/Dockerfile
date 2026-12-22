@@ -15,5 +15,7 @@ COPY --from=build /ui/dist /usr/share/nginx/html
 # The stock entrypoint renders templates with envsubst; send them to /tmp so the rootfs can stay read-only.
 ENV NGINX_ENVSUBST_OUTPUT_DIR=/tmp/nginx-conf \
     UI_PORT=8080 \
-    HOLMES_PORT=5050
-HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO /dev/null "http://127.0.0.1:${UI_PORT}/index.html" || exit 1
+    HOLMES_PORT=5050 \
+    HOLMES_API_KEY="" \
+    UI_REQUIRE_AUTH=false
+HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO /dev/null "http://127.0.0.1:${UI_PORT}/nginx-health" || exit 1

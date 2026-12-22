@@ -1,0 +1,109 @@
+# Read-only Kubernetes identity for the Holmes SRE agent on a server.
+#
+#   kubectl apply -f local-sre/k8s/holmes-readonly-rbac.yaml
+#   ./local-sre/server-setup.sh kubeconfig-from-cluster      # writes local-sre/.kube/config
+#
+# get/list/watch only, modelled on the upstream Helm chart's ClusterRole. It never grants
+# `secrets`, so even an auto-approved `kubectl get secret -o yaml` is refused by the API server
+# and secret values can't reach the LLM provider. configmaps are readable: they are needed for
+# most diagnoses, but don't keep credentials in configmaps.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: holmes-sre
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: holmes-sre-agent
+  namespace: holmes-sre
+automountServiceAccountToken: false
+---
+# Long-lived token for the out-of-cluster agent. Revoke it by deleting this Secret.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: holmes-sre-agent-token
+  namespace: holmes-sre
+  annotations:
+    kubernetes.io/service-account.name: holmes-sre-agent
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: holmes-sre-readonly
+rules:
+  - apiGroups: [""]
+    resources:
+      - configmaps
+      - endpoints
+      - events
+      - limitranges
+      - namespaces
+      - nodes
+      - persistentvolumeclaims
+      - persistentvolumes
+      - pods
+      - pods/log
+      - pods/status
+      - replicationcontrollers
+      - resourcequotas
+      - serviceaccounts
+      - services
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [daemonsets, deployments, replicasets, statefulsets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [cronjobs, jobs]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, ingressclasses, networkpolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses, volumeattachments, csidrivers, csinodes]
+    verbs: [get, list, watch]
+  - apiGroups: [metrics.k8s.io]
+    resources: [pods, nodes]
+    verbs: [get, list]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get, list]
+  - apiGroups: [apiregistration.k8s.io]
+    resources: [apiservices]
+    verbs: [get, list]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
+    verbs: [get, list]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles, clusterrolebindings, roles, rolebindings]
+    verbs: [get, list]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: holmes-sre-readonly
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: holmes-sre-readonly
+subjects:
+  - kind: ServiceAccount
+    name: holmes-sre-agent
+    namespace: holmes-sre

@@ -27,7 +27,7 @@ from holmes.plugins.toolsets.bash.common.default_lists import (
 from holmes.plugins.toolsets.bash.argv_utils import is_benign_redirect_target
 from holmes.plugins.toolsets.bash.command_arg_rules import (
     dangerous_argv_reason,
-    is_argv_checked_command,
+    dynamic_args_need_approval,
 )
 from holmes.plugins.toolsets.bash.shell_parser import (
     ParsedCommand,
@@ -219,7 +219,7 @@ def check_dangerous_argv(parsed: ParsedCommand) -> Optional[ValidationResult]:
     for argv, arg_is_dynamic in zip(
         parsed.command_argvs, parsed.command_arg_dynamic, strict=True
     ):
-        if arg_is_dynamic and is_argv_checked_command(os.path.basename(argv[0])):
+        if arg_is_dynamic and dynamic_args_need_approval(argv):
             return ValidationResult(
                 status=ValidationStatus.APPROVAL_REQUIRED,
                 message=(
