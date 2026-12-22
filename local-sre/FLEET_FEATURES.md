@@ -30,9 +30,9 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | **Node agent: watcher** (`holmes-node watch`) | Every server, as a non-root user service | Finding apps and their logs; sampling metrics every 10 s; applying the rules; capturing evidence when a rule fires; keeping it locally until pulled; masking secrets before writing anything | Talking to an LLM; opening network ports; changing anything on the server |
 | **Node agent: server side of the connection** (`holmes-node serve`) | Every server, started by each SSH pull | Answering the control plane: inventory, new signals, evidence, log tails, allow-listed read-only commands; enforcing the server's own path policy and command allow-list | Giving a shell; reading credential files; running anything not on its allow-list, even if the control plane asks |
 | **Puller** | Control plane | Connecting to each server over SSH (pinned host key); fetching new signals and evidence; checking that servers are reachable | Accepting inbound connections |
-| **Store** | Control plane | Keeping servers, apps, incidents, reports and evidence in one portable folder (SQLite + files); retention | Storing unmasked secrets |
+| **Store** | Control plane | Keeping servers, apps, incidents, reports and evidence in one portable folder (SQLite + files), until someone deletes them | Storing unmasked secrets |
 | **Incident engine** | Control plane | Turning signals into incidents: one problem = one incident; grouping related signals; tracking status; reopening recurring problems; raising "server unreachable" | Creating a new incident for every repeat of the same problem |
-| **Investigator (AI)** | Control plane | Investigating each incident with the evidence plus live read-only tools on the affected servers; writing a structured report; staying within the spending limits | Running commands that change anything; reading credentials |
+| **Investigator (AI)** | Control plane | Investigating high and critical incidents automatically, and others when an engineer asks, using the evidence plus live read-only tools on the affected servers; writing a structured report; staying within the spending limits | Running commands that change anything; reading credentials |
 | **UI** | Control plane, bound to `127.0.0.1` | Showing the fleet, the apps, the incidents and the reports; acknowledging and resolving; chatting about an incident; editing rules and log sources | Being reachable from the network (use an SSH tunnel) |
 | **You (operator)** | | Adding servers; granting optional read groups; reviewing incidents; deciding and running fixes; tuning rules | |
 
@@ -122,11 +122,11 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 
 | Feature | Status |
 |---|---|
-| Automatic investigation of each new incident | 📋 |
+| Automatic investigation of high and critical incidents; any other incident on request ("Investigate" button) | 📋 |
 | Uses the captured evidence plus live read-only tools on the affected servers | 📋 |
 | Can look across servers in one investigation (for example app server + database server) | 📋 |
 | Structured report: summary, impact, root cause with confidence, timeline, evidence, recommended actions, open questions | 📋 |
-| Spending limits: one investigation per incident, a maximum per hour, manual re-run | 📋 |
+| Spending limits: one automatic investigation per incident, a maximum per hour; engineers can re-run | 📋 |
 | Chat about an incident, starting from its context | 📋 |
 
 ### 8. UI (control plane)
@@ -138,7 +138,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | **Apps**: per server and across servers, state, resources, log sources, recent incidents | 📋 |
 | **Incidents**: list with filters (status, severity, category, server, app, time) and search | 📋 |
 | **Incident detail**: report, timeline, charts around the trigger, logs with errors highlighted, chat | 📋 |
-| Acknowledge, resolve, re-investigate, mark as noise | 📋 |
+| Acknowledge, resolve, investigate / re-investigate, mark as noise, delete | 📋 |
 | Edit rules and log sources per app | 📋 |
 | Overview: open incidents, incidents per day, noisiest apps, time to resolve | 💤 |
 
@@ -160,9 +160,11 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 - **Send unmasked secrets** to the control plane or the LLM.
 - **Expose a network port** on the servers or the control plane.
 
-## Questions still open
+## Decisions (2026-12-22)
 
-1. **Error-burst defaults:** are 10 errors/min and 5× the usual rate right for your apps?
-2. **Retention:** how long to keep incidents and evidence on the control plane (proposed: 90 days for incidents, 30 days for evidence)?
-3. **AI spending:** investigate every incident automatically, or only high and critical ones?
-4. **Who uses the UI:** just you, or a team (does it need roles such as viewer and responder)?
+| Question | Decision |
+|---|---|
+| Detection defaults (including error burst: ≥ 10 errors/min and ≥ 5× the usual rate) | Keep the defaults above |
+| Retention on the control plane | **Incidents, reports and evidence are kept until someone deletes them.** Nothing expires automatically. The UI will offer delete. The servers' local spool is still capped (7 days / 500 MB), because it is only a buffer until the control plane pulls |
+| AI investigation | **Automatic only for high and critical incidents.** Medium and low incidents are recorded with their evidence, and an engineer can start an investigation on any incident with one click |
+| Where the UI runs | **Only on the control plane.** Servers run only the agent, with no UI and no web server |
