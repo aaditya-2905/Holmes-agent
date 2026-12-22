@@ -33,6 +33,8 @@ changes below. Every other file, including the rest of `holmes/`, `server.py`, `
 | Changed | `docker-compose.yaml` | Replaced upstream's single prebuilt-image service with a hardened `agent` + `ui` stack that can see the host |
 | Added / changed | `holmes/utils/secret_guard.py`, `holmes/core/tools.py`, `holmes/plugins/toolsets/bash/common/bash.py`, `server.py` | Opt-in `HOLMES_PROTECT_SECRETS`: tools run without the agent's credentials in their environment, the server is non-dumpable, and its keys and kubeconfig token are redacted from tool output. Enabled by both compose files and `run.sh` |
 | Added | `docker-compose.prod.yaml`, `local-sre/config.prod.yaml`, `local-sre/server-setup.sh`, `local-sre/k8s/`, `local-sre/PRODUCTION.md` | Production / internal-server stack: read-only Docker socket proxy, API key and UI logins, audit log, resource limits, read-only Kubernetes identity |
+| Added | `holmes_node/`, `tests/holmes_node/` | **Fleet node agent (in development).** Runs on each server as a non-root user with only the Python standard library. Finds every app (systemd, Docker, Podman) and where it logs, reads per-app resources, and enforces a local path policy that refuses credential files. See [Fleet SRE](#fleet-sre-in-development) |
+| Added | `local-sre/FLEET_PLAN.md`, `local-sre/FLEET_FEATURES.md` | Design, build phases, features and responsibilities for the fleet setup |
 | Replaced | `README.md` | This file. Upstream's README is [on GitHub](https://github.com/HolmesGPT/holmesgpt#readme) |
 
 ### The local toolsets
@@ -83,6 +85,33 @@ ssh -L 8088:127.0.0.1:8088 you@server   # from your laptop, then open http://127
 
 [`local-sre/PRODUCTION.md`](local-sre/PRODUCTION.md) covers users, Kubernetes access, self-hosted
 models, building images once for many servers, and exactly what the agent can and can't do.
+
+## Fleet SRE (in development)
+
+The next step turns this from an assistant you ask into an SRE that watches your servers and opens
+incidents on its own. One **control plane** (the AI, the incidents and the UI) watches about 10
+Linux servers, cloud or on-premises:
+
+- **On each server**, a small non-root agent (`holmes_node`) finds the apps and their logs. It
+  samples memory, CPU, disk and pressure, and watches for crashes, OOM kills, failed services and
+  error bursts. When a rule fires, it captures the evidence right away.
+- **The control plane** pulls that evidence over SSH: no new open ports and no hub, and the SSH key
+  can only run the agent. The AI investigates, and the result appears in the UI as an organized
+  incident with a report.
+- **Each server enforces its own read-only policy**, so a compromised control plane still can't
+  change a server or read its credentials.
+
+What works today is app and log discovery. Try it on any Linux machine, without root:
+
+```bash
+python3 -m holmes_node inventory          # apps, their log sources, and what to grant
+python3 -m holmes_node inventory --json   # the same, as JSON
+python3 -m holmes_node inventory --all    # include OS services
+```
+
+- [`local-sre/FLEET_FEATURES.md`](local-sre/FLEET_FEATURES.md): every planned feature, which
+  part is responsible for what, and the status of each.
+- [`local-sre/FLEET_PLAN.md`](local-sre/FLEET_PLAN.md): the design and the build phases.
 
 ## Everyday use
 

@@ -1,0 +1,168 @@
+# Fleet SRE: features and responsibilities (draft)
+
+> **Status: draft for review.** It lists what the system will do and which part is responsible for what. The build order and technical design are in [FLEET_PLAN.md](FLEET_PLAN.md).
+>
+> Status key: ✅ built and tested · 🚧 in progress · 📋 planned · 💤 later
+
+## What it is
+
+One **control plane** watches about 10 Linux servers (cloud or on-premises) and the apps running on them. When something goes wrong (memory above 80%, CPU above 90%, a container crashes, a service fails, errors suddenly spike), the server captures evidence at that moment. The control plane then:
+
+1. pulls that evidence;
+2. has the AI investigate it;
+3. shows the result as an **organized incident** in the UI.
+
+Nothing runs as root, the AI can only read, and servers need no new open ports.
+
+## The parts and what each one is responsible for
+
+```
+ CONTROL PLANE (your machine today, a VM later)        EACH SERVER
+ ┌──────────────────────────────────────────┐          ┌───────────────────────────────┐
+ │ Puller        Incident engine            │   SSH    │ holmes-node watch  (always on)│
+ │ Store         Investigator (AI)          │ ───────► │ holmes-node serve  (per pull) │
+ │ UI + logins   Notifications (later)      │  pulls   │                               │
+ └──────────────────────────────────────────┘          └───────────────────────────────┘
+```
+
+| Part | Runs on | Responsible for | Never does |
+|---|---|---|---|
+| **Node agent: watcher** (`holmes-node watch`) | Every server, as a non-root user service | Finding apps and their logs; sampling metrics every 10 s; applying the rules; capturing evidence when a rule fires; keeping it locally until pulled; masking secrets before writing anything | Talking to an LLM; opening network ports; changing anything on the server |
+| **Node agent: server side of the connection** (`holmes-node serve`) | Every server, started by each SSH pull | Answering the control plane: inventory, new signals, evidence, log tails, allow-listed read-only commands; enforcing the server's own path policy and command allow-list | Giving a shell; reading credential files; running anything not on its allow-list, even if the control plane asks |
+| **Puller** | Control plane | Connecting to each server over SSH (pinned host key); fetching new signals and evidence; checking that servers are reachable | Accepting inbound connections |
+| **Store** | Control plane | Keeping servers, apps, incidents, reports and evidence in one portable folder (SQLite + files); retention | Storing unmasked secrets |
+| **Incident engine** | Control plane | Turning signals into incidents: one problem = one incident; grouping related signals; tracking status; reopening recurring problems; raising "server unreachable" | Creating a new incident for every repeat of the same problem |
+| **Investigator (AI)** | Control plane | Investigating each incident with the evidence plus live read-only tools on the affected servers; writing a structured report; staying within the spending limits | Running commands that change anything; reading credentials |
+| **UI** | Control plane, bound to `127.0.0.1` | Showing the fleet, the apps, the incidents and the reports; acknowledging and resolving; chatting about an incident; editing rules and log sources | Being reachable from the network (use an SSH tunnel) |
+| **You (operator)** | | Adding servers; granting optional read groups; reviewing incidents; deciding and running fixes; tuning rules | |
+
+## Features
+
+### 1. Server and app discovery (node agent)
+
+| Feature | Status |
+|---|---|
+| Finds apps without configuration: systemd services, other users' services, Docker, Podman (rootful and rootless) | ✅ |
+| Shows a Podman container started by a systemd unit as one app | ✅ |
+| Includes failed services and exited or crashed containers, with exit codes and OOM kills | ✅ |
+| Per-app memory, memory limit, CPU, OOM-kill count and memory pressure | ✅ |
+| App IDs that survive restarts and redeploys (`docker:<name>`, `systemd:system:<unit>`, …) | ✅ |
+| Labels OS services as "system", so only your apps show by default | ✅ |
+| Capability report: what the agent can and can't see, and what to grant | ✅ |
+| Host facts: OS, kernel, CPUs, memory, uptime | ✅ |
+
+### 2. Dynamic log discovery (node agent)
+
+| Feature | Status |
+|---|---|
+| Journal stream per service and per container (journald driver) | ✅ |
+| Files from the unit (`StandardOutput=file:`, `LogsDirectory=`) | ✅ |
+| Files the app has open (when the agent runs as the same user) | ✅ |
+| Log paths in the command line (`--log-file=…`, `-Dlog.path=…`) | ✅ |
+| Host folders mounted into containers for logs | ✅ |
+| Usual locations (`/var/log/<app>`, `/opt/<app>/logs`, `<working dir>/logs`) | ✅ |
+| Container runtime log API | ✅ |
+| Folders watched as patterns, so new and rotated files are picked up | ✅ |
+| Add or turn off log sources per app from the UI | 📋 |
+
+### 3. Detection rules (node agent)
+
+| Signal | Default rule | Severity | Status |
+|---|---|---|---|
+| Host memory | used > 80% for 2 min (clears below 75% for 5 min) | high | 🚧 |
+| Host CPU | > 90% for 3 min (clears below 80% for 5 min) | medium | 🚧 |
+| Memory / I/O pressure | stall time above threshold for a sustained period | high / medium | 🚧 |
+| Swap | > 80% for 5 min | medium | 🚧 |
+| Disk space / inodes | > 90% for 1 min, for each filesystem | high | 🚧 |
+| App near its memory limit | > 90% of its limit for 1 min | high | 🚧 |
+| App CPU | > 80% of host CPU for 5 min | medium | 🚧 |
+| OOM kill | immediately (host or app) | critical | 🚧 |
+| Container died | non-zero exit or OOM | high | 🚧 |
+| Service failed | unit enters `failed` | high | 🚧 |
+| App restarted | restart count goes up | medium | 🚧 |
+| Restart loop | 3 restarts in 10 min | critical | 🚧 |
+| Error burst | ≥ 10 error lines/min **and** ≥ 5× the app's usual rate | high | 🚧 |
+| Thresholds changeable globally and per app; ignore an app | | | 🚧 |
+| Duration, hysteresis and cooldown on every rule, to prevent flapping | | | 🚧 |
+
+### 4. Evidence capture (node agent)
+
+| Feature | Status |
+|---|---|
+| Captured at the moment a rule fires, before restarts erase it | 🚧 |
+| The **30 minutes before** the event (host and app metrics) | 🚧 |
+| The **2 minutes after** the event (logs added later) | 🚧 |
+| App logs, host warnings and kernel messages (OOM details), top processes, app state | 🚧 |
+| Secrets masked before writing (passwords, tokens, keys, credentials in URLs, private keys) | 🚧 |
+| Kept on the server for up to 7 days / 500 MB if the control plane is away | 🚧 |
+
+### 5. Connection and security (node agent + control plane)
+
+| Feature | Status |
+|---|---|
+| Control plane pulls over SSH; no new ports, no hub, works across networks | 📋 |
+| SSH key locked to the agent only (`restrict,command=…`): no shell, no forwarding | 📋 |
+| Optional SSH certificate authority (`cert-authority`), no root needed on the server | 📋 |
+| Server host keys pinned when a server is added | 📋 |
+| Each server enforces its own read-only command allow-list and file path policy | ✅ path policy · 📋 commands |
+| Non-root install: user service with linger, or a system unit with `User=` | 📋 |
+
+### 6. Incidents (control plane)
+
+| Feature | Status |
+|---|---|
+| One problem = one incident (repeats are counted, not duplicated) | 📋 |
+| Related signals grouped (memory pressure → OOM kill → app crash = one incident) | 📋 |
+| Statuses: open → investigating → investigated → acknowledged → resolved; reopened if it recurs | 📋 |
+| Auto-resolve when the signal clears and stays clear | 📋 |
+| "Server unreachable" incident when a server stops answering | 📋 |
+| Severity, category, server and app on every incident | 📋 |
+
+### 7. AI investigation (control plane)
+
+| Feature | Status |
+|---|---|
+| Automatic investigation of each new incident | 📋 |
+| Uses the captured evidence plus live read-only tools on the affected servers | 📋 |
+| Can look across servers in one investigation (for example app server + database server) | 📋 |
+| Structured report: summary, impact, root cause with confidence, timeline, evidence, recommended actions, open questions | 📋 |
+| Spending limits: one investigation per incident, a maximum per hour, manual re-run | 📋 |
+| Chat about an incident, starting from its context | 📋 |
+
+### 8. UI (control plane)
+
+| Feature | Status |
+|---|---|
+| Username/password login; UI only on `127.0.0.1`, reached by SSH tunnel | ✅ (single server) · 📋 fleet |
+| **Fleet**: servers, health, last contact, capabilities and what to grant | 📋 |
+| **Apps**: per server and across servers, state, resources, log sources, recent incidents | 📋 |
+| **Incidents**: list with filters (status, severity, category, server, app, time) and search | 📋 |
+| **Incident detail**: report, timeline, charts around the trigger, logs with errors highlighted, chat | 📋 |
+| Acknowledge, resolve, re-investigate, mark as noise | 📋 |
+| Edit rules and log sources per app | 📋 |
+| Overview: open incidents, incidents per day, noisiest apps, time to resolve | 💤 |
+
+### 9. Later
+
+| Feature | Status |
+|---|---|
+| Slack / email / webhook notifications for high-severity incidents | 💤 |
+| mTLS transport for places where SSH isn't allowed | 💤 |
+| Kubernetes clusters | 💤 |
+| SSO login | 💤 |
+| Post-incident report export | 💤 |
+
+## What the system will not do
+
+- **Change anything on a server.** It never restarts, kills, deletes or edits. Fixes are recommended to you, and you run them.
+- **Run as root**, or ask for root beyond the one-time install of a user and groups.
+- **Read credentials:** `/etc/shadow`, SSH keys, `.env` files, private keys and cloud credentials are refused by the server itself.
+- **Send unmasked secrets** to the control plane or the LLM.
+- **Expose a network port** on the servers or the control plane.
+
+## Questions still open
+
+1. **Error-burst defaults:** are 10 errors/min and 5× the usual rate right for your apps?
+2. **Retention:** how long to keep incidents and evidence on the control plane (proposed: 90 days for incidents, 30 days for evidence)?
+3. **AI spending:** investigate every incident automatically, or only high and critical ones?
+4. **Who uses the UI:** just you, or a team (does it need roles such as viewer and responder)?

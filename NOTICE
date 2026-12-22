@@ -25,6 +25,8 @@ Modifications to the upstream code:
   - Added:    tests/plugins/toolsets/bash/test_local_sre_bash_rules.py
   - Added:    tests/plugins/toolsets/test_local_sre_toolsets.py
   - Added:    tests/utils/test_secret_guard.py
+  - Added:    holmes_node/ (fleet node agent) and tests/holmes_node/
+  - Added:    local-sre/FLEET_PLAN.md, local-sre/FLEET_FEATURES.md
   - Replaced: README.md
 
 All other files are unmodified from upstream HolmesGPT.

@@ -2,6 +2,8 @@
 
 **Goal:** one control plane watches many Linux servers and the apps on them. When something goes wrong (memory > 80%, CPU > 90%, a crash, a burst of errors), the evidence is captured at that moment. Holmes investigates, and the result appears as an organized incident in the UI.
 
+Features, responsibilities and status of each: [FLEET_FEATURES.md](FLEET_FEATURES.md).
+
 ## Decisions
 
 | Topic | Decision |
