@@ -21,6 +21,8 @@ agent that reaches into other machines.
 | Logs | Text, unrotated | JSON, rotated at 20 MB × 5 |
 | Pending approvals after restart | Lost | Kept (`HOLMES_APPROVAL_SIGNING_KEY`) |
 | `internet` toolset (fetch any URL) | On | Off |
+| Agent's own keys (LLM key, API key, signing key, kubeconfig token) | Kept out of tools' environment and redacted from tool output | Same |
+| Journal directory missing on host | Docker creates `/var/log/journal` (journald then persists logs) | An empty directory is mounted instead; journald settings untouched |
 | Kubernetes | Your copied kubeconfig | A read-only service account that can't read Secrets (optional) |
 
 Both stacks bind to `127.0.0.1` only. You reach the UI through an SSH tunnel.
@@ -103,7 +105,10 @@ This applies [`k8s/holmes-readonly-rbac.yaml`](k8s/holmes-readonly-rbac.yaml) (g
 installs the kubeconfig so only root and the agent can read it. It uses `sudo` for that one
 step. Revoke it with `kubectl delete -f local-sre/k8s/holmes-readonly-rbac.yaml`.
 
-`server-setup.sh kubeconfig [FILE]` installs an existing kubeconfig instead.
+`server-setup.sh kubeconfig [FILE [CONTEXT]]` installs one context of an existing kubeconfig
+instead, with certificate files inlined. Contexts that log in through a credential plugin
+(`aws eks get-token`, `gke-gcloud-auth-plugin`, `kubelogin`) can't run inside the agent; use
+`kubeconfig-from-cluster` for those clusters.
 
 ## Where your data goes
 
@@ -150,6 +155,19 @@ Bash commands on the allow list in [`config.prod.yaml`](config.prod.yaml) run au
 Anything else waits for a person to approve it in the UI. Approved commands run with the
 limits above, so an approval can't escalate.
 
+**The agent's own credentials** (`HOLMES_PROTECT_SECRETS=true`, set by the compose file). Tools
+run as the same user as the agent, so without this an auto-approved `grep` or `tail` could read
+the LLM key from the environment or the token from the kubeconfig and send it to the LLM
+provider. With it:
+
+- tools start with an environment that has no `*_KEY`, `*TOKEN*`, `*SECRET*` or `*PASSWORD*`
+  variables;
+- the agent process is non-dumpable, so `/proc/<agent>/environ` is unreadable to its tools;
+- the exact values of those variables and of the kubeconfig's tokens and keys are replaced
+  with `[REDACTED]` in every tool result.
+
+`local_scheduled_jobs` also masks passwords, tokens and `user:pass` pairs in crontab lines.
+
 ## Known limits and residual risks
 
 - **Prompt injection through logs.** Logs and container output are attacker-influenced text that
@@ -157,8 +175,13 @@ limits above, so an approval can't escalate.
   check can reach any host. An injected instruction could, in principle, get a value it saw
   encoded into a DNS lookup. If that matters for a server, remove `dig`, `nslookup`, `host` and
   `ping -c` from the allow list so they need approval.
-- **Container environment.** An approved `docker inspect` shows a container's environment
+- **Other services' secrets.** An approved `docker inspect` shows a container's environment
   variables, which often hold secrets. It is never auto-approved. Read approvals before clicking.
+  Logs and world-readable config files on the host are sent to the model as they are.
+- **Re-encoded kubeconfig reads.** Redaction matches the exact token. An instruction that makes
+  the model split or transform the kubeconfig (e.g. `cut -c1-20`, then `cut -c21-40`) could get
+  pieces of it past redaction. That's why the kubeconfig should be the read-only identity from
+  `kubeconfig-from-cluster`: its token can't read Secrets or change anything.
 - **Per-user crontabs** (`/var/spool/cron`) and **user-session systemd units** aren't visible
   from the container.
 - **No kubeconfig.** kubectl falls back to `localhost:8080`. If something else listens there,

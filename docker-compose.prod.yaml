@@ -92,6 +92,10 @@ services:
       KUBECONFIG: /kube/config
       HOST_ROOT: /host
       ENABLE_JSON_LOGS_FORMAT: "true"
+      # Tools run as the same user as the server: give them an environment without credentials,
+      # make the server's /proc entries unreadable to them, and redact the server's keys and the
+      # kubeconfig token from tool output (holmes/utils/secret_guard.py).
+      HOLMES_PROTECT_SECRETS: "true"
       # Robusta SaaS features; this stack doesn't connect to Robusta.
       ENABLE_CONVERSATION_WORKER: "false"
       ENABLED_SCHEDULED_PROMPTS: "false"
@@ -106,8 +110,10 @@ services:
       # Host filesystem read-only, for disk usage and OS identity. As 'nobody' the agent only
       # reads world-readable files here.
       - /:/host:ro,rslave
-      - /var/log/journal:/var/log/journal:ro
-      - /run/log/journal:/run/log/journal:ro
+      # server-setup.sh points these at an empty directory when the host has no such journal,
+      # so Docker never creates /var/log/journal (that would switch journald to persistent logs).
+      - ${JOURNAL_DIR:?run local-sre/server-setup.sh}:/var/log/journal:ro
+      - ${RUNTIME_JOURNAL_DIR:?run local-sre/server-setup.sh}:/run/log/journal:ro
       - /etc/machine-id:/etc/machine-id:ro
       - /etc/localtime:/etc/localtime:ro
       - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket

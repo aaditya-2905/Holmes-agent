@@ -8,6 +8,7 @@ easy to lose in a later edit.
 """
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -125,3 +126,77 @@ class TestProdCompose:
         assert "mem_limit" in agent and "cpus" in agent and "pids_limit" in agent
         assert agent["environment"]["HOLMES_HOST"] == "127.0.0.1"
         assert "./local-sre/config.prod.yaml:/data/config.yaml:ro" in agent["volumes"]
+        assert agent["environment"]["HOLMES_PROTECT_SECRETS"] == "true"
+
+    def test_journal_dirs_never_created_by_docker(self):
+        """A bind of a missing /var/log/journal would make journald persist logs to disk."""
+        volumes = self.services["agent"]["volumes"]
+        assert not any(v.startswith("/var/log/journal:") for v in volumes)
+        assert any(v.startswith("${JOURNAL_DIR:?") and ":/var/log/journal:ro" in v for v in volumes)
+
+
+class TestServerSetupUsers:
+    """local-sre/server-setup.sh add-user / remove-user, on a scratch copy of the script."""
+
+    @pytest.fixture
+    def setup_script(self, tmp_path):
+        local_sre = tmp_path / "local-sre"
+        local_sre.mkdir()
+        script = local_sre / "server-setup.sh"
+        script.write_text((_ROOT / "local-sre" / "server-setup.sh").read_text())
+        script.chmod(0o755)
+        return script
+
+    def _run(self, script, *args):
+        return subprocess.run([str(script), *args], capture_output=True, text=True, timeout=30)
+
+    def _users(self, script):
+        return [line.split(":")[0] for line in (script.parent / "ui-users.htpasswd").read_text().splitlines()]
+
+    def test_names_are_matched_literally(self, setup_script):
+        for name in ("jxdoe", "j.doe", "ops"):
+            assert self._run(setup_script, "add-user", name).returncode == 0
+        assert self._run(setup_script, "add-user", "j.doe").returncode == 0  # reset password
+        assert sorted(self._users(setup_script)) == ["j.doe", "jxdoe", "ops"]
+        assert self._run(setup_script, "remove-user", "j.doe").returncode == 0
+        assert sorted(self._users(setup_script)) == ["jxdoe", "ops"]
+        assert self._run(setup_script, "remove-user", "j.doe").returncode != 0
+
+    def test_password_hash_verifies(self, setup_script):
+        out = self._run(setup_script, "add-user", "alice")
+        password = re.search(r"\(shown once\): (\S+)", out.stdout).group(1)
+        entry = (setup_script.parent / "ui-users.htpasswd").read_text().strip()
+        name, hashed = entry.split(":", 1)
+        salt = hashed.split("$")[2]
+        recomputed = subprocess.run(
+            ["openssl", "passwd", "-6", "-salt", salt, password], capture_output=True, text=True
+        ).stdout.strip()
+        assert name == "alice" and recomputed == hashed
+        assert oct((setup_script.parent / "ui-users.htpasswd").stat().st_mode & 0o777) == "0o644"
+
+    @pytest.mark.parametrize("name", ["Alice", "a:b", "-rf", "", "a b", "x" * 40])
+    def test_invalid_names_rejected(self, setup_script, name):
+        assert self._run(setup_script, "add-user", name).returncode != 0
+
+
+def test_scheduled_jobs_masks_crontab_credentials():
+    script = _RAW_TOOLS["local_scheduled_jobs"]["script"]
+    start = script.index("mask_secrets() {")
+    mask_fn = script[start : script.index("\n}", start) + 2]
+    lines = {
+        "0 2 * * * root PGPASSWORD=s3cretPW pg_dump app": "s3cretPW",
+        "5 * * * * root curl -u backup:hunter2 https://x": "hunter2",
+        '* * * * * root curl -H "Authorization: Bearer abc.def" https://x': "abc.def",
+        "0 3 * * * root mysqldump -uroot -pTopSecret db": "TopSecret",
+        "0 4 * * * root rsync /d https://admin:pa55w@mirror/x": "pa55w",
+        "0 5 * * * root /opt/job --password=Qwerty1 API_KEY=zzz123": "Qwerty1",
+    }
+    out = subprocess.run(
+        ["bash", "-c", mask_fn + "\nmask_secrets"], input="\n".join(lines), capture_output=True, text=True
+    ).stdout
+    for secret in lines.values():
+        assert secret not in out
+    benign = "17 * * * * root cd / && run-parts --report /etc/cron.hourly\nmkdir -p /var/tmp/x"
+    assert subprocess.run(
+        ["bash", "-c", mask_fn + "\nmask_secrets"], input=benign, capture_output=True, text=True
+    ).stdout.strip() == benign

@@ -5,7 +5,9 @@
 #   ./local-sre/server-setup.sh add-user NAME         # add a UI login, or reset its password
 #   ./local-sre/server-setup.sh remove-user NAME
 #   ./local-sre/server-setup.sh list-users
-#   ./local-sre/server-setup.sh kubeconfig [FILE]     # install a kubeconfig for the agent (default ~/.kube/config)
+#   ./local-sre/server-setup.sh kubeconfig [FILE [CONTEXT]]
+#                                                     # install one context of a kubeconfig for the agent
+#                                                     # (default ~/.kube/config, current context)
 #   ./local-sre/server-setup.sh kubeconfig-from-cluster [CONTEXT]
 #                                                     # create the read-only identity in a cluster and
 #                                                     # install a kubeconfig that uses it (needs cluster admin)
@@ -42,6 +44,10 @@ set_var() {  # set_var KEY VALUE - replace or append KEY=VALUE in .env (values h
 random_hex() { openssl rand -hex 32; }
 random_password() { openssl rand -base64 30 | tr -d '/+=\n' | cut -c1-24; }
 
+# Literal (not regex) matches on the user-name field: names may contain '.'.
+has_user() { awk -F: -v n="$1" '$1 == n { found = 1 } END { exit !found }'; }
+without_user() { awk -F: -v n="$1" '$1 != n'; }
+
 valid_user() { printf '%s' "$1" | grep -Eq '^[a-z_][a-z0-9_.-]{0,31}$' || die "invalid user name '$1' (lowercase letters, digits, . _ -)"; }
 
 with_root() { if [ "$(id -u)" = 0 ]; then "$@"; else need sudo; sudo "$@"; fi; }
@@ -70,6 +76,13 @@ cmd_init() {
   set_var DOCKER_GID "$docker_gid"
   set_var JOURNAL_GID "$journal_gid"
   info "DOCKER_GID=$docker_gid JOURNAL_GID=$journal_gid"
+
+  # Journal directories. Bind-mounting a missing /var/log/journal would make Docker create it,
+  # and journald would then start persisting logs to disk; mount an empty directory instead.
+  mkdir -p "$HERE/empty-journal"
+  if [ -d /var/log/journal ]; then set_var JOURNAL_DIR /var/log/journal; else set_var JOURNAL_DIR ./local-sre/empty-journal; fi
+  if [ -d /run/log/journal ]; then set_var RUNTIME_JOURNAL_DIR /run/log/journal; else set_var RUNTIME_JOURNAL_DIR ./local-sre/empty-journal; fi
+  info "JOURNAL_DIR=$(get_var JOURNAL_DIR) RUNTIME_JOURNAL_DIR=$(get_var RUNTIME_JOURNAL_DIR)"
 
   # `docker compose` in the repo root now uses the production stack.
   set_var COMPOSE_FILE docker-compose.prod.yaml
@@ -104,7 +117,7 @@ cmd_add_user() {
   hash="$(printf '%s' "$pw" | openssl passwd -6 -stdin)"
   [ -f "$HTPASSWD" ] || : > "$HTPASSWD"
   tmp="$(mktemp "$HERE/.htpasswd.XXXXXX")"
-  grep -v "^$name:" "$HTPASSWD" > "$tmp" || true
+  without_user "$name" < "$HTPASSWD" > "$tmp"
   echo "$name:$hash" >> "$tmp"
   # 644: nginx (uid 101) must read it; the hashes are of random 24-character passwords.
   chmod 644 "$tmp"; mv "$tmp" "$HTPASSWD"
@@ -115,9 +128,9 @@ cmd_add_user() {
 cmd_remove_user() {
   local name="${1:-}"; [ -n "$name" ] || die "usage: $0 remove-user NAME"
   valid_user "$name"
-  grep -q "^$name:" "$HTPASSWD" 2>/dev/null || die "no UI user '$name'"
+  [ -f "$HTPASSWD" ] && has_user "$name" < "$HTPASSWD" || die "no UI user '$name'"
   local tmp; tmp="$(mktemp "$HERE/.htpasswd.XXXXXX")"
-  grep -v "^$name:" "$HTPASSWD" > "$tmp" || true
+  without_user "$name" < "$HTPASSWD" > "$tmp"
   chmod 644 "$tmp"; mv "$tmp" "$HTPASSWD"
   info "Removed UI user '$name'. Apply with: docker compose restart ui"
 }
@@ -131,11 +144,24 @@ install_kubeconfig() {  # install_kubeconfig SRC - readable by the agent ('nobod
 }
 
 cmd_kubeconfig() {
-  local src="${1:-$HOME/.kube/config}"
+  need kubectl
+  local src="${1:-$HOME/.kube/config}" ctx="${2:-}" tmp
   [ -f "$src" ] || die "no kubeconfig at $src"
+  [ -n "$ctx" ] || ctx="$(KUBECONFIG="$src" kubectl config current-context)"
+  # One context, with referenced cert/key files inlined: the agent container can't see host paths.
+  tmp="$(umask 077; mktemp)"
+  KUBECONFIG="$src" kubectl config view --raw --flatten --minify --context "$ctx" > "$tmp" \
+    || { rm -f "$tmp"; die "couldn't read context '$ctx' from $src"; }
+  # Credential plugins (aws eks get-token, gke-gcloud-auth-plugin, kubelogin, ...) aren't in the
+  # agent image and would need cloud credentials it shouldn't have.
+  if grep -Eq '^[[:space:]]+(exec|auth-provider):' "$tmp"; then
+    rm -f "$tmp"
+    die "context '$ctx' authenticates with a credential plugin (exec/auth-provider), which can't run in the agent. Use: $0 kubeconfig-from-cluster $ctx"
+  fi
   echo "Note: the agent can do whatever this kubeconfig allows (read-only tools, but any command you"
   echo "approve runs with it). Prefer '$0 kubeconfig-from-cluster' for a read-only identity."
-  install_kubeconfig "$src"
+  install_kubeconfig "$tmp"
+  rm -f "$tmp"
 }
 
 cmd_kubeconfig_from_cluster() {
@@ -153,10 +179,18 @@ cmd_kubeconfig_from_cluster() {
   done
   [ -n "$token" ] || die "the token controller didn't fill secret holmes-sre/holmes-sre-agent-token"
 
-  local server ca tmp
-  server="$(kubectl config view --minify --context "$ctx" -o jsonpath='{.clusters[0].cluster.server}')"
-  ca="$(kubectl --context "$ctx" -n holmes-sre get secret holmes-sre-agent-token -o jsonpath='{.data.ca\.crt}')"
-  [ -n "$server" ] && [ -n "$ca" ] || die "couldn't read the API server URL or CA for '$ctx'"
+  # Reuse the admin context's cluster entry (server, CA, tls-server-name, proxy-url): the API
+  # endpoint's certificate isn't always signed by the in-cluster CA (OpenShift, load balancers).
+  local server ca tls_name proxy_url insecure tmp err
+  local view=(kubectl config view --raw --flatten --minify --context "$ctx" -o)
+  server="$("${view[@]}" jsonpath='{.clusters[0].cluster.server}')"
+  ca="$("${view[@]}" jsonpath='{.clusters[0].cluster.certificate-authority-data}')"
+  tls_name="$("${view[@]}" jsonpath='{.clusters[0].cluster.tls-server-name}')"
+  proxy_url="$("${view[@]}" jsonpath='{.clusters[0].cluster.proxy-url}')"
+  insecure="$("${view[@]}" jsonpath='{.clusters[0].cluster.insecure-skip-tls-verify}')"
+  [ -n "$ca" ] || [ "$insecure" = "true" ] || ca="$(kubectl --context "$ctx" -n holmes-sre get secret holmes-sre-agent-token -o jsonpath='{.data.ca\.crt}')"
+  [ -n "$server" ] || die "couldn't read the API server URL for '$ctx'"
+  [ -n "$ca" ] || [ "$insecure" = "true" ] || die "couldn't find a CA for '$ctx'"
   case "$server" in
     https://127.*|https://localhost*) echo "Note: the API server is $server. The agent uses host networking, so this works only if it is reachable from this host." ;;
   esac
@@ -169,8 +203,11 @@ clusters:
   - name: $ctx
     cluster:
       server: $server
-      certificate-authority-data: $ca
-users:
+${ca:+      certificate-authority-data: $ca
+}${tls_name:+      tls-server-name: $tls_name
+}${proxy_url:+      proxy-url: $proxy_url
+}${insecure:+      insecure-skip-tls-verify: $insecure
+}users:
   - name: holmes-sre-agent
     user:
       token: $token
@@ -181,7 +218,9 @@ contexts:
       user: holmes-sre-agent
 current-context: $ctx
 EOF
-  KUBECONFIG="$tmp" kubectl auth can-i list pods -A >/dev/null || { rm -f "$tmp"; die "the new kubeconfig can't list pods; check the RBAC objects"; }
+  if ! err="$(KUBECONFIG="$tmp" kubectl auth can-i list pods -A 2>&1)"; then
+    rm -f "$tmp"; die "the new kubeconfig can't list pods: $err"
+  fi
   if KUBECONFIG="$tmp" kubectl auth can-i get secrets -A >/dev/null 2>&1; then
     rm -f "$tmp"; die "the new identity can read secrets; refusing to install it"
   fi
@@ -203,9 +242,9 @@ case "${1:-init}" in
   add-user) cmd_add_user "${2:-}" ;;
   remove-user) cmd_remove_user "${2:-}" ;;
   list-users) cmd_list_users ;;
-  kubeconfig) cmd_kubeconfig "${2:-}" ;;
+  kubeconfig) cmd_kubeconfig "${2:-}" "${3:-}" ;;
   kubeconfig-from-cluster) cmd_kubeconfig_from_cluster "${2:-}" ;;
   rotate-keys) cmd_rotate_keys ;;
-  -h|--help|help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command '$1' (see $0 --help)" ;;
 esac
