@@ -69,32 +69,32 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 
 | Signal | Default rule | Severity | Status |
 |---|---|---|---|
-| Host memory | used > 80% for 2 min (clears below 75% for 5 min) | high | 🚧 |
-| Host CPU | > 90% for 3 min (clears below 80% for 5 min) | medium | 🚧 |
-| Memory / I/O pressure | stall time above threshold for a sustained period | high / medium | 🚧 |
-| Swap | > 80% for 5 min | medium | 🚧 |
-| Disk space / inodes | > 90% for 1 min, for each filesystem | high | 🚧 |
-| App near its memory limit | > 90% of its limit for 1 min | high | 🚧 |
-| App CPU | > 80% of host CPU for 5 min | medium | 🚧 |
-| OOM kill | immediately (host or app) | critical | 🚧 |
-| Container died | non-zero exit or OOM | high | 🚧 |
-| Service failed | unit enters `failed` | high | 🚧 |
-| App restarted | restart count goes up | medium | 🚧 |
-| Restart loop | 3 restarts in 10 min | critical | 🚧 |
-| Error burst | ≥ 10 error lines/min **and** ≥ 5× the app's usual rate | high | 🚧 |
-| Thresholds changeable globally and per app; ignore an app | | | 🚧 |
-| Duration, hysteresis and cooldown on every rule, to prevent flapping | | | 🚧 |
+| Host memory | used > 80% for 2 min (clears below 75% for 5 min) | high | ✅ |
+| Host CPU | > 90% for 3 min (clears below 80% for 5 min) | medium | ✅ |
+| Memory / I/O pressure | stall time above threshold for a sustained period | high / medium | ✅ |
+| Swap | > 80% for 5 min | medium | ✅ |
+| Disk space / inodes | > 90% for 1 min, for each filesystem | high | ✅ |
+| App near its memory limit | > 90% of its limit for 1 min | high | ✅ |
+| App CPU | > 80% of host CPU for 5 min | medium | ✅ |
+| OOM kill | immediately (host or app) | critical | ✅ |
+| Container died | non-zero exit or OOM | high | ✅ |
+| Service failed | unit enters `failed` | high | ✅ |
+| App restarted | restart count goes up | medium | ✅ |
+| Restart loop | 3 restarts in 10 min | critical | ✅ |
+| Error burst | ≥ 10 error lines/min **and** ≥ 5× the app's usual rate | high | ✅ |
+| Thresholds changeable globally and per app; ignore an app | | | ✅ |
+| Duration, hysteresis and cooldown on every rule, to prevent flapping | | | ✅ |
 
 ### 4. Evidence capture (node agent)
 
 | Feature | Status |
 |---|---|
-| Captured at the moment a rule fires, before restarts erase it | 🚧 |
-| The **30 minutes before** the event (host and app metrics) | 🚧 |
-| The **2 minutes after** the event (logs added later) | 🚧 |
-| App logs, host warnings and kernel messages (OOM details), top processes, app state | 🚧 |
-| Secrets masked before writing (passwords, tokens, keys, credentials in URLs, private keys) | 🚧 |
-| Kept on the server for up to 7 days / 500 MB if the control plane is away | 🚧 |
+| Captured at the moment a rule fires, before restarts erase it | ✅ |
+| The **30 minutes before** the event (host and app metrics) | ✅ |
+| The **2 minutes after** the event (logs added later) | ✅ |
+| App logs, host warnings and kernel messages (OOM details), top processes, app state | ✅ |
+| Secrets masked before writing (passwords, tokens, keys, credentials in URLs, private keys) | ✅ |
+| Kept on the server for up to 7 days / 500 MB if the control plane is away | ✅ |
 
 ### 5. Connection and security (node agent + control plane)
 

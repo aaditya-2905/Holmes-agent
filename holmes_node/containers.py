@@ -67,7 +67,8 @@ class ContainerApi:
         self.socket = socket_path
         self.runtime = "docker"
 
-    def get(self, path: str, max_bytes: int = 8 * 1024 * 1024) -> Any:
+    def get_raw(self, path: str, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+        """GET ``path`` and return the body; raise ApiError on any failure."""
         conn = _UnixHTTPConnection(self.socket)
         try:
             conn.request("GET", path, headers={"Host": "localhost"})
@@ -83,6 +84,10 @@ class ContainerApi:
             raise ApiError(
                 f"GET {path} on {self.socket}: HTTP {resp.status} {body[:300].decode('utf-8', 'replace')}"
             )
+        return body
+
+    def get(self, path: str, max_bytes: int = 8 * 1024 * 1024) -> Any:
+        body = self.get_raw(path, max_bytes)
         try:
             return json.loads(body)
         except ValueError as e:

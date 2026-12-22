@@ -90,8 +90,8 @@ A Podman container started by a systemd unit is merged into that unit's app.
 | Phase | Scope | Status |
 |---|---|---|
 | **1a** | `holmes_node` package (stdlib only, Python ≥ 3.8): host info, app discovery from cgroups + systemd + Docker/Podman APIs, dynamic log-source discovery, capability report, local path policy, `holmes-node inventory` CLI | **done**: `python3 -m holmes_node inventory [--json] [--all]`, tests in `tests/holmes_node/` |
-| **1b** | Sampler + rules engine (host memory/CPU/PSI/disk, per-app memory/CPU/OOM, unit failed, container died/restarting, error-rate in logs) → signals + evidence spool | next |
-| **1c** | `holmes-node serve` JSON-RPC over stdio: `hello`, `inventory`, `signals.since(cursor)`, `evidence.get`, `logs.tail`, `tool.run` (allow-listed), `config.set` (policy-checked) | |
+| **1b** | Sampler + rules engine (host memory/CPU/PSI/disk, per-app memory/CPU/OOM, unit failed, container died/restarting, error-rate in logs) → signals + evidence spool | **done**: `python3 -m holmes_node watch` / `signals` / `status` |
+| **1c** | `holmes-node serve` JSON-RPC over stdio: `hello`, `inventory`, `signals.since(cursor)`, `evidence.get`, `logs.tail`, `tool.run` (allow-listed), `config.set` (policy-checked) | next |
 | **1d** | Install script (non-root: user service + linger, or system unit with `User=`), `authorized_keys` line generator | |
 | **2a** | Control plane: server registry and enrollment (host key pinning), SSH puller using the OpenSSH client, SQLite store, evidence storage | |
 | **2b** | Incident engine: fingerprinting, dedupe, correlation window, lifecycle (open → investigating → investigated → acknowledged → resolved, reopen), "server unreachable" incidents | |

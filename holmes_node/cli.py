@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import os
+import signal
 import sys
+import threading
 from typing import List, Optional
 
 from holmes_node import __version__
+from holmes_node.config import ConfigError, default_state_dir, load
 from holmes_node.discovery import Discovery
 from holmes_node.models import Inventory
+from holmes_node.spool import Spool
+from holmes_node.watcher import Watcher
 
 
 def _mb(value: Optional[int]) -> str:
@@ -45,6 +52,37 @@ def print_inventory(inv: Inventory, show_all: bool, out=sys.stdout) -> None:
             out.write(f"      [{mark}] {s.kind:<9} {s.ref}  via {s.via}{note}\n")
 
 
+def _watch(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+    try:
+        config = load(args.config)
+    except ConfigError as e:
+        sys.stderr.write(f"holmes-node: config error: {e}\n")
+        return 2
+    if args.interval:
+        config.sample_interval = max(2.0, args.interval)
+    watcher = Watcher(config, Spool(args.state_dir))
+    if args.once:
+        # Two cycles: rates (CPU, errors) need a previous sample.
+        watcher.cycle()
+        recorded = watcher.cycle()
+        json.dump({"status": watcher.last_cycle, "signals": [s.to_dict() for s in recorded]}, sys.stdout, indent=2, default=str)
+        sys.stdout.write("\n")
+        return 0
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    logging.getLogger("holmes_node").info(
+        "watching every %.0fs, state in %s", config.sample_interval, args.state_dir
+    )
+    watcher.run(stop)
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="holmes-node", description="Holmes fleet node agent")
     parser.add_argument("--version", action="version", version=__version__)
@@ -52,6 +90,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     inv = sub.add_parser("inventory", help="discover apps, log sources and capabilities")
     inv.add_argument("--json", action="store_true", help="print JSON")
     inv.add_argument("--all", action="store_true", help="include OS services")
+
+    watch = sub.add_parser("watch", help="run the watcher: sample, detect, capture evidence")
+    watch.add_argument("--once", action="store_true", help="run two cycles and print the result")
+    watch.add_argument("--interval", type=float, help="seconds between samples (default from config: 10)")
+    watch.add_argument("--config", help="config file (default ~/.config/holmes-node/config.json)")
+    watch.add_argument("--state-dir", default=default_state_dir(), help="spool directory")
+    watch.add_argument("-v", "--verbose", action="store_true")
+
+    sigs = sub.add_parser("signals", help="print spooled signals")
+    sigs.add_argument("--since", type=int, default=0, help="only signals with seq greater than this")
+    sigs.add_argument("--limit", type=int, default=100)
+    sigs.add_argument("--state-dir", default=default_state_dir())
+
+    status = sub.add_parser("status", help="print the watcher's last cycle")
+    status.add_argument("--state-dir", default=default_state_dir())
     args = parser.parse_args(argv)
 
     if args.command == "inventory":
@@ -64,5 +117,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stdout.write("\n")
         else:
             print_inventory(inventory, args.all)
+        return 0
+    if args.command == "watch":
+        return _watch(args)
+    if args.command == "signals":
+        for item in Spool(args.state_dir).since(args.since, args.limit):
+            sys.stdout.write(json.dumps(item, default=str) + "\n")
+        return 0
+    if args.command == "status":
+        try:
+            with open(os.path.join(args.state_dir, "status.json")) as f:
+                sys.stdout.write(f.read() + "\n")
+        except OSError:
+            sys.stderr.write("holmes-node: no status yet; is 'holmes-node watch' running?\n")
+            return 1
         return 0
     return 2
