@@ -27,6 +27,7 @@ Modifications to the upstream code:
   - Added:    tests/utils/test_secret_guard.py
   - Added:    holmes_node/ (fleet node agent) and tests/holmes_node/
   - Added:    holmes_fleet/ (fleet control plane) and tests/holmes_fleet/
+  - Added:    fleet, docker-compose.fleet.yaml, local-sre/fleet.Dockerfile
   - Added:    local-sre/FLEET_PLAN.md, local-sre/FLEET_FEATURES.md
   - Replaced: README.md
 

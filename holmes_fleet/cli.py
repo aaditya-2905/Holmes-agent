@@ -1,6 +1,10 @@
 """holmes-fleet command line.
 
-  holmes-fleet                         every server at a glance, open alerts
+  holmes-fleet                         every server at a glance, open incidents
+  holmes-fleet incidents [--all]       open incidents (--all: also resolved)
+  holmes-fleet incident N              one incident: timeline, signals, evidence
+  holmes-fleet ack N / resolve N       someone is on it / it's fixed (reopens if it comes back)
+  holmes-fleet delete N                delete an incident with its evidence
   holmes-fleet add NAME USER@HOST      add a server (checks and pins its host key)
   holmes-fleet run                     keep pulling from all servers (every 30 s)
   holmes-fleet pull [NAME]             pull once now
@@ -20,15 +24,18 @@ import os
 import re
 import signal
 import sys
+import tarfile
 import threading
 import time
 from typing import List, Optional
 
 from holmes_fleet import __version__
-from holmes_fleet.client import Address, FleetError
+from holmes_fleet import incidents
+from holmes_fleet.client import Address, FleetError, command_name
+from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.puller import Puller, PullResult
 from holmes_fleet.sshkeys import SshKeyError, ensure_key, known_hosts_line, pick, scan
-from holmes_fleet.store import Server, Store, StoreError
+from holmes_fleet.store import Server, Store, StoreError, default_home, export_to, import_from
 
 USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}\$?$")  # also domain logins: jo@corp.example
 HOST = re.compile(r"^(?:\[(?P<v6>[0-9a-fA-F:.]+)\]|(?P<host>[A-Za-z0-9][A-Za-z0-9.-]{0,252}))(?::(?P<port>\d{1,5}))?$")
@@ -88,6 +95,14 @@ def _confirm(question: str) -> bool:
         return input(question).strip().lower() in ("y", "yes")
     except EOFError:
         return False
+
+
+def C() -> str:
+    return command_name()
+
+
+def _start_hint() -> str:
+    return os.environ.get("HOLMES_FLEET_START") or f"{C()} run"
 
 
 def _status_path(store: Store) -> str:
@@ -152,19 +167,18 @@ def overview(store: Store, out=None) -> int:
     servers = store.servers()
     out.write(f"holmes-fleet {__version__} · {len(servers)} server(s) · data in {store.home}\n\n")
     if not servers:
-        out.write("No servers yet. Add the first one:\n  holmes-fleet add web-01 holmes@10.0.0.5\n")
+        out.write(f"No servers yet. Add the first one:\n  {C()} add web-01 holmes@10.0.0.5\n")
         return 0
     running = _puller_running(store)
     if running:
         out.write(f"  Pulling:  running · last round {_ago(running, now)}\n\n")
     else:
-        out.write("  Pulling:  NOT RUNNING · start it with:  holmes-fleet run\n\n")
-    alerts = store.open_alerts()
-    per_server = {}
-    for a in alerts:
-        per_server[a["server"]] = per_server.get(a["server"], 0) + 1
-    counts = store.counts()
-    rows = [["SERVER", "ADDRESS", "STATUS", "WATCHER", "APPS", "OPEN ALERTS", "LAST 24 H", "LAST PULL"]]
+        out.write(f"  Pulling:  NOT RUNNING · start it with:  {_start_hint()}\n\n")
+    active = incidents.listing(store)
+    per_server: dict = {}
+    for inc in active:
+        per_server[inc["server"]] = per_server.get(inc["server"], 0) + 1
+    rows = [["SERVER", "ADDRESS", "STATUS", "WATCHER", "APPS", "INCIDENTS", "LAST PULL"]]
     for s in servers:
         apps = "-"
         if s.inventory:
@@ -173,7 +187,7 @@ def overview(store: Store, out=None) -> int:
         if watcher == "not running":
             watcher = "NOT RUNNING"
         rows.append([s.name, str(s.address), _server_state(s, now), watcher, apps,
-                     str(per_server.get(s.name, 0)), str(counts.get(s.name, (0, 0))[0]), _ago(s.last_ok_at, now)])
+                     str(per_server.get(s.name, 0)), _ago(s.last_ok_at, now)])
     _table(rows, out)
     problems = [s for s in servers if s.last_error]
     if problems:
@@ -184,13 +198,27 @@ def overview(store: Store, out=None) -> int:
     for s in missed:
         out.write(f"  {s.name}: {s.missed_signals} signal(s) were lost on the server before they could be pulled\n")
     out.write("\n")
-    if alerts:
-        out.write(f"  OPEN ALERTS ({len(alerts)})\n")
-        _table([[r[1], r[2], r[3], r[4], r[5]] for r in (_signal_row(a) for a in alerts)], out)
+    if active:
+        out.write(f"  OPEN INCIDENTS ({len(active)})\n")
+        _incident_table(active, out, now)
+        out.write(f"\nOne incident:  {C()} incident <#>    All, also resolved:  {C()} incidents --all\n")
     else:
-        out.write("  Open alerts: none\n")
-    out.write("\nAll signals:  holmes-fleet signals    One signal:  holmes-fleet show <id>\n")
+        out.write("  Open incidents: none\n")
+        out.write(f"\nPast incidents:  {C()} incidents --all\n")
     return 0
+
+
+def _incident_table(rows, out, now: float) -> None:
+    table = [["#", "SEVERITY", "STATUS", "TITLE", "SINCE", "SIGNALS"]]
+    for inc in rows:
+        status = inc["status"]
+        if inc["investigation"] == "wanted" and status == "open":
+            status = "open, to investigate"
+        if inc["reopen_count"]:
+            status += f" (reopened {inc['reopen_count']}x)"
+        table.append([str(inc["id"]), inc["severity"], status, inc["title"][:90],
+                      _ago(inc["opened_at"], now), str(inc["signal_count"])])
+    _table(table, out)
 
 
 def _install_hint(store: Store, server: Server, out) -> None:
@@ -199,7 +227,7 @@ def _install_hint(store: Store, server: Server, out) -> None:
         f"\n{server.name} does not accept the control plane yet. On {server.address.host}, copy the holmes_node\n"
         f"folder there and, as the user {server.address.user}, run:\n\n"
         f"  sh holmes_node/install.sh --key \"{public}\"\n\n"
-        f"Then check:  holmes-fleet pull {server.name}\n"
+        f"Then check:  {C()} pull {server.name}\n"
     )
 
 
@@ -233,22 +261,26 @@ def cmd_add(store: Store, args: argparse.Namespace, out=None) -> int:
     address = parse_address(args.address)
     name = args.name
     if any(s.name == name for s in store.servers()):
-        raise StoreError(f"there is already a server named {name} (holmes-fleet remove {name} first)")
+        raise StoreError(f"there is already a server named {name} ({C()} remove {name} first)")
     ensure_key(store.key_path)
     key = _pin(name, address, args.fingerprint, args.yes, out)
     server = store.add_server(name, address, known_hosts_line(name, key), key.fingerprint)
     out.write(f"Added {name} ({address}), host key pinned.\n")
     result = Puller(store).pull(name)
+    IncidentEngine(store).process()
     if result.ok:
         s = store.server(name)
         apps = sum(1 for a in (s.inventory or {}).get("apps", []) if a.get("role") == "app")
         out.write(f"Connected: holmes-node {s.agent_version} on {s.hostname}, watcher "
-                  f"{(s.watcher or {}).get('state', '?')}, {apps} apps, {result.new_signals} signal(s) pulled.\n"
-                  "Keep it updated with:  holmes-fleet run\n")
+                  f"{(s.watcher or {}).get('state', '?')}, {apps} apps, {result.new_signals} signal(s) pulled.\n")
+        if _puller_running(store):
+            out.write("The running puller keeps it up to date from now on.\n")
+        else:
+            out.write(f"Keep it up to date with:  {_start_hint()}\n")
     elif result.error_kind == "auth":
         _install_hint(store, server, out)
     else:
-        out.write(f"Not connected yet: {result.error}\nTry again with:  holmes-fleet pull {name}\n")
+        out.write(f"Not connected yet: {result.error}\nTry again with:  {C()} pull {name}\n")
     return 0
 
 
@@ -294,8 +326,9 @@ def cmd_pull(store: Store, args: argparse.Namespace, out=None) -> int:
     out = out or sys.stdout
     names = [store.server(args.name).name] if args.name else None
     results = Puller(store).pull_all(names)
+    IncidentEngine(store).process()
     if not results:
-        out.write("No servers yet. Add one:  holmes-fleet add web-01 holmes@10.0.0.5\n")
+        out.write(f"No servers yet. Add one:  {C()} add web-01 holmes@10.0.0.5\n")
         return 0
     return _print_results(results, out)
 
@@ -306,9 +339,23 @@ def cmd_run(store: Store, args: argparse.Namespace) -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     interval = max(5.0, args.interval)
-    logging.getLogger("holmes_fleet").info("pulling %d server(s) every %.0fs; data in %s; Ctrl+C to stop",
-                                           len(store.servers()), interval, store.home)
-    Puller(store).run(stop, interval=interval, on_cycle=lambda results: _write_status(store, results))
+    logging.getLogger("holmes_fleet").info("pulling every server every %.0fs (servers added later included); "
+                                           "data in %s", interval, store.home)
+    engine = IncidentEngine(store)
+    log = logging.getLogger("holmes_fleet")
+
+    def after_round(results: List[PullResult]) -> None:
+        changed = engine.process()
+        for incident_id in changed.opened:
+            inc = incidents.get(store, incident_id)
+            log.warning("incident #%d opened (%s): %s", incident_id, inc["severity"], inc["title"])
+        for incident_id in changed.reopened:
+            log.warning("incident #%d reopened: %s", incident_id, incidents.get(store, incident_id)["title"])
+        for incident_id in changed.resolved:
+            log.info("incident #%d resolved automatically", incident_id)
+        _write_status(store, results)
+
+    Puller(store).run(stop, interval=interval, on_cycle=after_round)
     return 0
 
 
@@ -334,7 +381,7 @@ def cmd_show(store: Store, args: argparse.Namespace, out=None) -> int:
     out = out or sys.stdout
     rows = store.find_signal(args.id)
     if not rows:
-        sys.stderr.write(f"holmes-fleet: no signal {args.id!r}; see: holmes-fleet signals\n")
+        sys.stderr.write(f"holmes-fleet: no signal {args.id!r}; see: {C()} signals\n")
         return 1
     if len(rows) > 1:
         out.write("More than one signal starts with that; be more specific:\n")
@@ -372,6 +419,102 @@ def cmd_show(store: Store, args: argparse.Namespace, out=None) -> int:
     return 0
 
 
+def cmd_incidents(store: Store, args: argparse.Namespace, out=None) -> int:
+    out = out or sys.stdout
+    if args.server:
+        store.server(args.server)
+    rows = incidents.listing(store, include_resolved=args.all, server=args.server, limit=args.limit)
+    if not rows:
+        out.write("No open incidents." + ("" if args.all else f"  Past ones:  {C()} incidents --all") + "\n")
+        return 0
+    _incident_table(rows, out, time.time())
+    out.write(f"\nOne incident:  {C()} incident <#>\n")
+    return 0
+
+
+def _incident(store: Store, ident: str):
+    try:
+        number = int(ident.lstrip("#"))
+    except ValueError:
+        raise StoreError(f"{ident!r} is not an incident number; see: {C()} incidents") from None
+    inc = incidents.get(store, number)
+    if inc is None:
+        raise StoreError(f"no incident #{number}; see: {C()} incidents --all")
+    return inc
+
+
+def _when(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def cmd_incident(store: Store, args: argparse.Namespace, out=None) -> int:
+    out = out or sys.stdout
+    inc = _incident(store, args.id)
+    out.write(f"#{inc['id']}  {inc['title']}\n")
+    status = inc["status"]
+    if inc["status"] == "resolved":
+        status += f" ({'automatically' if inc['resolved_by'] == 'auto' else 'by an engineer'}, {_when(inc['resolved_at'])})"
+    facts = [
+        ("severity", inc["severity"]), ("status", status), ("server", inc["server"]),
+        ("affects", ", ".join(f"{k} {n}" if k != "host" else "the host" for k, _, n in json.loads(inc["subjects"]))),
+        ("kind", ", ".join(json.loads(inc["categories"]))),
+        ("started", _when(inc["opened_at"])), ("last signal", _when(inc["last_signal_at"])),
+        ("still firing", ", ".join(f.split(":", 1)[0].replace("_", " ") for f in json.loads(inc["firing"]))),
+        ("reopened", f"{inc['reopen_count']} time(s)" if inc["reopen_count"] else ""),
+        ("investigation", {"wanted": "will be investigated automatically (high/critical)",
+                           "none": f"not automatic for {inc['severity']} incidents"}.get(inc["investigation"],
+                                                                                      inc["investigation"])),
+    ]
+    for key, value in facts:
+        if value:
+            out.write(f"  {key + ':':<15}{value}\n")
+    out.write("\n  TIMELINE\n")
+    _table([[_when(e["ts"]), e["kind"], e["text"][:140]] for e in incidents.timeline(store, inc["id"])], out)
+    sigs = incidents.signals_of(store, inc["id"])
+    files = [(sig, incidents.evidence_files(store, sig)) for sig in sigs]
+    files = [(sig, f) for sig, f in files if f]
+    out.write("\n  EVIDENCE\n")
+    if not files:
+        pending = any(sig["evidence"] == "pending" for sig in sigs)
+        out.write("    not pulled yet\n" if pending else "    none captured for these signals\n")
+    for sig, paths in files:
+        out.write(f"    {sig['rule'].replace('_', ' ')} at {_when(sig['ts'])}:\n")
+        for path in paths:
+            out.write(f"      {path}\n")
+    out.write(f"\n  {C()} ack {inc['id']}   ·   {C()} resolve {inc['id']}   ·   {C()} delete {inc['id']}\n")
+    return 0
+
+
+def cmd_ack(store: Store, args: argparse.Namespace, out=None) -> int:
+    out = out or sys.stdout
+    inc = _incident(store, args.id)
+    result = incidents.acknowledge(store, inc["id"])
+    out.write({"acknowledged": f"#{inc['id']} acknowledged.\n",
+               "resolved": f"#{inc['id']} is already resolved.\n"}.get(result, f"#{inc['id']} was already {result}.\n"))
+    return 0
+
+
+def cmd_resolve(store: Store, args: argparse.Namespace, out=None) -> int:
+    out = out or sys.stdout
+    inc = _incident(store, args.id)
+    result = incidents.resolve(store, inc["id"])
+    out.write(f"#{inc['id']} resolved. If the problem comes back, it reopens.\n" if result == "resolved"
+              and inc["status"] != "resolved" else f"#{inc['id']} was already resolved.\n")
+    return 0
+
+
+def cmd_delete(store: Store, args: argparse.Namespace, out=None) -> int:
+    out = out or sys.stdout
+    found = [_incident(store, i) for i in args.ids]
+    names = ", ".join(f"#{i['id']}" for i in found)
+    if not args.yes and not _confirm(f"Delete {names} with their signals and evidence, for good? [y/N] "):
+        out.write("Nothing deleted." + ("" if sys.stdin.isatty() else " Pass --yes to confirm.") + "\n")
+        return 1
+    incidents.delete(store, [i["id"] for i in found])
+    out.write(f"Deleted {names}.\n")
+    return 0
+
+
 def cmd_key(store: Store, args: argparse.Namespace, out=None) -> int:
     out = out or sys.stdout
     public = ensure_key(store.key_path)
@@ -387,6 +530,15 @@ def cmd_call(store: Store, args: argparse.Namespace, out=None) -> int:
     with Puller(store).ssh_connection(server) as conn:
         result = conn.call(args.method, params)
     out.write(json.dumps(result, indent=2, default=str) + "\n")
+    return 0
+
+
+def cmd_export(store: Store, args: argparse.Namespace) -> int:
+    if sys.stdout.isatty():
+        sys.stderr.write(f"holmes-fleet: send it to a file:  {C()} export > holmes-fleet-backup.tar.gz\n")
+        return 1
+    export_to(store, sys.stdout.buffer)
+    sys.stdout.buffer.flush()
     return 0
 
 
@@ -407,6 +559,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--interval", type=float, default=30.0, help="seconds between rounds (default 30)")
     pull = sub.add_parser("pull", help="pull once now")
     pull.add_argument("name", nargs="?", help="only this server")
+
+    incs = sub.add_parser("incidents", help="open incidents (--all: also resolved)")
+    incs.add_argument("server", nargs="?", help="only this server")
+    incs.add_argument("--all", action="store_true", help="include resolved incidents")
+    incs.add_argument("--limit", type=int, default=100, help=argparse.SUPPRESS)
+    one = sub.add_parser("incident", help="one incident: timeline, evidence")
+    one.add_argument("id", help="incident number")
+    ack = sub.add_parser("ack", help="acknowledge an incident (someone is on it)")
+    ack.add_argument("id")
+    res = sub.add_parser("resolve", help="resolve an incident (it reopens if the problem comes back)")
+    res.add_argument("id")
+    dele = sub.add_parser("delete", help="delete incidents with their evidence")
+    dele.add_argument("ids", nargs="+", metavar="id")
+    dele.add_argument("--yes", action="store_true", help="don't ask")
 
     sigs = sub.add_parser("signals", help="what the servers detected")
     sigs.add_argument("name", nargs="?", help="only this server")
@@ -432,18 +598,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     call.add_argument("name")
     call.add_argument("method")
     call.add_argument("params", nargs="?")
-    sub._choices_actions = [a for a in sub._choices_actions if a.dest != "call"]  # keep it out of --help
+    hidden = ("call", "status")
+
+    exp = sub.add_parser("export", help="back up everything as tar.gz on stdout (to move the control plane)")
+    imp = sub.add_parser("import", help="restore an export (stdin) into an empty data folder")
+    sub.add_parser("status")  # same as no command; lets wrappers always pass one
+    del exp, imp
+    sub._choices_actions = [a for a in sub._choices_actions if a.dest not in hidden]  # keep them out of --help
 
     args = parser.parse_args(argv)
+    if args.cmd == "import":
+        if sys.stdin.isatty():
+            sys.stderr.write(f"holmes-fleet: give it the file:  {C()} import < holmes-fleet-backup.tar.gz\n")
+            return 1
+        try:
+            servers = import_from(args.home or default_home(), sys.stdin.buffer)
+        except (StoreError, OSError, tarfile.TarError) as e:
+            sys.stderr.write(f"holmes-fleet: {e}\n")
+            return 1
+        print(f"Restored: {servers} server(s), with their incidents and evidence.")
+        return 0
     try:
         store = Store(args.home)
     except OSError as e:
         sys.stderr.write(f"holmes-fleet: cannot open the data folder: {e}\n")
         return 1
-    commands = {"add": cmd_add, "run": cmd_run, "pull": cmd_pull, "signals": cmd_signals, "show": cmd_show,
-                "key": cmd_key, "trust": cmd_trust, "remove": cmd_remove, "call": cmd_call}
+    commands = {"incidents": cmd_incidents, "incident": cmd_incident, "ack": cmd_ack, "resolve": cmd_resolve,
+                "delete": cmd_delete, "add": cmd_add, "run": cmd_run, "pull": cmd_pull, "signals": cmd_signals, "show": cmd_show,
+                "key": cmd_key, "export": cmd_export, "trust": cmd_trust, "remove": cmd_remove, "call": cmd_call}
     try:
-        if args.cmd is None:
+        if args.cmd in (None, "status"):
             return overview(store)
         return commands[args.cmd](store, args)
     except (StoreError, SshKeyError, FleetError) as e:

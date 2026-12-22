@@ -14,19 +14,22 @@ is stored, so a compromised server can't break the store or fill the disk.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shutil
 import sqlite3
+import tarfile
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from holmes_fleet.client import Address
+from holmes_fleet.client import Address, command_name
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SIGNAL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
@@ -80,6 +83,35 @@ CREATE TABLE IF NOT EXISTS signals (
 CREATE INDEX IF NOT EXISTS signals_by_time ON signals (ts);
 CREATE INDEX IF NOT EXISTS signals_by_fp ON signals (server, fingerprint, ts);
 CREATE INDEX IF NOT EXISTS signals_pending ON signals (server, evidence);
+CREATE TABLE IF NOT EXISTS incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server TEXT NOT NULL,
+    title TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    category TEXT NOT NULL,
+    status TEXT NOT NULL,            -- open | investigating | investigated | acknowledged | resolved
+    opened_at REAL NOT NULL,         -- server time of the first signal
+    last_signal_at REAL NOT NULL,    -- server time of the newest signal
+    last_activity_at REAL NOT NULL,  -- control plane time of the newest signal (for auto-resolve)
+    last_event_at REAL,              -- control plane time of the newest one-off event (OOM kill, crash)
+    resolved_at REAL,
+    resolved_by TEXT,                -- auto | user
+    acknowledged_at REAL,
+    reopen_count INTEGER NOT NULL DEFAULT 0,
+    signal_count INTEGER NOT NULL DEFAULT 0,
+    subjects TEXT NOT NULL,          -- JSON [[kind, id, name], ...]
+    categories TEXT NOT NULL,        -- JSON [category, ...]
+    firing TEXT NOT NULL,            -- JSON [fingerprint, ...] still firing
+    investigation TEXT NOT NULL      -- none | wanted | running | done | failed
+);
+CREATE INDEX IF NOT EXISTS incidents_by_status ON incidents (status, server);
+CREATE TABLE IF NOT EXISTS incident_events (
+    incident_id INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS incident_events_by_incident ON incident_events (incident_id, ts);
 """
 
 
@@ -173,6 +205,25 @@ def clean_signal(raw: Any) -> Optional[Dict[str, Any]]:
     return clean
 
 
+class _Tx:
+    def __init__(self, store: "Store") -> None:
+        self.store = store
+
+    def __enter__(self) -> sqlite3.Connection:
+        self.store._lock.acquire()
+        self.store._db.execute("BEGIN")
+        return self.store._db
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            if exc_type is None:
+                self.store._db.execute("COMMIT")
+            else:
+                self.store._db.execute("ROLLBACK")
+        finally:
+            self.store._lock.release()
+
+
 class Store:
     def __init__(self, home: Optional[str] = None) -> None:
         self.home = home or default_home()
@@ -190,7 +241,11 @@ class Store:
         with self._lock, self._db:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(_SCHEMA)
-            self._db.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+            columns = {r["name"] for r in self._db.execute("PRAGMA table_info(signals)")}
+            if "incident_id" not in columns:  # schema 1 -> 2; NULL = not placed in an incident yet
+                self._db.execute("ALTER TABLE signals ADD COLUMN incident_id INTEGER")
+            self._db.execute("CREATE INDEX IF NOT EXISTS signals_unplaced ON signals (incident_id)")
+            self._db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
     # ------------------------------------------------------------ paths
 
@@ -209,6 +264,15 @@ class Store:
 
     def close(self) -> None:
         self._db.close()
+
+    # for the incident engine: one lock, one connection
+    def tx(self):
+        """``with store.tx() as db:`` runs in one transaction, holding the store lock."""
+        return _Tx(self)
+
+    def query(self, sql: str, params: tuple = ()) -> List[sqlite3.Row]:
+        with self._lock:
+            return self._db.execute(sql, params).fetchall()
 
     # ---------------------------------------------------------- servers
 
@@ -251,7 +315,7 @@ class Store:
         with self._lock:
             row = self._db.execute("SELECT * FROM servers WHERE name=?", (name,)).fetchone()
         if row is None:
-            raise StoreError(f"no server named {name!r}; see: holmes-fleet")
+            raise StoreError(f"no server named {name!r}; see: {command_name()}")
         return Server.from_row(row)
 
     def servers(self) -> List[Server]:
@@ -271,9 +335,10 @@ class Store:
 
     # ---------------------------------------------------------- signals
 
-    def add_signals(self, server: str, signals: Iterable[Dict[str, Any]], cursor: int) -> int:
+    def add_signals(self, server: str, signals: Iterable[Dict[str, Any]], cursor: int,
+                    received_at: Optional[float] = None) -> int:
         """Store cleaned signals and move the cursor, in one transaction. Returns how many were new."""
-        now = time.time()
+        now = received_at or time.time()
         new = 0
         with self._lock, self._db:
             for s in signals:
@@ -288,6 +353,18 @@ class Store:
                 new += cur.rowcount
             self._db.execute("UPDATE servers SET cursor=? WHERE name=?", (cursor, server))
         return new
+
+    def add_local_signal(self, server: str, sig: Dict[str, Any], received_at: Optional[float] = None) -> None:
+        """A signal the control plane raises itself (server unreachable). Ignored if already stored."""
+        kind, subject_id, name = sig["subject"]
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO signals (server, id, seq, ts, rule, status, severity, subject_kind, "
+                "subject_id, subject_name, fingerprint, message, repeat_of, evidence, data, received_at) "
+                "VALUES (?,?,0,?,?,?,?,?,?,?,?,?,NULL,'none','{}',?)",
+                (server, sig["id"], sig["ts"], sig["rule"], sig["status"], sig["severity"], kind, subject_id, name,
+                 f"{sig['rule']}:{kind}:{subject_id}", sig["message"][:2000], received_at or time.time()),
+            )
 
     def signals(self, server: Optional[str] = None, limit: int = 50) -> List[sqlite3.Row]:
         query = "SELECT * FROM signals" + (" WHERE server=?" if server else "") + " ORDER BY ts DESC, seq DESC LIMIT ?"
@@ -336,3 +413,67 @@ class Store:
                 "SELECT server, SUM(ts >= ?) AS recent, COUNT(*) AS total FROM signals GROUP BY server", (since,)
             ).fetchall()
         return {r["server"]: (r["recent"] or 0, r["total"]) for r in rows}
+
+
+# ------------------------------------------------------------ backup / move
+
+
+def export_to(store: Store, fileobj) -> None:
+    """Write the whole data folder as tar.gz to ``fileobj``. Safe while pulling: the database
+    is copied with SQLite's backup API, so the copy is consistent."""
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot = os.path.join(tmp, "fleet.db")
+        dest = sqlite3.connect(snapshot)
+        with store._lock:
+            store._db.backup(dest)
+        dest.close()
+        with tarfile.open(fileobj=fileobj, mode="w|gz") as tar:
+            tar.add(snapshot, arcname="fleet.db")
+            for sub in ("ssh", "evidence"):
+                path = os.path.join(store.home, sub)
+                if os.path.isdir(path):
+                    tar.add(path, arcname=sub, filter=_no_partials)
+
+
+def _no_partials(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
+    return None if info.name.endswith((".part", ".tmp")) else info
+
+
+def import_from(home: str, fileobj) -> int:
+    """Restore an export into an empty data folder. Returns how many servers it holds."""
+    if os.path.exists(os.path.join(home, "fleet.db")):
+        existing = Store(home)
+        try:
+            if existing.servers():
+                raise StoreError(f"{home} already has servers; restore only into an empty data folder")
+        finally:
+            existing.close()
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    with tarfile.open(fileobj=fileobj, mode="r|gz") as tar:
+        for member in tar:
+            name = os.path.normpath(member.name)
+            top = name.split(os.sep, 1)[0]
+            if (name.startswith(("/", "..")) or top not in ("fleet.db", "ssh", "evidence")
+                    or not (member.isfile() or member.isdir())):
+                raise StoreError(f"not a holmes-fleet backup (unexpected entry {member.name!r})")
+            target = os.path.join(home, name)
+            if member.isdir():
+                os.makedirs(target, mode=0o700, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+            source = tar.extractfile(member)
+            assert source is not None
+            fd = os.open(target + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(source, out)
+            os.replace(target + ".tmp", target)
+    for wal in ("fleet.db-wal", "fleet.db-shm"):
+        try:
+            os.remove(os.path.join(home, wal))
+        except OSError:
+            pass
+    restored = Store(home)
+    try:
+        return len(restored.servers())
+    finally:
+        restored.close()

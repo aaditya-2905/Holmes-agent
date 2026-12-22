@@ -1,0 +1,39 @@
+# Holmes fleet control plane: pulls signals from your servers over SSH and turns them into incidents.
+# Use it through ./fleet:
+#
+#   ./fleet start                          build and start (keeps running, restarts on boot)
+#   ./fleet add web-01 holmes@10.0.0.5     add a server
+#   ./fleet                                every server at a glance, open incidents
+#
+# Everything is in the volume holmes-fleet_fleet-data (./fleet backup / ./fleet restore to move it).
+# The container runs as a non-root user with no capabilities and a read-only filesystem. It opens no
+# ports: it only makes outgoing SSH connections.
+
+name: holmes-fleet
+
+services:
+  fleet:
+    build:
+      context: .
+      dockerfile: local-sre/fleet.Dockerfile
+    image: holmes-fleet:latest
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      HOLMES_FLEET_CMD: ./fleet              # hints printed by the tool name the wrapper
+      HOLMES_FLEET_START: ./fleet start
+    volumes:
+      - fleet-data:/data
+      - /etc/localtime:/etc/localtime:ro      # times in your timezone
+    extra_hosts:
+      - host.docker.internal:host-gateway     # servers reachable only from this machine: add them as user@host.docker.internal
+    init: false                               # the image runs tini already
+    mem_limit: 512m
+
+volumes:
+  fleet-data:

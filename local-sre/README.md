@@ -49,7 +49,8 @@ of their listed apps (HTTP 403), so use the paid `thinkingmachines/inkling` if y
 | `k8s/holmes-readonly-rbac.yaml` | Read-only Kubernetes identity (no Secrets) for the production stack |
 | `FLEET_PLAN.md` | Fleet SRE design (control plane + one node agent per server) and build phases |
 | `FLEET_FEATURES.md` | Fleet SRE features, responsibilities of each part, and status (draft) |
-| `../holmes_fleet/` | Fleet control plane: servers, SSH puller, store (`python3 -m holmes_fleet`) |
+| `../holmes_fleet/` | Fleet control plane: servers, SSH puller, incidents, store (`../fleet` runs it in a container) |
+| `fleet.Dockerfile` | Image for the fleet control plane (used by `../docker-compose.fleet.yaml`) |
 | `../holmes_node/` | Fleet node agent: non-root discovery, detection, evidence capture and the SSH endpoint for the control plane (`python3 -m holmes_node`; install with `sh holmes_node/install.sh`) |
 
 Edits to `config.yaml` or `toolsets/` take effect on `docker compose restart agent` from the repo root (they are mounted).

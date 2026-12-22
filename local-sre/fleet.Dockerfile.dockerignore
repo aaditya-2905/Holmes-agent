@@ -1,0 +1,4 @@
+# Only the control plane goes into the fleet image.
+*
+!holmes_fleet/**
+holmes_fleet/**/__pycache__

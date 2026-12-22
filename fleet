@@ -1,0 +1,81 @@
+#!/bin/sh
+# The Holmes fleet control plane, in a container. Needs only Docker with Compose.
+#
+#   ./fleet start                         build (first time) and start pulling, in the background
+#   ./fleet add web-01 holmes@10.0.0.5    add a server
+#   ./fleet                               every server at a glance, open incidents
+#   ./fleet incidents | incident N | ack N | resolve N
+#   ./fleet logs | stop | backup | restore FILE
+#   ./fleet help                          every command
+set -eu
+cd "$(dirname "$0")"
+COMPOSE="docker compose -f docker-compose.fleet.yaml"
+QUIET="docker compose --progress quiet -f docker-compose.fleet.yaml"
+VOLUME="holmes-fleet_fleet-data"
+
+running() { [ -n "$($COMPOSE ps -q --status running fleet 2>/dev/null)" ]; }
+tty_flag() { if [ -t 0 ] && [ -t 1 ]; then echo ""; else echo "-T"; fi; }
+image() { docker image inspect holmes-fleet:latest >/dev/null 2>&1 || $COMPOSE build; }
+
+# Run holmes-fleet inside the running container, or in a one-off one.
+# Always pass a command: an empty one would start the image's default (the puller).
+fleet() {
+    [ $# -gt 0 ] || set -- status
+    if running; then
+        # shellcheck disable=SC2046
+        $COMPOSE exec $(tty_flag) fleet holmes-fleet "$@"
+    else
+        image
+        # shellcheck disable=SC2046
+        $QUIET run --rm --no-deps $(tty_flag) fleet "$@"
+    fi
+}
+
+case "${1:-}" in
+    start)
+        $COMPOSE up -d --build
+        sleep 3
+        fleet
+        ;;
+    stop)
+        $COMPOSE down
+        echo "Stopped. Data kept in the volume $VOLUME; start again with: ./fleet start"
+        ;;
+    logs)
+        exec $COMPOSE logs -f --tail=100 fleet
+        ;;
+    run)
+        echo "Use ./fleet start: it runs the puller in the background and restarts it on boot." >&2
+        exit 2
+        ;;
+    backup)
+        file="${2:-holmes-fleet-backup-$(date +%Y%m%d-%H%M%S).tar.gz}"
+        umask 077
+        if running; then
+            $COMPOSE exec -T fleet holmes-fleet export > "$file"
+        else
+            image
+            $QUIET run --rm --no-deps -T fleet export > "$file"
+        fi
+        echo "Backed up to $file (it contains the control plane's SSH key: keep it private)."
+        ;;
+    restore)
+        file="${2:?usage: ./fleet restore holmes-fleet-backup-....tar.gz}"
+        [ -f "$file" ] || { echo "no file $file" >&2; exit 1; }
+        if running; then
+            echo "Stop it first: ./fleet stop" >&2
+            exit 1
+        fi
+        image
+        $QUIET run --rm --no-deps -T fleet import < "$file"
+        echo "Start it with: ./fleet start"
+        ;;
+    help|-h|--help)
+        sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+        echo
+        fleet --help
+        ;;
+    *)
+        fleet "$@"
+        ;;
+esac

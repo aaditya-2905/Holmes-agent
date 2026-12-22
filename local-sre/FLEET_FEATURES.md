@@ -118,12 +118,14 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 
 | Feature | Status |
 |---|---|
-| One problem = one incident (repeats are counted, not duplicated) | 📋 |
-| Related signals grouped (memory pressure → OOM kill → app crash = one incident) | 📋 |
-| Statuses: open → investigating → investigated → acknowledged → resolved; reopened if it recurs | 📋 |
-| Auto-resolve when the signal clears and stays clear | 📋 |
-| "Server unreachable" incident when a server stops answering | 📋 |
-| Severity, category, server and app on every incident | 📋 |
+| One problem = one incident (repeats are counted, not duplicated) | ✅ |
+| Related signals grouped (memory pressure → OOM kill → app crash = one incident) | ✅ |
+| Statuses: open → investigating → investigated → acknowledged → resolved; reopened if it recurs | ✅ (investigating/investigated set by the investigator, next) |
+| Auto-resolve when the signal clears and stays clear (10 min; 60 min after a one-off event such as an OOM kill) | ✅ |
+| "Server unreachable" incident when a server stops answering for 2 min (critical if its host key changed) | ✅ |
+| Severity, category, server and app on every incident | ✅ |
+| Timeline per incident; acknowledge, resolve, delete (with its evidence) | ✅ |
+| Control plane runs as one container (`./fleet start`); backup and restore to move it | ✅ |
 
 ### 7. AI investigation (control plane)
 

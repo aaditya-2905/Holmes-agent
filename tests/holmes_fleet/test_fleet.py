@@ -8,6 +8,7 @@ import pytest
 
 from holmes_fleet import cli
 from holmes_fleet.client import Address, Connection, FleetError, explain, ssh_argv
+from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.puller import Puller
 from holmes_fleet.sshkeys import HostKey, known_hosts_line, parse_scan, pick
 from holmes_fleet.store import Store, StoreError, clean_signal
@@ -303,11 +304,12 @@ def test_overview_and_show(tmp_path, node, monkeypatch):
     _record(spool, "host_memory")
     store, puller = _fleet(tmp_path, connect)
     puller.pull("web-01")
+    IncidentEngine(store).process()
     out = io.StringIO()
     cli.overview(store, out)
     text = out.getvalue()
     assert "web-01" in text and "holmes@10.0.0.5" in text and "ok" in text
-    assert "OPEN ALERTS (1)" in text and "NOT RUNNING" in text
+    assert "OPEN INCIDENTS (1)" in text and "NOT RUNNING" in text
     out = io.StringIO()
     assert cli.cmd_show(store, type("A", (), {"id": sig.id})(), out) == 0
     assert "signal.json" in out.getvalue() and "oom kill" in out.getvalue()

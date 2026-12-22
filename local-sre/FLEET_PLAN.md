@@ -94,7 +94,7 @@ A Podman container started by a systemd unit is merged into that unit's app.
 | **1c** | `holmes-node serve` JSON-RPC over stdio: `hello`, `inventory`, `signals.since(cursor)`, `evidence.list`/`evidence.get`, `logs.tail`, `tools.list`/`tool.run` (15 allow-listed read-only tools), `config.get`/`config.set` (policy-checked; servers can lock it with `"remote_changes": false`); every call written to `audit.log` | **done**: tested over a real sshd with the locked-down key |
 | **1d** | Install script (non-root: user service + linger, or system unit with `User=`), `authorized_keys` line generator | **done**: `sh holmes_node/install.sh --key …`, `holmes-node authorize` |
 | **2a** | Control plane: server registry and enrollment (host key pinning), SSH puller using the OpenSSH client, SQLite store, evidence storage | **done**: `python3 -m holmes_fleet` (`add`, `run`, `pull`, `signals`, `show`, `trust`, `remove`, `key`) |
-| **2b** | Incident engine: fingerprinting, dedupe, correlation window, lifecycle (open → investigating → investigated → acknowledged → resolved, reopen), "server unreachable" incidents | next |
-| **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | |
+| **2b** | Incident engine: fingerprinting, dedupe, correlation window, lifecycle (open → investigating → investigated → acknowledged → resolved, reopen), "server unreachable" incidents; control plane as a container (`./fleet`) | **done**: `./fleet incidents`, `incident N`, `ack`, `resolve`, `delete`, `backup`, `restore` |
+| **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | next |
 | **3** | UI: Fleet (servers, apps, capabilities), Incidents (list, filters, detail with evidence/timeline/chat), per-app pages, log-source overrides | |
 | **4** | Notifications (Slack/email), mTLS transport, Kubernetes clusters | |

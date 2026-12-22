@@ -24,6 +24,11 @@ CALL_TIMEOUT = 90.0
 CONNECT_TIMEOUT = 15
 
 
+def command_name() -> str:
+    """How the operator runs this tool, for hints: "holmes-fleet", or "./fleet" in the container setup."""
+    return os.environ.get("HOLMES_FLEET_CMD") or "holmes-fleet"
+
+
 class FleetError(Exception):
     """Something the operator should read; ``kind`` says what went wrong."""
 
@@ -87,11 +92,11 @@ def explain(stderr: str, returncode: Optional[int], server: str) -> FleetError:
             or "host key for" in low and "has changed" in low:
         return FleetError(
             f"{server} presented a different host key than the one pinned: connection refused. If the server "
-            f"was reinstalled, check its new fingerprint and run: holmes-fleet trust {server}", "host_key")
+            f"was reinstalled, check its new fingerprint and run: {command_name()} trust {server}", "host_key")
     if "permission denied" in low:
         return FleetError(
             f"{server} did not accept the control plane key. Install the agent there with it "
-            f"(holmes-fleet add {server} shows how)", "auth")
+            f"({command_name()} key shows how)", "auth")
     for marker in ("could not resolve", "connection refused", "timed out", "no route to host",
                    "network is unreachable", "connection closed", "connection reset", "kex_exchange_identification",
                    "broken pipe"):

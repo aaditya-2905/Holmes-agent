@@ -34,7 +34,8 @@ changes below. Every other file, including the rest of `holmes/`, `server.py`, `
 | Added / changed | `holmes/utils/secret_guard.py`, `holmes/core/tools.py`, `holmes/plugins/toolsets/bash/common/bash.py`, `server.py` | Opt-in `HOLMES_PROTECT_SECRETS`: tools run without the agent's credentials in their environment, the server is non-dumpable, and its keys and kubeconfig token are redacted from tool output. Enabled by both compose files and `run.sh` |
 | Added | `docker-compose.prod.yaml`, `local-sre/config.prod.yaml`, `local-sre/server-setup.sh`, `local-sre/k8s/`, `local-sre/PRODUCTION.md` | Production / internal-server stack: read-only Docker socket proxy, API key and UI logins, audit log, resource limits, read-only Kubernetes identity |
 | Added | `holmes_node/`, `tests/holmes_node/` | **Fleet node agent (in development).** Runs on each server as a non-root user with only the Python standard library. Finds every app (systemd, Docker, Podman) and where it logs, watches them, captures evidence, and answers the control plane over SSH with read-only, allow-listed requests. Enforces a local path policy that refuses credential files. Non-root installer included. See [Fleet SRE](#fleet-sre-in-development) |
-| Added | `holmes_fleet/`, `tests/holmes_fleet/` | **Fleet control plane (in development).** Adds servers with pinned host keys, pulls their signals and evidence over SSH, and keeps everything in one portable folder (SQLite + files) |
+| Added | `holmes_fleet/`, `tests/holmes_fleet/` | **Fleet control plane (in development).** Adds servers with pinned host keys, pulls their signals and evidence over SSH, groups them into incidents (dedupe, correlation, reopen, auto-resolve, server unreachable), and keeps everything in one portable store (SQLite + files) |
+| Added | `fleet`, `docker-compose.fleet.yaml`, `local-sre/fleet.Dockerfile` | The control plane as a container: `./fleet start`, then `./fleet <command>` |
 | Added | `local-sre/FLEET_PLAN.md`, `local-sre/FLEET_FEATURES.md` | Design, build phases, features and responsibilities for the fleet setup |
 | Replaced | `README.md` | This file. Upstream's README is [on GitHub](https://github.com/HolmesGPT/holmesgpt#readme) |
 
@@ -102,44 +103,66 @@ Linux servers, cloud or on-premises:
 - **Each server enforces its own read-only policy**, so a compromised control plane still can't
   change a server or read its credentials.
 
-What works today: the whole server side (discovery, detection, evidence capture, the SSH
-endpoint, the installer) and the first part of the control plane (adding servers and pulling). Try it on any Linux machine, without root and without configuration:
+What works today: the server agent, and a control plane that pulls from the servers and turns what
+they detect into incidents. The AI investigation and the UI come next.
+
+### Quick start
+
+**1. Start the control plane** (on your machine; needs only Docker):
 
 ```bash
-python3 -m holmes_node                # what's going on: watcher, open alerts, last 24 hours
-python3 -m holmes_node inventory      # apps, their logs, and the exact commands to grant missing access
-python3 -m holmes_node inventory api  # one app in detail
-python3 -m holmes_node watch          # start watching (Ctrl+C to stop)
-python3 -m holmes_node signals        # everything it has detected
+./fleet start
 ```
 
-Every command prints for people; add `--json` for machines.
-
-To install it on a server, copy the `holmes_node` folder there and run the installer as the user
-that should run it (never root; a dedicated `holmes` user with shell `/bin/sh` is best):
+**2. Install the agent on each server**, as the user that should run it: never root; a dedicated
+`holmes` user with shell `/bin/sh` is best. `./fleet key` prints the exact line:
 
 ```bash
-scp -r holmes_node holmes@web-01:
-ssh holmes@web-01 sh holmes_node/install.sh --key "ssh-ed25519 AAAA... control-plane"
+./fleet key                                   # shows: sh holmes_node/install.sh --key "ssh-ed25519 ..."
+scp -r holmes_node holmes@10.0.0.5:
+ssh holmes@10.0.0.5 'sh holmes_node/install.sh --key "ssh-ed25519 AAAA... holmes-control-plane"'
 ```
 
-The installer starts the watcher as a service and adds the control plane's key, locked so that it can only
+The installer starts the watcher as a service and adds the control plane's key, locked so it can only
 run `holmes-node serve`: no shell, no port forwarding. If the user can't run services at boot, it
 prints the one `sudo` command an admin needs to run. Upgrade by running it again; remove with
 `--uninstall`.
 
-On the control plane (your machine for now), add the server and keep pulling:
+**3. Add the server** to the control plane. It shows the server's host key fingerprint: compare it
+with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server, then it is pinned.
 
 ```bash
-python3 -m holmes_fleet add web-01 holmes@10.0.0.5   # shows the host key fingerprint to confirm, then pins it
-python3 -m holmes_fleet key                          # the key to pass to install.sh --key
-python3 -m holmes_fleet run                          # pull every 30 s (Ctrl+C to stop)
-python3 -m holmes_fleet                              # every server at a glance, open alerts
-python3 -m holmes_fleet signals                      # everything detected; show <id> for one, with its evidence
+./fleet add web-01 holmes@10.0.0.5
 ```
 
-Everything the control plane keeps is in one folder (`~/.local/share/holmes-fleet`, or
-`$HOLMES_FLEET_HOME`): copy it to move the control plane.
+### Every day
+
+```bash
+./fleet                  # every server at a glance, open incidents
+./fleet incidents --all  # also the resolved ones
+./fleet incident 3       # one incident: what happened when, and its evidence files
+./fleet ack 3            # someone is on it
+./fleet resolve 3        # fixed (it reopens if the problem comes back)
+./fleet logs             # what the control plane is doing
+./fleet help             # every command
+```
+
+One problem is one incident: repeats are counted, and related signals on a server (memory high →
+OOM kill → crash) are grouped. Incidents close on their own once everything has cleared and stayed
+quiet, and reopen if the problem returns within a day. A server that stops answering becomes a
+"server can't be reached" incident. Nothing is deleted until you delete it (`./fleet delete 3`).
+
+**Moving the control plane** to another machine: `./fleet backup` there, then on the new machine
+`./fleet restore holmes-fleet-backup-....tar.gz` and `./fleet start`. The backup contains the
+control plane's SSH key, so keep it private.
+
+**Why the agent is not a container:** to see every app it needs the host's processes, cgroups and
+journal. In a container that means host PID namespace and the Docker socket, which is root on the
+server. As a plain non-root install it sees what it needs and nothing else.
+
+Without Docker, the same commands work as `python3 -m holmes_fleet ...` (data in
+`~/.local/share/holmes-fleet`), and on a server `python3 -m holmes_node` shows what the agent sees:
+its apps (`inventory`), what it detected (`signals`), and whether it is watching.
 
 - [`local-sre/FLEET_FEATURES.md`](local-sre/FLEET_FEATURES.md): every planned feature, which
   part is responsible for what, and the status of each.

@@ -127,7 +127,7 @@ class Puller:
             raw_max = max([cursor] + [s.get("seq", 0) for s in page["signals"]
                                       if isinstance(s, dict) and isinstance(s.get("seq"), int)])
             new_cursor = max(new_cursor, raw_max)  # never re-request a malformed signal forever
-            result.new_signals += self.store.add_signals(server.name, cleaned, new_cursor)
+            result.new_signals += self.store.add_signals(server.name, cleaned, new_cursor, self.clock())
             if not page.get("more") or new_cursor == cursor:
                 return
             cursor = new_cursor
