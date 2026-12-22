@@ -100,10 +100,14 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 
 | Feature | Status |
 |---|---|
-| Control plane pulls over SSH; no new ports, no hub, works across networks | 📋 |
+| Control plane pulls over SSH; no new ports, no hub, works across networks | ✅ |
+| The SSH client runs with no user config, only the control plane key, no agent, no forwarding, no passwords | ✅ |
+| Plain reasons when a server can't be pulled: unreachable, key refused, host key changed, agent problem, and since when | ✅ |
+| Nothing a server sends is trusted: every field checked and capped; evidence file names and sizes checked | ✅ |
+| Signals deleted on a server before they were pulled are counted and shown | ✅ |
 | SSH key locked to the agent only (`restrict,command=…`): no shell, no forwarding; optional `from=` address limit | ✅ |
 | Optional SSH certificate authority (`cert-authority`), no root needed on the server | ✅ server side · 📋 signing |
-| Server host keys pinned when a server is added | 📋 |
+| Server host keys pinned when a server is added (checked against the fingerprint you give or confirm); `trust` re-pins after a reinstall | ✅ |
 | Each server enforces its own read-only command allow-list and file path policy | ✅ |
 | The control plane names apps, log sources, evidence and tools by id; it never sends a path to read or a command to run | ✅ |
 | Every request from the control plane recorded on the server (`audit.log`) | ✅ |
