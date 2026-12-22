@@ -2,7 +2,8 @@
 
   holmes-fleet                         every server at a glance, open incidents
   holmes-fleet incidents [--all]       open incidents (--all: also resolved)
-  holmes-fleet incident N              one incident: timeline, signals, evidence
+  holmes-fleet incident N              one incident: AI report, timeline, evidence
+  holmes-fleet investigate N           have the AI investigate it now (high/critical ones: automatic)
   holmes-fleet ack N / resolve N       someone is on it / it's fixed (reopens if it comes back)
   holmes-fleet delete N                delete an incident with its evidence
   holmes-fleet add NAME USER@HOST      add a server (checks and pins its host key)
@@ -30,7 +31,7 @@ import time
 from typing import List, Optional
 
 from holmes_fleet import __version__
-from holmes_fleet import incidents
+from holmes_fleet import incidents, investigations
 from holmes_fleet.client import Address, FleetError, command_name
 from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.puller import Puller, PullResult
@@ -105,6 +106,30 @@ def _start_hint() -> str:
     return os.environ.get("HOLMES_FLEET_START") or f"{C()} run"
 
 
+def _ai_start_hint() -> str:
+    return os.environ.get("HOLMES_FLEET_AI_START") or "python3 -m holmes_fleet.investigator"
+
+
+def _ai_setup_hint() -> str:
+    return (os.environ.get("HOLMES_FLEET_AI_SETUP")
+            or "set MODEL and the provider's API key (e.g. ANTHROPIC_API_KEY) for the investigator, then restart it")
+
+
+def _ai_line(store: Store, now: float) -> str:
+    status = investigations.read_status(store, now)
+    if status is None:
+        return f"NOT RUNNING · start it with:  {_ai_start_hint()}"
+    if not status.get("configured"):
+        return f"NOT SET UP ({status.get('problem') or 'no model'}) · {_ai_setup_hint()}"
+    count, cost = investigations.spent(store, now)
+    line = f"{status.get('model')} · {count} investigation(s) in the last 24 h" + (f", ${cost:.2f}" if cost else "")
+    if status.get("busy"):
+        line += f" · investigating #{status['busy']} now"
+    if status.get("paused"):
+        line += f"\n            automatic investigations wait: {status['paused']}"
+    return line
+
+
 def _status_path(store: Store) -> str:
     return os.path.join(store.home, "puller.json")
 
@@ -167,13 +192,15 @@ def overview(store: Store, out=None) -> int:
     servers = store.servers()
     out.write(f"holmes-fleet {__version__} · {len(servers)} server(s) · data in {store.home}\n\n")
     if not servers:
+        out.write(f"  AI:       {_ai_line(store, now)}\n\n")
         out.write(f"No servers yet. Add the first one:\n  {C()} add web-01 holmes@10.0.0.5\n")
         return 0
     running = _puller_running(store)
     if running:
-        out.write(f"  Pulling:  running · last round {_ago(running, now)}\n\n")
+        out.write(f"  Pulling:  running · last round {_ago(running, now)}\n")
     else:
-        out.write(f"  Pulling:  NOT RUNNING · start it with:  {_start_hint()}\n\n")
+        out.write(f"  Pulling:  NOT RUNNING · start it with:  {_start_hint()}\n")
+    out.write(f"  AI:       {_ai_line(store, now)}\n\n")
     active = incidents.listing(store)
     per_server: dict = {}
     for inc in active:
@@ -212,8 +239,12 @@ def _incident_table(rows, out, now: float) -> None:
     table = [["#", "SEVERITY", "STATUS", "TITLE", "SINCE", "SIGNALS"]]
     for inc in rows:
         status = inc["status"]
-        if inc["investigation"] == "wanted" and status == "open":
-            status = "open, to investigate"
+        if status == "open" and inc["investigation"] in ("wanted", "queued"):
+            status = "open, AI queued"
+        elif status == "open" and inc["investigation"] == "failed":
+            status = "open, AI failed"
+        elif status == "investigated":
+            status = "AI report ready"
         if inc["reopen_count"]:
             status += f" (reopened {inc['reopen_count']}x)"
         table.append([str(inc["id"]), inc["severity"], status, inc["title"][:90],
@@ -461,13 +492,14 @@ def cmd_incident(store: Store, args: argparse.Namespace, out=None) -> int:
         ("started", _when(inc["opened_at"])), ("last signal", _when(inc["last_signal_at"])),
         ("still firing", ", ".join(f.split(":", 1)[0].replace("_", " ") for f in json.loads(inc["firing"]))),
         ("reopened", f"{inc['reopen_count']} time(s)" if inc["reopen_count"] else ""),
-        ("investigation", {"wanted": "will be investigated automatically (high/critical)",
-                           "none": f"not automatic for {inc['severity']} incidents"}.get(inc["investigation"],
-                                                                                      inc["investigation"])),
+        ("AI", _investigation_state(store, inc)),
     ]
     for key, value in facts:
         if value:
             out.write(f"  {key + ':':<15}{value}\n")
+    report = investigations.latest_report(store, inc["id"])
+    if report is not None:
+        _print_report(report, out)
     out.write("\n  TIMELINE\n")
     _table([[_when(e["ts"]), e["kind"], e["text"][:140]] for e in incidents.timeline(store, inc["id"])], out)
     sigs = incidents.signals_of(store, inc["id"])
@@ -481,7 +513,93 @@ def cmd_incident(store: Store, args: argparse.Namespace, out=None) -> int:
         out.write(f"    {sig['rule'].replace('_', ' ')} at {_when(sig['ts'])}:\n")
         for path in paths:
             out.write(f"      {path}\n")
-    out.write(f"\n  {C()} ack {inc['id']}   ·   {C()} resolve {inc['id']}   ·   {C()} delete {inc['id']}\n")
+    again = "investigate again" if report is not None else "investigate"
+    out.write(f"\n  {C()} ack {inc['id']}   ·   {C()} resolve {inc['id']}   ·   {C()} delete {inc['id']}"
+              f"   ·   {C()} investigate {inc['id']} ({again})\n")
+    return 0
+
+
+def _investigation_state(store: Store, inc) -> str:
+    state = inc["investigation"]
+    last = investigations.latest(store, inc["id"])
+    status = investigations.read_status(store)
+    waiting = ""
+    if state in ("wanted", "queued"):
+        if status is None:
+            waiting = f" (the investigator is not running: {_ai_start_hint()})"
+        elif not status.get("configured"):
+            waiting = f" (AI is not set up: {_ai_setup_hint()})"
+        elif state == "wanted" and status.get("paused"):
+            waiting = f" ({status['paused']})"
+    if state == "wanted":
+        return "automatic: starts once the evidence is in, a few minutes after it opened" + waiting
+    if state == "queued":
+        return "queued" + waiting
+    if state == "running" and last is not None:
+        return f"investigating since {_ago(last['started_at'])}"
+    if state == "failed" and last is not None:
+        return f"failed: {last['error']}  (try again: {C()} investigate {inc['id']})"
+    if state == "done":
+        return "report below"
+    if inc["category"] == "connectivity":
+        return f"not automatic for unreachable servers; ask:  {C()} investigate {inc['id']}"
+    return f"not automatic for {inc['severity']} incidents; ask:  {C()} investigate {inc['id']}"
+
+
+def _took(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "?"
+    seconds = int(seconds)
+    return f"{seconds}s" if seconds < 90 else f"{seconds // 60} min {seconds % 60}s"
+
+
+def _print_report(inv, out) -> None:
+    who = "automatic" if inv["trigger"] == "auto" else "asked for by an engineer"
+    facts = [who, inv["model"] or "?", _when(inv["finished_at"]), f"took {_took(inv['finished_at'] - inv['started_at'])}"]
+    if inv["cost"]:
+        facts.append(f"${inv['cost']:.2f}")
+    facts.append(f"{len(json.loads(inv['tool_calls']))} tool call(s)")
+    out.write(f"\n  AI REPORT  ({' · '.join(facts)})\n\n")
+    for line in (inv["report"] or "").splitlines():
+        out.write(("    " + line).rstrip() + "\n")
+
+
+def cmd_investigate(store: Store, args: argparse.Namespace, out=None) -> int:
+    out = out or sys.stdout
+    inc = _incident(store, args.id)
+    result = investigations.request(store, inc["id"])
+    number = inc["id"]
+    out.write({"running": f"#{number} is being investigated right now.\n",
+               "already queued": f"#{number} is already waiting for the AI.\n"}.get(
+        result, f"#{number} is queued for the AI.\n"))
+    status = investigations.read_status(store)
+    if status is None:
+        out.write(f"The investigator is not running, so it waits. Start it with:  {_ai_start_hint()}\n")
+        return 0
+    if not status.get("configured"):
+        out.write(f"AI is not set up ({status.get('problem') or 'no model'}), so it waits: {_ai_setup_hint()}\n")
+        return 0
+    if args.no_wait or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        out.write(f"The report will be in:  {C()} incident {number}\n")
+        return 0
+    job = investigations.latest(store, number)
+    started = time.time()
+    try:
+        while job is not None and job["status"] in ("queued", "running"):
+            phase = "waiting for its turn" if job["status"] == "queued" else "investigating"
+            out.write(f"\r  {phase}... {_took(time.time() - started)}  (Ctrl-C stops waiting; the AI carries on)  ")
+            out.flush()
+            time.sleep(2)
+            job = store.query("SELECT * FROM investigations WHERE id=?", (job["id"],))[0]
+    except KeyboardInterrupt:
+        out.write(f"\nStopped waiting. The report will be in:  {C()} incident {number}\n")
+        return 0
+    out.write("\r" + " " * 90 + "\r")
+    if job is None or job["status"] != "done":
+        out.write(f"The investigation failed: {job['error'] if job is not None else 'unknown'}\n")
+        return 1
+    _print_report(job, out)
+    out.write(f"\n  Everything about #{number}:  {C()} incident {number}\n")
     return 0
 
 
@@ -570,6 +688,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ack.add_argument("id")
     res = sub.add_parser("resolve", help="resolve an incident (it reopens if the problem comes back)")
     res.add_argument("id")
+    inv = sub.add_parser("investigate", help="have the AI investigate an incident now")
+    inv.add_argument("id", help="incident number")
+    inv.add_argument("--no-wait", action="store_true", help="queue it and return; the report shows in: incident N")
     dele = sub.add_parser("delete", help="delete incidents with their evidence")
     dele.add_argument("ids", nargs="+", metavar="id")
     dele.add_argument("--yes", action="store_true", help="don't ask")
@@ -623,7 +744,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     except OSError as e:
         sys.stderr.write(f"holmes-fleet: cannot open the data folder: {e}\n")
         return 1
-    commands = {"incidents": cmd_incidents, "incident": cmd_incident, "ack": cmd_ack, "resolve": cmd_resolve,
+    commands = {"incidents": cmd_incidents, "incident": cmd_incident, "investigate": cmd_investigate,
+                "ack": cmd_ack, "resolve": cmd_resolve,
                 "delete": cmd_delete, "add": cmd_add, "run": cmd_run, "pull": cmd_pull, "signals": cmd_signals, "show": cmd_show,
                 "key": cmd_key, "export": cmd_export, "trust": cmd_trust, "remove": cmd_remove, "call": cmd_call}
     try:

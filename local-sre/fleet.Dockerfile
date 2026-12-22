@@ -1,9 +1,22 @@
 # Holmes fleet control plane. Build context is the repo root:
 #   docker build -f local-sre/fleet.Dockerfile .
-# Normally used through ./fleet (docker-compose.fleet.yaml).
-#
-# Only the Python standard library and the OpenSSH client: the control plane
-# connects to servers over SSH and keeps everything in /data (a volume).
+# Normally used through ./fleet (docker-compose.fleet.yaml), which runs two services from this image:
+#   fleet          holmes-fleet run: pulls from the servers over SSH, keeps the incidents (standard library only)
+#   investigator   python -m holmes_fleet.investigator: Holmes investigates incidents (needs the Holmes packages)
+# Everything they keep is in /data (a volume).
+
+FROM python:3.12-slim-bookworm AS builder
+
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN pip install "poetry==1.8.5" \
+    && python -m venv /venv --upgrade-deps
+
+ENV VIRTUAL_ENV=/venv PATH="/venv/bin:$PATH"
+WORKDIR /src
+COPY pyproject.toml poetry.lock ./
+# Installs into the active /venv because poetry reuses $VIRTUAL_ENV.
+RUN poetry install --no-interaction --no-ansi --no-root --only main
+
 
 FROM python:3.12-slim-bookworm
 
@@ -15,19 +28,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssh-client 
     && printf '#!/bin/sh\nexec python -m holmes_fleet "$@"\n' > /usr/local/bin/holmes-fleet \
     && chmod 755 /usr/local/bin/holmes-fleet
 
-ENV PYTHONUNBUFFERED=1 \
+COPY --from=builder /venv /venv
+WORKDIR /app
+COPY holmes ./holmes
+COPY holmes_fleet ./holmes_fleet
+# The filesystem is read-only at run time: compile now, or every start compiles everything again.
+RUN /venv/bin/python -m compileall -q -j 0 /venv /app >/dev/null
+
+ENV PATH="/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     HOME=/tmp \
     HOLMES_FLEET_HOME=/data
 
-WORKDIR /app
-COPY holmes_fleet ./holmes_fleet
-
 USER 10001
 VOLUME /data
 
-# healthy = the puller finished a round in the last 2 minutes
+# healthy = the puller finished a round in the last 2 minutes (the investigator service has its own check)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python -c "import json,time,sys; s=json.load(open('/data/puller.json')); sys.exit(time.time()-s['ts']>120)"
 

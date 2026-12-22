@@ -1,6 +1,6 @@
 """Everything the control plane keeps, in one portable folder.
 
-    <data>/fleet.db                SQLite: servers, signals
+    <data>/fleet.db                SQLite: servers, signals, incidents, investigations
     <data>/ssh/id_ed25519(.pub)    the control plane key
     <data>/ssh/known_hosts         pinned host keys (one alias per server)
     <data>/evidence/<server>/<signal id>/<file>
@@ -29,7 +29,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from holmes_fleet.client import Address, command_name
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SIGNAL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     subjects TEXT NOT NULL,          -- JSON [[kind, id, name], ...]
     categories TEXT NOT NULL,        -- JSON [category, ...]
     firing TEXT NOT NULL,            -- JSON [fingerprint, ...] still firing
-    investigation TEXT NOT NULL      -- none | wanted | running | done | failed
+    investigation TEXT NOT NULL      -- none | wanted (automatic) | queued (asked for) | running | done | failed
 );
 CREATE INDEX IF NOT EXISTS incidents_by_status ON incidents (status, server);
 CREATE TABLE IF NOT EXISTS incident_events (
@@ -112,6 +112,26 @@ CREATE TABLE IF NOT EXISTS incident_events (
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS incident_events_by_incident ON incident_events (incident_id, ts);
+CREATE TABLE IF NOT EXISTS investigations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL,
+    trigger TEXT NOT NULL,           -- auto | engineer
+    status TEXT NOT NULL,            -- queued | running | done | failed
+    requested_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    model TEXT,
+    report TEXT,                     -- markdown
+    summary TEXT,
+    confidence TEXT,                 -- high | medium | low
+    error TEXT,
+    cost REAL NOT NULL DEFAULT 0,    -- USD, as the LLM provider prices it (0 if unknown)
+    tokens INTEGER NOT NULL DEFAULT 0,
+    llm_calls INTEGER NOT NULL DEFAULT 0,
+    tool_calls TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS investigations_by_incident ON investigations (incident_id, id);
+CREATE INDEX IF NOT EXISTS investigations_by_status ON investigations (status, requested_at);
 """
 
 
@@ -241,9 +261,17 @@ class Store:
         with self._lock, self._db:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(_SCHEMA)
+            row = self._db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            if row is not None and int(row["value"]) < 3:  # 2 -> 3: unreachable servers aren't investigated
+                self._db.execute("UPDATE incidents SET investigation='none' "
+                                 "WHERE category='connectivity' AND investigation='wanted'")
             columns = {r["name"] for r in self._db.execute("PRAGMA table_info(signals)")}
             if "incident_id" not in columns:  # schema 1 -> 2; NULL = not placed in an incident yet
-                self._db.execute("ALTER TABLE signals ADD COLUMN incident_id INTEGER")
+                try:
+                    self._db.execute("ALTER TABLE signals ADD COLUMN incident_id INTEGER")
+                except sqlite3.OperationalError as e:  # the other container upgraded it at the same moment
+                    if "duplicate column" not in str(e):
+                        raise
             self._db.execute("CREATE INDEX IF NOT EXISTS signals_unplaced ON signals (incident_id)")
             self._db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 

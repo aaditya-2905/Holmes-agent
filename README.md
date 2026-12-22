@@ -34,8 +34,8 @@ changes below. Every other file, including the rest of `holmes/`, `server.py`, `
 | Added / changed | `holmes/utils/secret_guard.py`, `holmes/core/tools.py`, `holmes/plugins/toolsets/bash/common/bash.py`, `server.py` | Opt-in `HOLMES_PROTECT_SECRETS`: tools run without the agent's credentials in their environment, the server is non-dumpable, and its keys and kubeconfig token are redacted from tool output. Enabled by both compose files and `run.sh` |
 | Added | `docker-compose.prod.yaml`, `local-sre/config.prod.yaml`, `local-sre/server-setup.sh`, `local-sre/k8s/`, `local-sre/PRODUCTION.md` | Production / internal-server stack: read-only Docker socket proxy, API key and UI logins, audit log, resource limits, read-only Kubernetes identity |
 | Added | `holmes_node/`, `tests/holmes_node/` | **Fleet node agent (in development).** Runs on each server as a non-root user with only the Python standard library. Finds every app (systemd, Docker, Podman) and where it logs, watches them, captures evidence, and answers the control plane over SSH with read-only, allow-listed requests. Enforces a local path policy that refuses credential files. Non-root installer included. See [Fleet SRE](#fleet-sre-in-development) |
-| Added | `holmes_fleet/`, `tests/holmes_fleet/` | **Fleet control plane (in development).** Adds servers with pinned host keys, pulls their signals and evidence over SSH, groups them into incidents (dedupe, correlation, reopen, auto-resolve, server unreachable), and keeps everything in one portable store (SQLite + files) |
-| Added | `fleet`, `docker-compose.fleet.yaml`, `local-sre/fleet.Dockerfile` | The control plane as a container: `./fleet start`, then `./fleet <command>` |
+| Added | `holmes_fleet/`, `tests/holmes_fleet/` | **Fleet control plane (in development).** Adds servers with pinned host keys, pulls their signals and evidence over SSH, groups them into incidents (dedupe, correlation, reopen, auto-resolve, server unreachable), and keeps everything in one portable store (SQLite + files). The investigator runs Holmes on high and critical incidents (and any an engineer asks for), with read-only tools on the servers, and stores a structured report |
+| Added | `fleet`, `docker-compose.fleet.yaml`, `local-sre/fleet.Dockerfile`, `fleet.env.example` | The control plane as two containers (puller, investigator): `./fleet start`, then `./fleet <command>` |
 | Added | `local-sre/FLEET_PLAN.md`, `local-sre/FLEET_FEATURES.md` | Design, build phases, features and responsibilities for the fleet setup |
 | Replaced | `README.md` | This file. Upstream's README is [on GitHub](https://github.com/HolmesGPT/holmesgpt#readme) |
 
@@ -103,15 +103,17 @@ Linux servers, cloud or on-premises:
 - **Each server enforces its own read-only policy**, so a compromised control plane still can't
   change a server or read its credentials.
 
-What works today: the server agent, and a control plane that pulls from the servers and turns what
-they detect into incidents. The AI investigation and the UI come next.
+What works today: the server agent, and a control plane that pulls from the servers, turns what
+they detect into incidents and has the AI investigate them. The UI comes next.
 
 ### Quick start
 
-**1. Start the control plane** (on your machine; needs only Docker):
+**1. Start the control plane** (on your machine; needs only Docker). For the AI investigations, put
+the model and your API key in `fleet.env` first (you can also add it later and start again):
 
 ```bash
-./fleet start
+cp fleet.env.example fleet.env   # set MODEL and e.g. ANTHROPIC_API_KEY
+./fleet start                    # the first build takes a few minutes
 ```
 
 **2. Install the agent on each server**, as the user that should run it: never root; a dedicated
@@ -140,7 +142,8 @@ with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server, then it i
 ```bash
 ./fleet                  # every server at a glance, open incidents
 ./fleet incidents --all  # also the resolved ones
-./fleet incident 3       # one incident: what happened when, and its evidence files
+./fleet incident 3       # one incident: the AI report, what happened when, its evidence files
+./fleet investigate 3    # have the AI investigate it now (or again)
 ./fleet ack 3            # someone is on it
 ./fleet resolve 3        # fixed (it reopens if the problem comes back)
 ./fleet logs             # what the control plane is doing
@@ -152,6 +155,17 @@ OOM kill → crash) are grouped. Incidents close on their own once everything ha
 quiet, and reopen if the problem returns within a day. A server that stops answering becomes a
 "server can't be reached" incident. Nothing is deleted until you delete it (`./fleet delete 3`).
 
+**The AI investigation.** High and critical incidents are investigated automatically, once each, a few
+minutes after they open (when the logs from after the event are in). Any other incident is
+investigated when you ask: `./fleet investigate N`. The AI starts from the captured evidence,
+then checks the servers live with the same read-only tools the agent allows (app list, logs, memory,
+disk, processes, journal, kernel messages...), and looks for earlier occurrences. The report has a
+summary, the root cause with a confidence, the impact, a timeline, the evidence, recommended actions
+and open questions. It can't change anything, and only the investigator container holds the API key.
+Read its recommended commands before you run them: it wrote them after reading your servers' logs.
+Limits, in `fleet.env`: at most 6 automatic investigations an hour and $10 a day (the others wait
+while their incident is open), 30 LLM calls and 10 minutes per investigation.
+
 **Moving the control plane** to another machine: `./fleet backup` there, then on the new machine
 `./fleet restore holmes-fleet-backup-....tar.gz` and `./fleet start`. The backup contains the
 control plane's SSH key, so keep it private.
@@ -161,7 +175,8 @@ journal. In a container that means host PID namespace and the Docker socket, whi
 server. As a plain non-root install it sees what it needs and nothing else.
 
 Without Docker, the same commands work as `python3 -m holmes_fleet ...` (data in
-`~/.local/share/holmes-fleet`), and on a server `python3 -m holmes_node` shows what the agent sees:
+`~/.local/share/holmes-fleet`), the investigator runs as `python3 -m holmes_fleet.investigator`
+(with Holmes installed, and `MODEL` plus the API key in its environment), and on a server `python3 -m holmes_node` shows what the agent sees:
 its apps (`inventory`), what it detected (`signals`), and whether it is watching.
 
 - [`local-sre/FLEET_FEATURES.md`](local-sre/FLEET_FEATURES.md): every planned feature, which

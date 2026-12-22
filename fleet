@@ -1,10 +1,11 @@
 #!/bin/sh
-# The Holmes fleet control plane, in a container. Needs only Docker with Compose.
+# The Holmes fleet control plane, in containers. Needs only Docker with Compose.
 #
-#   ./fleet start                         build (first time) and start pulling, in the background
+#   cp fleet.env.example fleet.env        set MODEL and your LLM API key (for the AI investigations)
+#   ./fleet start                         build (first time) and start, in the background
 #   ./fleet add web-01 holmes@10.0.0.5    add a server
 #   ./fleet                               every server at a glance, open incidents
-#   ./fleet incidents | incident N | ack N | resolve N
+#   ./fleet incidents | incident N | investigate N | ack N | resolve N
 #   ./fleet logs | stop | backup | restore FILE
 #   ./fleet help                          every command
 set -eu
@@ -14,7 +15,19 @@ QUIET="docker compose --progress quiet -f docker-compose.fleet.yaml"
 VOLUME="holmes-fleet_fleet-data"
 
 running() { [ -n "$($COMPOSE ps -q --status running fleet 2>/dev/null)" ]; }
-tty_flag() { if [ -t 0 ] && [ -t 1 ]; then echo ""; else echo "-T"; fi; }
+# After a start: wait (up to 30 s) until the investigator has loaded and reported in since then.
+wait_ready() {
+    since=$1
+    i=0
+    while [ $i -lt 30 ]; do
+        $COMPOSE exec -T fleet python -c "import json,sys; sys.exit(json.load(open('/data/investigator.json'))['ts'] < $since)" 2>/dev/null && return 0
+        sleep 1
+        i=$((i + 1))
+    done
+}
+# A terminal for the command only when we have one (decided here: inside $(...) stdout is never one).
+TTY="-T"
+if [ -t 0 ] && [ -t 1 ]; then TTY=""; fi
 image() { docker image inspect holmes-fleet:latest >/dev/null 2>&1 || $COMPOSE build; }
 
 # Run holmes-fleet inside the running container, or in a one-off one.
@@ -22,19 +35,20 @@ image() { docker image inspect holmes-fleet:latest >/dev/null 2>&1 || $COMPOSE b
 fleet() {
     [ $# -gt 0 ] || set -- status
     if running; then
-        # shellcheck disable=SC2046
-        $COMPOSE exec $(tty_flag) fleet holmes-fleet "$@"
+        # shellcheck disable=SC2086
+        $COMPOSE exec $TTY fleet holmes-fleet "$@"
     else
         image
-        # shellcheck disable=SC2046
-        $QUIET run --rm --no-deps $(tty_flag) fleet "$@"
+        # shellcheck disable=SC2086
+        $QUIET run --rm --no-deps $TTY fleet "$@"
     fi
 }
 
 case "${1:-}" in
     start)
+        since=$(date +%s)
         $COMPOSE up -d --build
-        sleep 3
+        wait_ready "$since"
         fleet
         ;;
     stop)
@@ -42,7 +56,7 @@ case "${1:-}" in
         echo "Stopped. Data kept in the volume $VOLUME; start again with: ./fleet start"
         ;;
     logs)
-        exec $COMPOSE logs -f --tail=100 fleet
+        exec $COMPOSE logs -f --tail=100
         ;;
     run)
         echo "Use ./fleet start: it runs the puller in the background and restarts it on boot." >&2
@@ -71,7 +85,7 @@ case "${1:-}" in
         echo "Start it with: ./fleet start"
         ;;
     help|-h|--help)
-        sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
         echo
         fleet --help
         ;;

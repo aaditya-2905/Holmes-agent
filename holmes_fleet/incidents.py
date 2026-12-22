@@ -14,7 +14,8 @@ An incident resolves on its own once nothing in it is firing and it has been
 quiet: 10 minutes after its alerts cleared, or 60 minutes after a one-off
 event (OOM kill, crash) with nothing new. A server that can't be pulled for 2
 minutes becomes a "server unreachable" incident, closed when it answers again.
-High and critical incidents are marked for automatic investigation.
+High and critical incidents are marked for automatic investigation, except
+"server unreachable": the AI could only repeat that the server can't be reached.
 """
 
 from __future__ import annotations
@@ -192,7 +193,7 @@ class IncidentEngine:
             severity = sig["severity"]
             title = title_for(sig["server"], sig["rule"], sig["subject_name"])
         investigation = inc["investigation"]
-        if investigation == "none" and severity in ("high", "critical"):
+        if investigation == "none" and severity in ("high", "critical") and cat != "connectivity":
             investigation = "wanted"
         db.execute(
             "UPDATE incidents SET subjects=?, categories=?, firing=?, severity=?, title=?, investigation=?, "
@@ -318,6 +319,7 @@ def delete(store: Store, incident_ids: Sequence[int]) -> int:
             signals = db.execute("SELECT server, id FROM signals WHERE incident_id=?", (incident_id,)).fetchall()
             db.execute("DELETE FROM signals WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM incident_events WHERE incident_id=?", (incident_id,))
+            db.execute("DELETE FROM investigations WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM incidents WHERE id=?", (incident_id,))
         for sig in signals:
             try:

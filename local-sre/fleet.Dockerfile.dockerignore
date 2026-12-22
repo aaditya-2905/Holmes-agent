@@ -1,4 +1,8 @@
-# Only the control plane goes into the fleet image.
+# Only what fleet.Dockerfile copies: the control plane, and Holmes for the investigator.
 *
-!holmes_fleet/**
-holmes_fleet/**/__pycache__
+!pyproject.toml
+!poetry.lock
+!holmes
+!holmes_fleet
+**/__pycache__
+**/*.pyc

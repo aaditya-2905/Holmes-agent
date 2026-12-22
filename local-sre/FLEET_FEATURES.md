@@ -120,7 +120,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 |---|---|
 | One problem = one incident (repeats are counted, not duplicated) | ✅ |
 | Related signals grouped (memory pressure → OOM kill → app crash = one incident) | ✅ |
-| Statuses: open → investigating → investigated → acknowledged → resolved; reopened if it recurs | ✅ (investigating/investigated set by the investigator, next) |
+| Statuses: open → investigating → investigated → acknowledged → resolved; reopened if it recurs | ✅ |
 | Auto-resolve when the signal clears and stays clear (10 min; 60 min after a one-off event such as an OOM kill) | ✅ |
 | "Server unreachable" incident when a server stops answering for 2 min (critical if its host key changed) | ✅ |
 | Severity, category, server and app on every incident | ✅ |
@@ -131,12 +131,14 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 
 | Feature | Status |
 |---|---|
-| Automatic investigation of high and critical incidents; any other incident on request ("Investigate" button) | 📋 |
-| Uses the captured evidence plus live read-only tools on the affected servers | 📋 |
-| Can look across servers in one investigation (for example app server + database server) | 📋 |
-| Structured report: summary, impact, root cause with confidence, timeline, evidence, recommended actions, open questions | 📋 |
-| Spending limits: one automatic investigation per incident, a maximum per hour; engineers can re-run | 📋 |
-| Chat about an incident, starting from its context | 📋 |
+| Automatic investigation of high and critical incidents, once their evidence is in; any other incident on request (`./fleet investigate N`; "Investigate" button in the UI later) | ✅ |
+| Uses the captured evidence plus live read-only tools on the affected servers (apps, logs, memory, disk, processes, journal, kernel, container state) | ✅ |
+| Can look across servers in one investigation (for example app server + database server) | ✅ |
+| Looks for earlier occurrences: the server's signal history and past incidents with their AI summaries | ✅ |
+| Structured report: summary, impact, root cause with confidence, timeline, evidence, recommended actions, open questions | ✅ |
+| Spending limits: one automatic investigation per incident, at most 6 an hour, a daily budget ($10); 30 LLM calls and 10 minutes per investigation; engineers can always re-run | ✅ |
+| The LLM key is only in the investigator container; the puller never sees it | ✅ |
+| Chat about an incident, starting from its context | 📋 (with the UI) |
 
 ### 8. UI (control plane)
 

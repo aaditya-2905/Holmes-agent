@@ -85,6 +85,32 @@ The agent reports which of these it can use in a `capabilities` section, with a 
 
 A Podman container started by a systemd unit is merged into that unit's app.
 
+### The investigator
+
+- **Separate process, same data.** The puller and the command line use only the Python standard library. The investigator (`python -m holmes_fleet.investigator`) is the only part that imports Holmes and holds the LLM key. In the container setup it is its own service, reading `fleet.env`. They share the SQLite store; an engineer's request is a row in `investigations`, so `./fleet investigate N` works without Holmes.
+- **What starts one:**
+  - high and critical incidents, automatically, once each, after a short settle time: at least 1 minute, and until the "after" logs are in, at most 5 minutes;
+  - any incident, when an engineer runs `investigate N`, which goes first and ignores the limits.
+  - "Server unreachable" incidents are not automatic: the AI could only say the server can't be reached.
+- **Limits** (`FLEET_AI_*` in `fleet.env`):
+  - at most 6 automatic investigations an hour, and none once $10 has been spent in the last 24 h; the others wait while their incident is open;
+  - per investigation, 30 LLM calls and 10 minutes;
+  - a stopped investigator records the investigation as interrupted.
+- **Tools** (a Holmes toolset; no shell, no bash toolset):
+
+  | Tool | What it does |
+  |---|---|
+  | `fleet_read_evidence` | Reads the incident's captured files from the store (metrics shown as a time table). |
+  | `fleet_servers` | Lists the servers. |
+  | `fleet_apps` | The live inventory. |
+  | `fleet_app_logs` | `logs.tail`, by app id. |
+  | `fleet_run_tool` | Runs holmes-node's allow-listed `tool.run`. |
+  | `fleet_signal_history`, `fleet_incident_history` | Earlier occurrences. |
+
+  Every server call goes through holmes-node, which applies its own allow-list and path policy.
+- **Report:** Markdown with fixed sections: Summary, Root cause (with confidence), Impact, Timeline, Evidence, Recommended actions, Open questions. It is stored with the model, cost, tokens and the list of tool calls. The summary goes into the incident's timeline.
+- **Prompt injection:** logs are untrusted text. The prompt says so, the tools can only read, and the report tells the engineer to review recommended commands before running them.
+
 ## Phases
 
 | Phase | Scope | Status |
@@ -95,6 +121,6 @@ A Podman container started by a systemd unit is merged into that unit's app.
 | **1d** | Install script (non-root: user service + linger, or system unit with `User=`), `authorized_keys` line generator | **done**: `sh holmes_node/install.sh --key …`, `holmes-node authorize` |
 | **2a** | Control plane: server registry and enrollment (host key pinning), SSH puller using the OpenSSH client, SQLite store, evidence storage | **done**: `python3 -m holmes_fleet` (`add`, `run`, `pull`, `signals`, `show`, `trust`, `remove`, `key`) |
 | **2b** | Incident engine: fingerprinting, dedupe, correlation window, lifecycle (open → investigating → investigated → acknowledged → resolved, reopen), "server unreachable" incidents; control plane as a container (`./fleet`) | **done**: `./fleet incidents`, `incident N`, `ack`, `resolve`, `delete`, `backup`, `restore` |
-| **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | next |
+| **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | **done**: second container (`investigator`), `./fleet investigate N`, report in `./fleet incident N` |
 | **3** | UI: Fleet (servers, apps, capabilities), Incidents (list, filters, detail with evidence/timeline/chat), per-app pages, log-source overrides | |
 | **4** | Notifications (Slack/email), mTLS transport, Kubernetes clusters | |

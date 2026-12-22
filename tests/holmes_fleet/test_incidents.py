@@ -230,7 +230,7 @@ def test_schema_1_database_is_upgraded(tmp_path):
     store = Store(str(home))
     cols = {r["name"] for r in store.query("PRAGMA table_info(signals)")}
     assert "incident_id" in cols
-    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "2"
+    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "3"
 
 
 def test_cli_incident_views(fleet, monkeypatch):
@@ -243,7 +243,7 @@ def test_cli_incident_views(fleet, monkeypatch):
     cli.overview(store, out)
     text = out.getvalue()
     assert "OPEN INCIDENTS (1)" in text and "api ran out of memory" in text and "./fleet incident <#>" in text
-    assert "open, to investigate" in text
+    assert "open, AI queued" in text
     out = io.StringIO()
     args = type("A", (), {"id": "#1"})()
     assert cli.cmd_incident(store, args, out) == 0
