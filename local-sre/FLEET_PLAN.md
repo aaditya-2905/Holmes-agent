@@ -1,0 +1,98 @@
+# Fleet SRE: plan
+
+**Goal:** one control plane watches many Linux servers and the apps on them. When something goes wrong (memory > 80%, CPU > 90%, a crash, a burst of errors), the evidence is captured at that moment. Holmes investigates, and the result appears as an organized incident in the UI.
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| Where the AI runs | Only on the control plane, which holds the only LLM key |
+| Scale | About 10 servers to start; no HA |
+| Control plane host | The user's machine today, possibly a VM later. It must be portable: everything lives in one data folder |
+| Connection | **The control plane connects to the servers and pulls data.** There is no hub, no inbound port on the control plane, and servers can be anywhere |
+| Servers | Mixed: cloud and on-premises, any systemd-based Linux distribution |
+| Privileges | **Nothing runs as root.** Apps run as their own users (systemd `User=`, rootless Podman, user services), and so does the node agent |
+| App runtimes | Docker, Podman (including rootless), systemd system and user services |
+| Logs | Discovered automatically for each app, with overrides from the UI |
+| UI login | Username and password |
+| Kubernetes | Later |
+
+## Architecture
+
+```
+ CONTROL PLANE (your machine → VM)                  SERVER (any network)
+ ┌────────────────────────────────┐   SSH, started   ┌────────────────────────────────────┐
+ │ Puller: one SSH session per    │ ───────────────► │ sshd (already exists everywhere)   │
+ │   server, pinned host key      │  by the control  │  └► user "holmes" (or an app user) │
+ │ Store: SQLite + evidence files │  plane           │     authorized_keys:               │
+ │ Incident engine (dedupe,       │                  │       restrict,command="holmes-node│
+ │   correlate, lifecycle)        │                  │       serve"   → no shell, no      │
+ │ Investigator (Holmes, LLM key) │  JSON-RPC on     │       forwarding, only the agent's │
+ │ UI on 127.0.0.1 + passwords    │  stdin/stdout    │       RPC                          │
+ └────────────────────────────────┘                  │ holmes-node watch (user service):  │
+                                                     │   discovery, sampling, rules,      │
+                                                     │   evidence → local spool           │
+                                                     └────────────────────────────────────┘
+```
+
+### Why SSH is the transport
+
+- **No new open port.** SSH is already open and hardened on every server, cloud or on-premises.
+- **Strong identity in both directions.**
+  - The control plane pins each server's host key at enrollment.
+  - Each server accepts only the control plane's key, or any key signed by the control plane's SSH CA, using the `cert-authority` option in the `holmes` user's `authorized_keys`. No change to `sshd_config` and no root needed.
+- **A forced command is the only thing the key can do.**
+  - `restrict,command="holmes-node serve"` gives no shell, no port forwarding, no PTY and no agent forwarding.
+  - A stolen control-plane key therefore reaches only the agent's read-only RPC.
+- **It works with a control plane behind NAT,** because only outbound connections are made from it.
+- **Transports are pluggable.** An mTLS TCP listener can be added later for places where SSH is not allowed.
+
+### What runs on a server
+
+- **`holmes-node watch`** is a long-running non-root service: a systemd **user** service with linger enabled, or a system unit with `User=holmes`. It does the following and needs no network:
+  - discovers apps and log sources every few minutes;
+  - samples host and per-app metrics every 10 s, keeping 1 h in memory;
+  - evaluates rules (duration, hysteresis, cooldown);
+  - on a trigger, writes a signal plus an evidence bundle to a local spool (`~/.local/state/holmes-node/`), capped at 7 days or 500 MB.
+- **`holmes-node serve`** is started per SSH session and speaks JSON-RPC over stdio. It reads the spool and answers queries. It changes only its own config, and only within the local path policy.
+
+**Security rule:** the server enforces its own policy, and the control plane is not trusted.
+- Only named, read-only tools run, with the same allow-list and argument rules as the Holmes bash toolset.
+- Log paths are checked against a local allow/deny policy. `/etc/shadow`, `~/.ssh`, `*.key` and `*.pem` are always refused.
+- Secrets are redacted before anything leaves the server.
+
+### Non-root discovery: what the agent can see
+
+| Source | Readable without root | Used for |
+|---|---|---|
+| `/sys/fs/cgroup/**` | yes | every app (system services, user services, Docker, Podman), with CPU, memory, OOM kills and pressure for each |
+| `/proc/<pid>/{comm,cmdline,status}` | yes | process names, arguments (log paths in flags), owning user |
+| `/proc/<pid>/fd` | only for the agent's own user | open log files (best source when available) |
+| `systemctl show` (system units) | yes | state, restart count, exit status, `StandardOutput=file:`, `LogsDirectory=` |
+| System journal | with the `systemd-journal` (or `adm`) group | unit logs, kernel and OOM messages |
+| Docker or Podman API socket | when the agent's user can open it (`docker` group, or the agent runs as the rootless Podman user) | container names, images, exit codes, restarts, mounts, logs |
+| `/var/log/<app>/` | depends on file permissions (`adm` group usually) | conventional log locations |
+
+The agent reports which of these it can use in a `capabilities` section, with a hint for each missing one (for example "add holmes to group systemd-journal"). The UI shows these hints, so users know exactly what to grant.
+
+**App identity is stable across restarts and redeploys:**
+- `systemd:system:<unit>`
+- `systemd:user:<uid>:<unit>`
+- `docker:<container name>`
+- `podman:<uid>:<container name>`
+
+A Podman container started by a systemd unit is merged into that unit's app.
+
+## Phases
+
+| Phase | Scope | Status |
+|---|---|---|
+| **1a** | `holmes_node` package (stdlib only, Python ≥ 3.8): host info, app discovery from cgroups + systemd + Docker/Podman APIs, dynamic log-source discovery, capability report, local path policy, `holmes-node inventory` CLI | **done**: `python3 -m holmes_node inventory [--json] [--all]`, tests in `tests/holmes_node/` |
+| **1b** | Sampler + rules engine (host memory/CPU/PSI/disk, per-app memory/CPU/OOM, unit failed, container died/restarting, error-rate in logs) → signals + evidence spool | next |
+| **1c** | `holmes-node serve` JSON-RPC over stdio: `hello`, `inventory`, `signals.since(cursor)`, `evidence.get`, `logs.tail`, `tool.run` (allow-listed), `config.set` (policy-checked) | |
+| **1d** | Install script (non-root: user service + linger, or system unit with `User=`), `authorized_keys` line generator | |
+| **2a** | Control plane: server registry and enrollment (host key pinning), SSH puller using the OpenSSH client, SQLite store, evidence storage | |
+| **2b** | Incident engine: fingerprinting, dedupe, correlation window, lifecycle (open → investigating → investigated → acknowledged → resolved, reopen), "server unreachable" incidents | |
+| **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | |
+| **3** | UI: Fleet (servers, apps, capabilities), Incidents (list, filters, detail with evidence/timeline/chat), per-app pages, log-source overrides | |
+| **4** | Notifications (Slack/email), mTLS transport, Kubernetes clusters | |
