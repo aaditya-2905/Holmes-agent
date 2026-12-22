@@ -1,18 +1,27 @@
 import json
 import os
 import struct
+import subprocess
 
 import pytest
 
 from holmes_node.config import Config, ConfigError, load
-from holmes_node.containers import ContainerInfo
+from holmes_node.containers import ApiError, ContainerInfo
 from holmes_node.evidence import EvidenceCollector, top_processes
-from holmes_node.logwatch import FileTailer, demux_docker_stream, is_error_line, parse_rfc3339
+from holmes_node import logwatch
+from holmes_node.logwatch import FileTailer, JournalReader, demux_docker_stream, is_error_line, parse_rfc3339
 from holmes_node.metrics import HostSample, HostSampler
 from holmes_node.models import App, Capability, Inventory, LogSource, Resources
 from holmes_node.procfs import ProcReader
 from holmes_node.redact import redact_text
-from holmes_node.rules import ErrorBurstDetector, RestartLoopDetector, Signal, Subject, ThresholdEvaluator
+from holmes_node.rules import (
+    ErrorBurstDetector,
+    RestartLoopDetector,
+    Signal,
+    Subject,
+    ThresholdEvaluator,
+    new_signal_id,
+)
 from holmes_node.spool import Spool
 from holmes_node.watcher import OOM_ATTRIBUTION_SECONDS, Watcher
 
@@ -482,3 +491,102 @@ def test_watcher_clean_exit_is_not_a_crash(watcher):
     watcher.containers[CID] = ContainerInfo(CID, "api", "img", "exited", "docker", "/x.sock", exit_code=0,
                                             restart_count=0, finished_at="t1")
     assert _step(watcher) == []
+
+
+# --------------------------------------------------------- review fixes
+
+
+def test_ignored_container_does_not_rediscover_every_cycle(watcher, monkeypatch):
+    other = "f" * 64
+    watcher.containers[other] = ContainerInfo(other, "redis", "redis", "running", "docker", "/x.sock")
+    calls = []
+    real = watcher.discovery.inventory
+    monkeypatch.setattr(watcher.discovery, "inventory", lambda: calls.append(1) or real())
+    for _ in range(5):
+        _step(watcher)
+    # first cycle + one re-discovery for the new id, then quiet
+    assert len(calls) == 2
+
+
+def test_alerts_close_when_app_disappears(watcher):
+    _step(watcher)
+    sub = Subject("app", "docker:api", "api")
+    rule = dict(watcher.config.rule("app_memory_limit"), for_seconds=0)
+    watcher.thresholds.update("app_memory_limit", rule, sub, 99, 0)
+    watcher.thresholds.update("app_memory_limit", rule, sub, 99, 1)
+    watcher.bursts._firing["docker:api"] = 1.0
+    watcher.discovery.apps = [a for a in watcher.discovery.apps if a.id != "docker:api"]
+    watcher._inventory_due = True
+    got = _step(watcher)
+    closed = sorted((s.rule, s.status) for s in got if s.subject.id == "docker:api")
+    assert closed == [("app_memory_limit", "resolved"), ("error_burst", "resolved")]
+    assert all(s.details["reason"] == "subject_gone" for s in got if s.subject.id == "docker:api")
+    assert watcher.thresholds.firing() == []
+
+
+def test_alerts_close_when_disk_unmounted(watcher):
+    sub = Subject("disk", "/data", "/data")
+    rule = dict(watcher.config.rule("disk_space"), for_seconds=0)
+    watcher.thresholds.update("disk_space", rule, sub, 99, 0)
+    watcher.thresholds.update("disk_space", rule, sub, 99, 1)
+    got = _step(watcher)  # FakeHost reports no disks
+    assert [(s.rule, s.status, s.subject.id) for s in got] == [("disk_space", "resolved", "/data")]
+
+
+def test_same_cycle_cgroup_and_runtime_oom_is_one_signal(watcher):
+    _step(watcher)
+    sub = Subject("app", "docker:api", "api")
+    signals = [
+        Signal("oom_kill", "event", "", sub, "cgroup", 1.0, details={"source": "cgroup", "count": 1}),
+        Signal("oom_kill", "event", "", sub, "runtime", 1.0, details={"source": "container_runtime"}),
+    ]
+    merged = Watcher.merge_app_ooms(signals)
+    assert len(merged) == 1 and merged[0].details["also_reported_by"] == ["container_runtime"]
+
+
+def test_runtime_oom_claim_does_not_hide_another_host_oom(watcher):
+    _step(watcher)
+    sub = Subject("app", "docker:api", "api")
+    now = watcher.clock_obj.t
+    watcher._pending_host_oom = [(now, 2)]  # two kernel OOM kills: one in api, one elsewhere
+    cgroup = Signal("oom_kill", "event", "", sub, "x", now, details={"source": "cgroup", "count": 1})
+    runtime = Signal("oom_kill", "event", "", sub, "x", now, details={"source": "container_runtime"})
+    assert watcher.attribute_ooms([cgroup], now) == []
+    assert watcher.attribute_ooms([runtime], now + 10) == []
+    out = watcher.attribute_ooms([], now + OOM_ATTRIBUTION_SECONDS + 1)
+    assert [(s.subject.kind, s.value) for s in out] == [("host", 1.0)]
+
+
+def test_signal_ids_are_unique_within_a_cycle():
+    sub = Subject("app", "docker:api", "api")
+    ids = {new_signal_id(Signal("oom_kill", "event", "", sub, "m", 5.0)) for _ in range(50)}
+    assert len(ids) == 50
+
+
+def test_journal_timeout_is_retried(monkeypatch):
+    reader = JournalReader()
+    reader.cursor = "c1"
+
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired("journalctl", 20)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert reader.read_new() == [] and reader.available
+
+    def missing(*a, **k):
+        raise FileNotFoundError("journalctl")
+
+    monkeypatch.setattr(subprocess, "run", missing)
+    assert reader.read_new() == [] and not reader.available
+
+
+def test_container_log_overflow_skips_ahead(monkeypatch):
+    reader = logwatch.ContainerLogReader()
+    assert reader.read_new("/x.sock", CID, 100.0) == []
+
+    def too_big(self, path, max_bytes):
+        raise ApiError("response over limit")
+
+    monkeypatch.setattr(logwatch.ContainerApi, "get_raw", too_big)
+    assert reader.read_new("/x.sock", CID, 200.0) == []
+    assert reader._since[CID] == 200.0

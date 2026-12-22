@@ -40,6 +40,27 @@ DENY_PATTERNS: Tuple[str, ...] = (
     "*/.pgpass",
     "*/.my.cnf",
     "*/.git-credentials",
+    "*/.vault-token",
+    "*/.npmrc",
+    "*/.pypirc",
+    "*/.s3cfg",
+    "*/.boto",
+    "*/.config/gh/*",
+    "*/.config/rclone/*",
+    "*/.config/containers/auth.json",
+    "*/.terraform.d/*",
+    "*_history",
+    ".*_history",
+    "*/.lesshst",
+    "*kubeconfig*",
+    "*.htpasswd",
+    ".htpasswd",
+    "*.ovpn",
+    # container definitions include their environment variables
+    "*/config.v2.json",
+    "*/hostconfig.json",
+    "*/userdata/config.json",
+    "*/containers/auth.json",
     "*.key",
     "*.pem",
     "*.p12",
@@ -119,3 +140,21 @@ def is_glob_allowed(
         or prefix_dir.startswith(root.rstrip("/") + "/")
         for root in allowed_roots
     )
+
+
+_LOG_SUFFIXES = (".log", ".out", ".err")
+
+
+def is_log_override_allowed(path: str) -> bool:
+    """For log paths added by hand or by the control plane: the general policy, and the path
+    must look like a log (so an override can't point the agent at an arbitrary file)."""
+    lowered = path.lower()
+    parts = lowered.split("/")
+    looks_like_log = lowered.endswith(_LOG_SUFFIXES) or lowered.endswith(".log*") or any(
+        p in ("log", "logs") for p in parts[:-1]
+    )
+    if not looks_like_log:
+        return False
+    if any(c in path for c in "*?["):
+        return is_glob_allowed(path)
+    return is_path_allowed(path)

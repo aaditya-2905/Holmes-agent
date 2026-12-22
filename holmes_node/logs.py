@@ -196,7 +196,9 @@ class LogDiscoverer:
             sources.append(
                 LogSource("container", f"{runtime}:{socket}:{container_id}", "container_runtime", True)
             )
-        if log_driver == "journald":
+        if log_driver == "journald" and not socket:
+            # With a runtime API, its log endpoint already serves journald-driver
+            # logs; adding the journal too would count every line twice.
             self._journal(sources, f"CONTAINER_ID_FULL={container_id}", uid)
         for mount in mounts:
             src = mount.get("source", "")

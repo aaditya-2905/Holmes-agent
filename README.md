@@ -101,13 +101,18 @@ Linux servers, cloud or on-premises:
 - **Each server enforces its own read-only policy**, so a compromised control plane still can't
   change a server or read its credentials.
 
-What works today is app and log discovery. Try it on any Linux machine, without root:
+What works today is the server side: discovery, detection and evidence capture. Try it on any
+Linux machine, without root and without configuration:
 
 ```bash
-python3 -m holmes_node inventory          # apps, their log sources, and what to grant
-python3 -m holmes_node inventory --json   # the same, as JSON
-python3 -m holmes_node inventory --all    # include OS services
+python3 -m holmes_node                # what's going on: watcher, open alerts, last 24 hours
+python3 -m holmes_node inventory      # apps, their logs, and the exact commands to grant missing access
+python3 -m holmes_node inventory api  # one app in detail
+python3 -m holmes_node watch          # start watching (Ctrl+C to stop)
+python3 -m holmes_node signals        # everything it has detected
 ```
+
+Every command prints for people; add `--json` for machines.
 
 - [`local-sre/FLEET_FEATURES.md`](local-sre/FLEET_FEATURES.md): every planned feature, which
   part is responsible for what, and the status of each.

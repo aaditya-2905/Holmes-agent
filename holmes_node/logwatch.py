@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import glob
 import json
+import logging
 import os
 import re
 import struct
@@ -24,6 +25,8 @@ from holmes_node.models import App, LogSource
 from holmes_node.policy import is_path_allowed
 from holmes_node.redact import redact_text
 
+log = logging.getLogger("holmes_node.logwatch")
+
 ERROR_LINE = re.compile(
     r"(\b(?:ERROR|FATAL|CRITICAL|PANIC|SEVERE|EMERG|ALERT|CRIT)\b"
     r"|Traceback \(most recent call last\)"
@@ -35,6 +38,8 @@ ERROR_LINE = re.compile(
 )
 
 MAX_READ_BYTES = 1024 * 1024
+CONTAINER_TAIL_LINES = 2000  # newest lines per poll; enough to see any error burst
+CONTAINER_MAX_BYTES = 8 * 1024 * 1024
 MAX_LINE = 2000
 
 
@@ -124,8 +129,13 @@ class JournalReader:
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                 timeout=20, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": ""},
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except FileNotFoundError:
+            log.warning("journalctl not found; journal-based error counting is off")
             self.available = False
+            return None
+        except (OSError, subprocess.TimeoutExpired) as e:
+            # Often the incident itself (an I/O stall). Retry next cycle.
+            log.warning("journalctl failed, retrying next cycle: %s", e)
             return None
         return proc.stdout.decode("utf-8", "replace")
 
@@ -199,11 +209,14 @@ class ContainerLogReader:
             return []
         path = (
             f"/containers/{quote(container_id, safe='')}/logs?stdout=1&stderr=1&timestamps=1"
-            f"&since={since:.6f}&tail=5000"
+            f"&since={since:.6f}&tail={CONTAINER_TAIL_LINES}"
         )
         try:
-            raw = ContainerApi(socket).get_raw(path, MAX_READ_BYTES)
-        except ApiError:
+            raw = ContainerApi(socket).get_raw(path, CONTAINER_MAX_BYTES)
+        except ApiError as e:
+            # Skip ahead, or a too-large window would fail on every later poll too.
+            log.warning("container logs for %s skipped up to now: %s", container_id[:12], e)
+            self._since[container_id] = now
             return []
         lines = []
         newest = since

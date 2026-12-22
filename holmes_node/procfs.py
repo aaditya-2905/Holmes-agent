@@ -8,6 +8,7 @@ import pwd
 from typing import List, Optional
 
 from holmes_node.models import ProcessInfo
+from holmes_node.redact import redact_text
 
 
 class ProcReader:
@@ -49,7 +50,7 @@ class ProcReader:
         comm = self.comm(pid)
         if not comm:
             return None
-        cmdline = " ".join(self.argv(pid))
+        cmdline = redact_text(" ".join(self.argv(pid)))  # -Ddb.password=..., --token ...
         if len(cmdline) > max_cmdline:
             cmdline = cmdline[:max_cmdline] + "…"
         return ProcessInfo(pid=pid, comm=comm, cmdline=cmdline, user=user_name(self.uid(pid)))

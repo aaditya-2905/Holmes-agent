@@ -26,7 +26,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from holmes_node.policy import is_glob_allowed, is_path_allowed
+from holmes_node.policy import is_log_override_allowed
 
 # Threshold rules: fire when ``metric op threshold`` holds for ``for_seconds``,
 # resolve when it has stayed past ``resolve_threshold`` for ``resolve_for_seconds``.
@@ -123,9 +123,12 @@ class Config:
         for app_id, entry in (data.get("logs") or {}).items():
             add = [str(p) for p in (entry or {}).get("add", [])]
             for p in add:
-                ok = is_glob_allowed(p) if any(c in p for c in "*?[") else is_path_allowed(p)
-                if not ok:
-                    raise ConfigError(f"app {app_id!r}: log path {p!r} is refused by the local path policy")
+                if not is_log_override_allowed(p):
+                    raise ConfigError(
+                        f"app {app_id!r}: log path {p!r} is refused: it must be a log file or a pattern "
+                        "of log files (*.log, *.out, *.err, or inside a log/ or logs/ folder) under an "
+                        "allowed folder, and not a credential file"
+                    )
             cfg.logs[app_id] = {"add": add, "disable": [str(p) for p in (entry or {}).get("disable", [])]}
         for key in ("sample_interval", "inventory_interval", "history_seconds", "retention_days", "retention_bytes"):
             if key in data:

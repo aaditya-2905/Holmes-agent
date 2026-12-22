@@ -9,6 +9,8 @@ hovering around the threshold from opening and closing alerts every minute.
 from __future__ import annotations
 
 import hashlib
+import itertools
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -48,8 +50,13 @@ class Signal:
         return d
 
 
+_ID_COUNTER = itertools.count()
+_ID_SALT = os.urandom(8).hex()
+
+
 def new_signal_id(sig: Signal) -> str:
-    raw = f"{sig.fingerprint}|{sig.status}|{sig.ts:.6f}"
+    """Unique per signal, even for two signals of the same rule in the same cycle."""
+    raw = f"{sig.fingerprint}|{sig.status}|{sig.ts:.6f}|{_ID_SALT}|{next(_ID_COUNTER)}"
     return time.strftime("%Y%m%dT%H%M%S", time.gmtime(sig.ts)) + "-" + hashlib.sha1(raw.encode()).hexdigest()[:10]
 
 
@@ -111,9 +118,18 @@ class ThresholdEvaluator:
                 )
         return None
 
-    def drop_subject(self, kind: str, subject_id: str) -> None:
+    def drop_subject(self, kind: str, subject_id: str) -> List[str]:
+        """Forget a subject that no longer exists; returns the rules that were firing for it."""
+        firing = []
         for key in [k for k in self._tracks if k[1] == f"{kind}:{subject_id}"]:
+            if self._tracks[key].state in ("firing", "resolving"):
+                firing.append(key[0])
             del self._tracks[key]
+        return firing
+
+    def subjects(self, kind: str) -> List[str]:
+        prefix = kind + ":"
+        return sorted({k[1][len(prefix):] for k in self._tracks if k[1].startswith(prefix)})
 
 
 class Cooldown:
@@ -137,6 +153,11 @@ class RestartLoopDetector:
     def __init__(self) -> None:
         self._restarts: Dict[str, List[float]] = {}
         self._firing: Dict[str, float] = {}
+
+    def forget(self, app_id: str) -> bool:
+        """Drop an app; True if it had a restart loop open."""
+        self._restarts.pop(app_id, None)
+        return self._firing.pop(app_id, None) is not None
 
     def restarted(self, app_id: str, now: float, count: int = 1) -> None:
         self._restarts.setdefault(app_id, []).extend([now] * max(count, 1))
@@ -174,6 +195,12 @@ class ErrorBurstDetector:
         self._minutes: Dict[str, Dict[int, int]] = {}
         self._firing: Dict[str, float] = {}
         self._quiet_since: Dict[str, float] = {}
+
+    def forget(self, app_id: str) -> bool:
+        """Drop an app; True if it had an error burst open."""
+        self._minutes.pop(app_id, None)
+        self._quiet_since.pop(app_id, None)
+        return self._firing.pop(app_id, None) is not None
 
     def add(self, app_id: str, count: int, now: float) -> None:
         if count <= 0:

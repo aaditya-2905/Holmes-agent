@@ -31,7 +31,7 @@ from holmes_node.evidence import EvidenceCollector, HistoryBuffer
 from holmes_node.logwatch import LogWatcher
 from holmes_node.metrics import AppSampler, HostSampler
 from holmes_node.models import App, Inventory, LogSource
-from holmes_node.policy import is_glob_allowed, is_path_allowed
+from holmes_node.policy import is_log_override_allowed
 from holmes_node.rules import (
     Cooldown,
     ErrorBurstDetector,
@@ -105,18 +105,23 @@ class Watcher:
         self._host_oom: Optional[int] = None
         self._app_oom: Dict[str, int] = {}
         self._pending_host_oom: List[Tuple[float, int]] = []
-        self._claimed_oom: List[float] = []
+        # [ts, app id, unclaimed count, source] for app OOM kills, matched against host OOMs
+        self._oom_claims: List[list] = []
+        self._unknown_containers: set = set()
         self._after: List[Tuple[float, Signal, Optional[str]]] = []
         self._host_subject = Subject("host", "host", "host")
         self._pruned_at = 0.0
         self.last_cycle: Dict[str, object] = {}
+        self.running = False  # True inside run(); "holmes-node" uses the pid to tell if it's alive
 
     # ---------------------------------------------------------- inventory
 
-    def refresh_inventory(self, now: float) -> None:
+    def refresh_inventory(self, now: float) -> List[Signal]:
+        """Re-discover apps. Returns "resolved" signals for alerts on apps that are gone."""
         inv = self.discovery.inventory()
         for app in inv.apps:
             self._apply_log_overrides(app)
+        old = self.apps
         self.inventory = inv
         self.apps = {a.id: a for a in inv.apps if not self.config.ignored(a.id)}
         self._inventory_at = now
@@ -125,6 +130,27 @@ class Watcher:
         self.app_sampler.forget(keep)
         self.history.forget(keep)
         log.info("inventory: %d apps (%d watched)", len(inv.apps), len(self._watched()))
+        signals = []
+        for app_id in sorted(set(old) - keep):
+            gone = old[app_id]
+            signals += self._gone(Subject("app", app_id, gone.name), now, "no longer exists on this server")
+            self._prev.pop(app_id, None)
+            self._app_oom.pop(app_id, None)
+        return signals
+
+    def _gone(self, subject: Subject, now: float, why: str) -> List[Signal]:
+        """Close every alert still open for a subject that disappeared."""
+        rules = self.thresholds.drop_subject(subject.kind, subject.id)
+        if subject.kind == "app":
+            if self.loops.forget(subject.id):
+                rules.append("restart_loop")
+            if self.bursts.forget(subject.id):
+                rules.append("error_burst")
+        return [
+            Signal(rule, "resolved", self.config.rule(rule).get("severity", "medium"), subject,
+                   f"{subject.name} {why}; closing the alert", now, details={"reason": "subject_gone"})
+            for rule in rules
+        ]
 
     def _apply_log_overrides(self, app: App) -> None:
         override = self.config.logs.get(app.id)
@@ -134,7 +160,8 @@ class Watcher:
         app.log_sources = [s for s in app.log_sources if s.ref not in disabled]
         for ref in override.get("add", []):
             is_glob = any(c in ref for c in "*?[")
-            if not (is_glob_allowed(ref) if is_glob else is_path_allowed(ref)):
+            if not is_log_override_allowed(ref):
+                log.warning("log override %s for %s refused by the local path policy", ref, app.id)
                 continue
             readable = os.access(os.path.dirname(ref) if is_glob else ref, os.R_OK)
             app.log_sources.append(LogSource("glob" if is_glob else "file", ref, "override", readable))
@@ -176,9 +203,15 @@ class Watcher:
     def check_state(self, now: float) -> List[Signal]:
         signals: List[Signal] = []
         containers = self._container_states()
-        known_ids = {a.container_id for a in self.apps.values() if a.container_id}
-        if any(cid not in known_ids for cid in containers):
+        # A container no app accounts for means something new started: re-discover. Ids
+        # that stay unaccounted for after that (ignored apps, extra containers inside a
+        # unit) must not trigger a re-discovery on every cycle.
+        all_apps = self.inventory.apps if self.inventory else []
+        known_ids = {a.container_id for a in all_apps if a.container_id}
+        unknown = {cid for cid in containers if cid not in known_ids}
+        if unknown - self._unknown_containers:
             self._inventory_due = True
+        self._unknown_containers = unknown
         units = self._unit_states()
 
         for app in self._watched():
@@ -240,6 +273,10 @@ class Watcher:
             sig = self.thresholds.update(name, rule, host_subject, getattr(host, rule["metric"], None), now)
             if sig:
                 signals.append(sig)
+        mounts = {d.mount for d in host.disks}
+        for mount in self.thresholds.subjects("disk"):
+            if mount not in mounts:
+                signals += self._gone(Subject("disk", mount, mount), now, "is no longer mounted")
         for disk in host.disks:
             subject = Subject("disk", disk.mount, f"{disk.mount} ({disk.device})")
             for name in DISK_RULES:
@@ -278,21 +315,50 @@ class Watcher:
                     ))
         return signals
 
+    @staticmethod
+    def merge_app_ooms(signals: List[Signal]) -> List[Signal]:
+        """The cgroup counter and the container runtime can report the same OOM kill in one
+        cycle; keep one signal per app (the cgroup one, which has the exact count)."""
+        out: List[Signal] = []
+        seen: Dict[str, Signal] = {}
+        for sig in signals:
+            if sig.rule == "oom_kill" and sig.subject.kind == "app":
+                first = seen.get(sig.subject.id)
+                if first is not None:
+                    first.details.setdefault("also_reported_by", []).append(sig.details.get("source"))
+                    continue
+                seen[sig.subject.id] = sig
+            out.append(sig)
+        return out
+
+    def _claim_oom(self, sig: Signal, now: float) -> None:
+        source = sig.details.get("source")
+        count = max(1, int(sig.details.get("count", 1)))
+        recent = [c for c in self._oom_claims if c[1] == sig.subject.id and abs(c[0] - now) <= OOM_ATTRIBUTION_SECONDS]
+        if source == "container_runtime" and recent:
+            return  # the cgroup counter already claimed this kill
+        if source == "cgroup":
+            for c in recent:
+                if c[3] == "container_runtime":
+                    self._oom_claims.remove(c)  # replace the runtime's guess with the exact count
+        self._oom_claims.append([now, sig.subject.id, count, source])
+
     def attribute_ooms(self, signals: List[Signal], now: float) -> List[Signal]:
         """Report host OOM kills that no app claimed within OOM_ATTRIBUTION_SECONDS."""
         for sig in signals:
             if sig.rule == "oom_kill" and sig.subject.kind == "app":
-                count = max(1, int(sig.details.get("count", 1)))
-                self._claimed_oom.extend([now] * count)
+                self._claim_oom(sig, now)
         out: List[Signal] = []
         still_pending = []
         for ts, count in self._pending_host_oom:
             # claims from shortly before or after the kernel counter moved
-            window = [c for c in self._claimed_oom if abs(c - ts) <= OOM_ATTRIBUTION_SECONDS]
-            used = min(count, len(window))
-            for c in window[:used]:
-                self._claimed_oom.remove(c)
-            count -= used
+            for claim in self._oom_claims:
+                if count <= 0:
+                    break
+                if claim[2] > 0 and abs(claim[0] - ts) <= OOM_ATTRIBUTION_SECONDS:
+                    used = min(count, claim[2])
+                    claim[2] -= used
+                    count -= used
             if count <= 0:
                 continue
             if now - ts < OOM_ATTRIBUTION_SECONDS:
@@ -304,7 +370,7 @@ class Watcher:
                 float(count), details={"source": "vmstat", "first_seen": ts},
             ))
         self._pending_host_oom = still_pending
-        self._claimed_oom = [c for c in self._claimed_oom if now - c <= 2 * OOM_ATTRIBUTION_SECONDS]
+        self._oom_claims = [c for c in self._oom_claims if now - c[0] <= 2 * OOM_ATTRIBUTION_SECONDS]
         return out
 
     def check_logs(self, now: float) -> List[Signal]:
@@ -382,10 +448,12 @@ class Watcher:
 
     def cycle(self) -> List[Signal]:
         start = self.clock()
+        signals: List[Signal] = []
         if self._inventory_due or start - self._inventory_at >= self.config.inventory_interval:
-            self.refresh_inventory(start)
-        signals = self.sample(start)
+            signals += self.refresh_inventory(start)
+        signals += self.sample(start)
         signals += self.check_state(start)
+        signals = self.merge_app_ooms(signals)
         signals += self.attribute_ooms(signals, start)
         signals += self.check_logs(start)
         recorded = self.record(signals, start)
@@ -400,6 +468,7 @@ class Watcher:
             "signals": len(recorded),
             "firing": [f"{r}:{s}" for r, s in self.thresholds.firing()],
             "seq": self.spool.seq,
+            "pid": os.getpid() if self.running else None,
         }
         self._write_status()
         return recorded
@@ -414,6 +483,7 @@ class Watcher:
 
     def run(self, stop: Optional[threading.Event] = None) -> None:
         stop = stop or threading.Event()
+        self.running = True
         while not stop.is_set():
             started = self.clock()
             try:

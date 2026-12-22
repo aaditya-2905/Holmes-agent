@@ -13,7 +13,7 @@ from holmes_node.containers import ApiError, ContainerApi
 from holmes_node.discovery import Discovery
 from holmes_node.logs import LogDiscoverer, dedupe, looks_like_log_file, name_candidates
 from holmes_node.models import LogSource
-from holmes_node.policy import is_glob_allowed, is_path_allowed
+from holmes_node.policy import is_glob_allowed, is_log_override_allowed, is_path_allowed
 from holmes_node.procfs import ProcReader
 from holmes_node.systemd import logs_directories, unit_file_outputs
 
@@ -76,7 +76,7 @@ def fake_host(tmp_path):
         pids=[500],
     )
     _cgroup(cg, "/user.slice/user-1001.slice/session-3.scope", pids=[600])
-    _proc(proc, 100, "billing", ["/opt/billing/bin/billing", "--log-file=" + str(tmp_path / "var/log/billing/app.log")], uid=1001)
+    _proc(proc, 100, "billing", ["/opt/billing/bin/billing", "--log-file=" + str(tmp_path / "var/log/billing/app.log"), "--db-password=s3cr3t-db"], uid=1001)
     _proc(proc, 101, "dbus-daemon", ["/usr/bin/dbus-daemon"])
     _proc(proc, 200, "nginx", ["nginx", "-g", "daemon off;"])
     _proc(proc, 300, "conmon", ["conmon"])
@@ -128,6 +128,13 @@ def test_policy_allows_log_paths(path):
         "relative/app.log",
         "/proc/1/environ",
         "/var/log/../../etc/shadow",
+        "/home/svc/.vault-token",
+        "/home/svc/.bash_history",
+        "/home/svc/.npmrc",
+        "/home/svc/.config/gh/hosts.yml",
+        "/home/svc/.config/containers/auth.json",
+        "/var/lib/docker/containers/abc/config.v2.json",
+        "/opt/app/kubeconfig",
     ],
 )
 def test_policy_refuses_sensitive_paths(path):
@@ -140,6 +147,24 @@ def test_policy_resolves_symlinks(tmp_path):
     link = tmp_path / "app.log"
     link.symlink_to(secret)
     assert not is_path_allowed(str(link), allowed_roots=(str(tmp_path),))
+
+
+@pytest.mark.parametrize(
+    "path, allowed",
+    [
+        ("/srv/api/logs/*.log", True),
+        ("/srv/api/logs/*", True),
+        ("/var/log/api/current.out", True),
+        ("/opt/api/log/app", True),
+        ("/home/*/.vault-token", False),
+        ("/home/*/.bash_history", False),
+        ("/opt/app/config.yaml", False),
+        ("/srv/api/logs/server.key", False),
+        ("/etc/app/logs/x.log", False),
+    ],
+)
+def test_log_override_policy(path, allowed):
+    assert is_log_override_allowed(path) is allowed
 
 
 def test_glob_policy():
@@ -403,6 +428,7 @@ def test_inventory_end_to_end(fake_host, fake_api):
     billing = apps["systemd:system:billing.service"]
     assert billing.state == "running" and billing.restart_count == 4 and billing.owner == "billing"
     assert billing.resources.oom_kills == 2 and billing.processes[0].pid == 100
+    assert "s3cr3t-db" not in billing.processes[0].cmdline and "[REDACTED]" in billing.processes[0].cmdline
 
     assert apps["systemd:system:dbus.service"].role == "system"
     assert apps["systemd:system:payments.service"].state == "failed"
@@ -417,7 +443,8 @@ def test_inventory_end_to_end(fake_host, fake_api):
 
     nightly = apps["docker:nightly-job"]  # exited: from the API only
     assert nightly.state == "exited" and nightly.exit_code == 137 and nightly.labels["oom_killed"] == "true"
-    assert any(s.ref == f"CONTAINER_ID_FULL={EXITED_ID}" for s in nightly.log_sources)
+    # journald log driver + runtime API: one source only, so lines aren't counted twice
+    assert [s.kind for s in nightly.log_sources if s.kind in ("container", "journal")] == ["container"]
 
     assert apps["systemd:user:1001:worker.service"].runtime == "systemd-user"
     assert f"podman:1001:{PODMAN_ID[:12]}" in apps
