@@ -400,12 +400,15 @@ class Discovery:
             if w:
                 unit_container_ids.update(w.container_ids)
             apps.append(app)
+        others_apps: List[App] = []
         for w in other_user_units:
             # systemctl cannot query another user's manager without root;
             # the cgroup still gives state, resources and processes.
             app = self._unit_app(w.name, {}, w, w.uid, user_unit=True)
             unit_container_ids.update(w.container_ids)
             apps.append(app)
+            if app.role == "app":
+                others_apps.append(app)
 
         container_workloads = {w.name: w for w in workloads if w.kind == "container"}
         podman_units = {
@@ -430,15 +433,24 @@ class Discovery:
                     "and run the agent as that user, or give the agent access to the socket",
                 )
             )
-        if other_user_units:
+        if others_apps:
+            # Only apps matter: other users' desktop and session services (pipewire, GNOME, ...) are fine
+            # with what cgroups show, so they are not something the agent is missing.
+            names = ", ".join(sorted({f"{a.name} ({a.owner})" for a in others_apps})[:5])
             caps.append(
                 Capability(
                     "other_users_services",
                     False,
-                    f"{len(other_user_units)} user service(s) of other users seen via cgroups only",
-                    "restart counts and unit details need an agent running as that user",
+                    f"{len(others_apps)} service(s) other users run seen through cgroups only (memory, CPU, "
+                    f"processes; not restarts or exit codes): {names}",
+                    "to see these fully, install an agent as that user too (./fleet install with --user), or run "
+                    "them as system services",
                 )
             )
+        elif other_user_units:
+            caps.append(Capability("other_users_services", True,
+                                   f"{len(other_user_units)} desktop or session service(s) of other users, "
+                                   "seen through cgroups (that is all they need)"))
         unreadable = sum(1 for a in apps if a.role == "app" for s in a.log_sources if not s.readable)
         caps.append(
             Capability(

@@ -458,6 +458,20 @@ def test_inventory_end_to_end(fake_host, fake_api):
     json.dumps(inv.to_dict())  # serializable
 
 
+def test_other_users_desktop_services_are_not_missing(fake_host):
+    tmp_path, cg, proc = fake_host
+    _cgroup(cg, "/user.slice/user-1002.slice/user@1002.service/session.slice/pipewire.service", pids=[700])
+    _proc(proc, 700, "pipewire", ["/usr/bin/pipewire"], uid=1002)
+    disc = dict(cgroups=CgroupReader(cg), proc=ProcReader(proc), systemd=FakeSystemd(), sockets=[],
+                journal_readable=True)
+    # as user 1001, whose worker.service is its own: the only other user's service is a desktop one
+    caps = {c.name: c for c in Discovery(own_uid=1001, **disc).inventory().capabilities}
+    assert caps["other_users_services"].available and "desktop or session" in caps["other_users_services"].detail
+    # as another user, 1001's worker.service is an app it can't fully see: that is worth saying, by name
+    caps = {c.name: c for c in Discovery(own_uid=999, **disc).inventory().capabilities}
+    assert not caps["other_users_services"].available and "worker" in caps["other_users_services"].detail
+
+
 def _ps(*cmdlines):
     return [ProcessInfo(pid=i + 1, comm=c.split()[0][:15] if c else "", cmdline=c, user="www-data") for i, c in enumerate(cmdlines)]
 
