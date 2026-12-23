@@ -33,7 +33,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | **Store** | Control plane | Keeping servers, apps, incidents, reports and evidence in one portable folder (SQLite + files), until someone deletes them | Storing unmasked secrets |
 | **Incident engine** | Control plane | Turning signals into incidents: one problem = one incident; grouping related signals; tracking status; reopening recurring problems; raising "server unreachable" | Creating a new incident for every repeat of the same problem |
 | **Investigator (AI)** | Control plane | Investigating high and critical incidents automatically, and others when an engineer asks, using the evidence plus live read-only tools on the affected servers; writing a structured report; staying within the spending limits | Running commands that change anything; reading credentials |
-| **UI** | Control plane, bound to `127.0.0.1` | Showing the fleet, the apps, the incidents and the reports; acknowledging and resolving; chatting about an incident; editing rules and log sources | Being reachable from the network (use an SSH tunnel) |
+| **UI** | Control plane, bound to `127.0.0.1` | Showing the fleet, the apps, the incidents and the reports; acknowledging and resolving; chatting about an incident; editing rules and log sources (planned) | Being reachable from the network (use an SSH tunnel); connecting to the servers; holding the LLM key |
 | **You (operator)** | | Adding servers; granting optional read groups; reviewing incidents; deciding and running fixes; tuning rules | |
 
 ## Features
@@ -131,25 +131,26 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 
 | Feature | Status |
 |---|---|
-| Automatic investigation of high and critical incidents, once their evidence is in; any other incident on request (`./fleet investigate N`; "Investigate" button in the UI later) | ✅ |
+| Automatic investigation of high and critical incidents, once their evidence is in; any other incident on request ("Investigate" in the UI, or `./fleet investigate N`) | ✅ |
 | Uses the captured evidence plus live read-only tools on the affected servers (apps, logs, memory, disk, processes, journal, kernel, container state) | ✅ |
 | Can look across servers in one investigation (for example app server + database server) | ✅ |
 | Looks for earlier occurrences: the server's signal history and past incidents with their AI summaries | ✅ |
 | Structured report: summary, impact, root cause with confidence, timeline, evidence, recommended actions, open questions | ✅ |
-| Spending limits: one automatic investigation per incident, at most 6 an hour, a daily budget ($10); 30 LLM calls and 10 minutes per investigation; engineers can always re-run | ✅ |
-| The LLM key is only in the investigator container; the puller never sees it | ✅ |
-| Chat about an incident, starting from its context | 📋 (with the UI) |
+| Spending limits: one automatic investigation per incident, at most 6 an hour, a daily budget ($10, chat included); 30 LLM calls and 10 minutes per investigation or answer; engineers can always re-run | ✅ |
+| The LLM key is only in the investigator container; the puller and the UI never see it | ✅ |
+| Chat about an incident, starting from its signals, evidence, report and the earlier messages; the AI can check the servers again (read-only) | ✅ |
 
 ### 8. UI (control plane)
 
 | Feature | Status |
 |---|---|
-| Username/password login; UI only on `127.0.0.1`, reached by SSH tunnel | ✅ (single server) · 📋 fleet |
-| **Fleet**: servers, health, last contact, capabilities and what to grant | 📋 |
-| **Apps**: per server and across servers, state, resources, log sources, recent incidents | 📋 |
-| **Incidents**: list with filters (status, severity, category, server, app, time) and search | 📋 |
-| **Incident detail**: report, timeline, charts around the trigger, logs with errors highlighted, chat | 📋 |
-| Acknowledge, resolve, investigate / re-investigate, mark as noise, delete | 📋 |
+| Username/password login (`./fleet user add NAME`); UI only on `127.0.0.1`, reached by SSH tunnel; throttled logins, HttpOnly SameSite cookies, CSRF and DNS-rebinding checks | ✅ |
+| **Fleet**: servers, health, last contact, capabilities and what to grant | ✅ |
+| **Apps**: per server, with state, memory, restarts, log sources and open incidents | ✅ · 📋 across servers |
+| **Incidents**: list with filters (open/resolved/all, severity, server, app) and search | ✅ · 📋 category and time filters |
+| **Incident detail**: report, timeline, charts around the trigger, logs with errors highlighted, chat | ✅ |
+| Acknowledge, resolve, investigate / re-investigate, delete; who did it goes in the timeline | ✅ |
+| Mark as noise | 📋 |
 | Edit rules and log sources per app | 📋 |
 | Overview: open incidents, incidents per day, noisiest apps, time to resolve | 💤 |
 

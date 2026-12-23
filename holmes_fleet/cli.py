@@ -14,11 +14,14 @@
   holmes-fleet key                     the control plane's public key, for install.sh
   holmes-fleet trust NAME              re-pin a server's host key after a reinstall
   holmes-fleet remove NAME             stop watching a server
+  holmes-fleet ui                      the web UI (http://127.0.0.1:8090)
+  holmes-fleet user add NAME           a UI login (also: user password NAME, user remove NAME, user list)
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import logging
 import os
@@ -31,7 +34,7 @@ import time
 from typing import List, Optional
 
 from holmes_fleet import __version__
-from holmes_fleet import incidents, investigations
+from holmes_fleet import incidents, investigations, users, web
 from holmes_fleet.client import Address, FleetError, command_name
 from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.puller import Puller, PullResult
@@ -130,6 +133,15 @@ def _ai_line(store: Store, now: float) -> str:
     return line
 
 
+def _ui_line(store: Store, now: float) -> str:
+    status = web.read_status(store, now)
+    if status is None:
+        return f"NOT RUNNING · start it with:  {os.environ.get('HOLMES_FLEET_UI_START') or C() + ' ui'}"
+    count = users.count(store)
+    who = f"{count} user(s)" if count else f"no users yet, add one:  {C()} user add NAME"
+    return f"{status.get('url')} · {who}"
+
+
 def _status_path(store: Store) -> str:
     return os.path.join(store.home, "puller.json")
 
@@ -192,7 +204,8 @@ def overview(store: Store, out=None) -> int:
     servers = store.servers()
     out.write(f"holmes-fleet {__version__} · {len(servers)} server(s) · data in {store.home}\n\n")
     if not servers:
-        out.write(f"  AI:       {_ai_line(store, now)}\n\n")
+        out.write(f"  AI:       {_ai_line(store, now)}\n")
+        out.write(f"  UI:       {_ui_line(store, now)}\n\n")
         out.write(f"No servers yet. Add the first one:\n  {C()} add web-01 holmes@10.0.0.5\n")
         return 0
     running = _puller_running(store)
@@ -200,7 +213,8 @@ def overview(store: Store, out=None) -> int:
         out.write(f"  Pulling:  running · last round {_ago(running, now)}\n")
     else:
         out.write(f"  Pulling:  NOT RUNNING · start it with:  {_start_hint()}\n")
-    out.write(f"  AI:       {_ai_line(store, now)}\n\n")
+    out.write(f"  AI:       {_ai_line(store, now)}\n")
+    out.write(f"  UI:       {_ui_line(store, now)}\n\n")
     active = incidents.listing(store)
     per_server: dict = {}
     for inc in active:
@@ -633,6 +647,60 @@ def cmd_delete(store: Store, args: argparse.Namespace, out=None) -> int:
     return 0
 
 
+def _new_password(name: str) -> str:
+    if not sys.stdin.isatty():  # scripts: the password is the first line of stdin
+        return sys.stdin.readline().rstrip("\n")
+    while True:
+        first = getpass.getpass(f"Password for {name} (at least {users.MIN_PASSWORD} characters): ")
+        try:
+            users.check_password_rules(first)
+        except StoreError as e:
+            sys.stderr.write(f"{e}\n")
+            continue
+        if getpass.getpass("Again: ") == first:
+            return first
+        sys.stderr.write("They don't match; try again.\n")
+
+
+def cmd_user(store: Store, args: argparse.Namespace, out=None) -> int:
+    out = out or sys.stdout
+    if args.action == "list":
+        rows = users.listing(store)
+        if not rows:
+            out.write(f"No users yet. Add one:  {C()} user add NAME\n")
+            return 0
+        _table([["USER", "ADDED", "LAST LOGIN", "LOGGED IN"]] + [
+            [r["name"], _ago(r["created_at"]), _ago(r["last_login_at"]), "yes" if r["sessions"] else "no"]
+            for r in rows], out)
+        return 0
+    if not args.name:
+        raise StoreError(f"which user?  {C()} user {args.action} NAME")
+    name = args.name.lower()
+    if args.action == "add":
+        if not users.NAME.match(name):
+            raise StoreError("user names use lowercase letters, digits, '.', '_', '-' and '@' (e.g. alice)")
+        if store.query("SELECT 1 FROM users WHERE name=?", (name,)):
+            raise StoreError(f"there is already a user named {name}; to change the password:  "
+                             f"{C()} user password {name}")
+        users.add(store, name, _new_password(name))
+        status = web.read_status(store)
+        out.write(f"Added {name}." + (f" Log in at {status.get('url')}" if status else "") + "\n")
+    elif args.action == "password":
+        if not store.query("SELECT 1 FROM users WHERE name=?", (name,)):
+            raise StoreError(f"no user named {name!r}; see:  {C()} user list")
+        users.set_password(store, name, _new_password(name))
+        out.write(f"Changed the password of {name}; their sessions were logged out.\n")
+    elif args.action == "remove":
+        users.remove(store, name)
+        out.write(f"Removed {name}; their sessions were logged out.\n")
+    return 0
+
+
+def cmd_ui(store: Store, args: argparse.Namespace, out=None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
+    return web.serve(store, args.listen)
+
+
 def cmd_key(store: Store, args: argparse.Namespace, out=None) -> int:
     out = out or sys.stdout
     public = ensure_key(store.key_path)
@@ -715,6 +783,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     remove.add_argument("--delete-data", action="store_true", help="also delete its signals and evidence")
     remove.add_argument("--yes", action="store_true", help="don't ask")
 
+    ui = sub.add_parser("ui", help="the web UI")
+    ui.add_argument("--listen", default="127.0.0.1:8090", help="HOST:PORT (default 127.0.0.1:8090)")
+    user = sub.add_parser("user", help="UI logins: user add NAME, user password NAME, user remove NAME, user list")
+    user.add_argument("action", choices=("add", "password", "remove", "list"))
+    user.add_argument("name", nargs="?")
+
     call = sub.add_parser("call", help=argparse.SUPPRESS)  # for debugging: holmes-fleet call web-01 tool.run '{"tool":"disk"}'
     call.add_argument("name")
     call.add_argument("method")
@@ -747,7 +821,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     commands = {"incidents": cmd_incidents, "incident": cmd_incident, "investigate": cmd_investigate,
                 "ack": cmd_ack, "resolve": cmd_resolve,
                 "delete": cmd_delete, "add": cmd_add, "run": cmd_run, "pull": cmd_pull, "signals": cmd_signals, "show": cmd_show,
-                "key": cmd_key, "export": cmd_export, "trust": cmd_trust, "remove": cmd_remove, "call": cmd_call}
+                "key": cmd_key, "export": cmd_export, "trust": cmd_trust, "remove": cmd_remove, "call": cmd_call,
+                "user": cmd_user, "ui": cmd_ui}
     try:
         if args.cmd in (None, "status"):
             return overview(store)

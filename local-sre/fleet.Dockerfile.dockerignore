@@ -1,8 +1,11 @@
-# Only what fleet.Dockerfile copies: the control plane, and Holmes for the investigator.
+# Only what fleet.Dockerfile copies: the control plane, Holmes for the investigator, and the UI's sources.
 *
 !pyproject.toml
 !poetry.lock
 !holmes
 !holmes_fleet
+!local-sre/fleet-ui
+local-sre/fleet-ui/node_modules
+local-sre/fleet-ui/dist
 **/__pycache__
 **/*.pyc

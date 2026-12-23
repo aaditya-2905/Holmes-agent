@@ -1,6 +1,6 @@
 """Everything the control plane keeps, in one portable folder.
 
-    <data>/fleet.db                SQLite: servers, signals, incidents, investigations
+    <data>/fleet.db                SQLite: servers, signals, incidents, investigations, chat, UI users
     <data>/ssh/id_ed25519(.pub)    the control plane key
     <data>/ssh/known_hosts         pinned host keys (one alias per server)
     <data>/evidence/<server>/<signal id>/<file>
@@ -29,7 +29,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from holmes_fleet.client import Address, command_name
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SIGNAL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
@@ -132,6 +132,33 @@ CREATE TABLE IF NOT EXISTS investigations (
 );
 CREATE INDEX IF NOT EXISTS investigations_by_incident ON investigations (incident_id, id);
 CREATE INDEX IF NOT EXISTS investigations_by_status ON investigations (status, requested_at);
+CREATE TABLE IF NOT EXISTS chat (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL,
+    role TEXT NOT NULL,              -- engineer | ai
+    author TEXT NOT NULL,            -- the UI user, or the model
+    text TEXT NOT NULL,
+    ts REAL NOT NULL,
+    status TEXT NOT NULL,            -- a question: waiting | answering | answered | failed; an answer: done
+    progress TEXT,                   -- while answering: the last tool call
+    cost REAL NOT NULL DEFAULT 0,
+    tool_calls TEXT NOT NULL DEFAULT '[]',
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS chat_by_incident ON chat (incident_id, id);
+CREATE INDEX IF NOT EXISTS chat_by_status ON chat (status, id);
+CREATE TABLE IF NOT EXISTS users (
+    name TEXT PRIMARY KEY,
+    password TEXT NOT NULL,          -- pbkdf2_sha256$iterations$salt$hash
+    created_at REAL NOT NULL,
+    last_login_at REAL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,          -- SHA-256 of the cookie; the cookie itself is never stored
+    user TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    seen_at REAL NOT NULL
+);
 """
 
 
@@ -265,15 +292,20 @@ class Store:
             if row is not None and int(row["value"]) < 3:  # 2 -> 3: unreachable servers aren't investigated
                 self._db.execute("UPDATE incidents SET investigation='none' "
                                  "WHERE category='connectivity' AND investigation='wanted'")
-            columns = {r["name"] for r in self._db.execute("PRAGMA table_info(signals)")}
-            if "incident_id" not in columns:  # schema 1 -> 2; NULL = not placed in an incident yet
-                try:
-                    self._db.execute("ALTER TABLE signals ADD COLUMN incident_id INTEGER")
-                except sqlite3.OperationalError as e:  # the other container upgraded it at the same moment
-                    if "duplicate column" not in str(e):
-                        raise
+            self._add_column("signals", "incident_id", "INTEGER")  # 1 -> 2; NULL = not in an incident yet
+            self._add_column("investigations", "requested_by", "TEXT")  # 3 -> 4
+            self._add_column("investigations", "progress", "TEXT")
             self._db.execute("CREATE INDEX IF NOT EXISTS signals_unplaced ON signals (incident_id)")
             self._db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+
+    def _add_column(self, table: str, column: str, decl: str) -> None:
+        if column in {r["name"] for r in self._db.execute(f"PRAGMA table_info({table})")}:
+            return
+        try:
+            self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        except sqlite3.OperationalError as e:  # another container upgraded it at the same moment
+            if "duplicate column" not in str(e):
+                raise
 
     # ------------------------------------------------------------ paths
 

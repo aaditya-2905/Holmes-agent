@@ -111,6 +111,21 @@ A Podman container started by a systemd unit is merged into that unit's app.
 - **Report:** Markdown with fixed sections: Summary, Root cause (with confidence), Impact, Timeline, Evidence, Recommended actions, Open questions. It is stored with the model, cost, tokens and the list of tool calls. The summary goes into the incident's timeline.
 - **Prompt injection:** logs are untrusted text. The prompt says so, the tools can only read, and the report tells the engineer to review recommended commands before running them.
 
+- **Chat.** In the UI an engineer can ask about an incident. A question is a row in `chat`; the investigator answers it on its own thread (a question isn't stuck behind a long investigation), with the same tools, starting from the incident, its latest report and the earlier messages. One question at a time per incident. Questions are never held back by the limits, but their cost counts toward the daily budget.
+
+### The UI
+
+- **Part of the control plane, nothing on the servers.** `holmes-fleet ui` is a small web server using only the Python standard library. It serves the page (Preact, built from `local-sre/fleet-ui`) and a JSON API over the same store as the command line. It never connects to a server and never sees the LLM key: "Investigate" and chat questions are rows the investigator picks up. In the container setup it is the third service.
+- **Reachable from this machine only.** The port is published on the host's `127.0.0.1`. From elsewhere, use an SSH tunnel. Only loopback host names are answered (against DNS rebinding); more can be allowed with `FLEET_UI_HOSTS`, for example behind your own HTTPS reverse proxy.
+- **Logins.** Users are added on the control plane (`./fleet user add NAME`); there is no sign-up page. Passwords are PBKDF2-SHA256 hashes. A session is a random token in an `HttpOnly`, `SameSite=Strict` cookie, of which only the SHA-256 is stored. Sessions end after 12 h unused or 7 days, and on a password change or removal. Failed logins are throttled: 5 per user and 20 per address in 15 minutes.
+- **Requests from other sites are refused.** Changes are POSTs that need an `X-Requested-With` header and a matching `Origin`. The page has a strict Content-Security-Policy (no inline scripts), and the AI's Markdown is sanitized before it is shown.
+- **Who did what.** Acknowledge, resolve and investigate are recorded in the incident's timeline with the user's name; every change is also logged by the UI service.
+- **Pages:**
+  - **Incidents:** open, resolved or all; severity, server, app and text filters (kept in the address, so links and Back work).
+  - **Incident:** the AI report or what the AI is doing now, chat, evidence (metrics as charts with the trigger time and the rule's threshold, logs with errors highlighted and a filter), timeline, signals; acknowledge, resolve, investigate again, delete.
+  - **Servers:** state, apps, open incidents, what each agent can't see and how to grant it; each app's log sources.
+- Banners say when the puller or the investigator isn't running or the AI isn't set up, with the command that fixes it. The page follows the system's light or dark setting and works on a phone.
+
 ## Phases
 
 | Phase | Scope | Status |
@@ -122,5 +137,6 @@ A Podman container started by a systemd unit is merged into that unit's app.
 | **2a** | Control plane: server registry and enrollment (host key pinning), SSH puller using the OpenSSH client, SQLite store, evidence storage | **done**: `python3 -m holmes_fleet` (`add`, `run`, `pull`, `signals`, `show`, `trust`, `remove`, `key`) |
 | **2b** | Incident engine: fingerprinting, dedupe, correlation window, lifecycle (open → investigating → investigated → acknowledged → resolved, reopen), "server unreachable" incidents; control plane as a container (`./fleet`) | **done**: `./fleet incidents`, `incident N`, `ack`, `resolve`, `delete`, `backup`, `restore` |
 | **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | **done**: second container (`investigator`), `./fleet investigate N`, report in `./fleet incident N` |
-| **3** | UI: Fleet (servers, apps, capabilities), Incidents (list, filters, detail with evidence/timeline/chat), per-app pages, log-source overrides | |
+| **3a** | UI: logins, Incidents (list, filters, detail with report/evidence/timeline), Servers (apps, log sources, capabilities), actions, chat about an incident | **done**: `./fleet user add NAME`, http://127.0.0.1:8090 (third container, `ui`) |
+| **3b** | From the UI: edit rules and log sources per app (through holmes-node's policy-checked `config.set`), mark as noise, add a server | |
 | **4** | Notifications (Slack/email), mTLS transport, Kubernetes clusters | |

@@ -7,11 +7,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from holmes_fleet import cli, incidents, investigations
+from holmes_fleet import chat, cli, incidents, investigations
 from holmes_fleet.client import Address, Connection
 from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.investigations import SETTLE_MAX, SETTLE_MIN, Limits
 from holmes_fleet.investigator import (
+    CHAT_PROMPT,
     NODE_TOOLS,
     FleetTools,
     Investigator,
@@ -560,3 +561,84 @@ def test_cli_incident_states(fleet, capsys):
     investigations.fail(store, job, "AuthenticationError: bad key", now=clock())
     cli.cmd_incident(store, cli.argparse.Namespace(id="1"))
     assert "failed: AuthenticationError: bad key  (try again: holmes-fleet investigate 1)" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------- chat
+
+
+def test_chat_answers_with_context_and_history(node_fleet, monkeypatch):
+    store, clock, signal, connect, _ = node_fleet
+    clock.t = time.time()
+    sid = signal("oom_kill", "event", severity="critical", evidence={"kernel.log": "Killed process 4242 (api)\n"})
+    inc = _incident(store)
+    investigations.request(store, inc["id"], by="bob")
+    job = investigations.next_job(store, Limits(), clock())
+    investigations.finish(store, job, REPORT, "openai/fleet-test-model", now=clock())
+    progress = []
+    real_progress = chat.set_progress
+    monkeypatch.setattr(chat, "set_progress", lambda st, qid, text: (progress.append(text), real_progress(st, qid, text)))
+
+    assert chat.ask(store, inc["id"], "Is it still happening?", "alice") == "asked"
+    assert chat.ask(store, inc["id"], "And now?", "alice") == "busy"  # one question at a time
+    fake = FakeLLM([{"tools": [("fleet_run_tool", {"server": "web-01", "tool": "memory"})]},
+                    {"content": "**No.** Memory is fine now."}, {"content": "Raise the limit to 128 MB."}])
+    try:
+        llm, model = _llm(fake)
+        investigator = Investigator(store, llm, model, Limits(), connect=connect)
+        assert investigator.chat_once() is True
+        assert chat.ask(store, inc["id"], "What should I change?", "alice") == "asked"
+        assert investigator.chat_once() is True
+        assert investigator.chat_once() is False  # nothing waiting
+    finally:
+        fake.close()
+
+    first, _, third = fake.requests
+    assert first["messages"][0]["content"] == CHAT_PROMPT
+    context = first["messages"][1]["content"]
+    assert f"# Incident #{inc['id']}" in context and f"{sid}/kernel.log" in context
+    assert "## The AI report" in context and "nightly import" in context
+    assert first["messages"][-1] == {"role": "user", "content": "Is it still happening?"}
+    history = [(m["role"], m["content"]) for m in third["messages"][3:]]
+    assert history == [("user", "Is it still happening?"), ("assistant", "**No.** Memory is fine now."),
+                       ("user", "What should I change?")]
+    assert progress == ["fleet_run_tool(server=web-01, tool=memory)"]
+
+    msgs = chat.conversation(store, inc["id"])
+    assert [(m["role"], m["status"], m["author"]) for m in msgs] == [
+        ("engineer", "answered", "alice"), ("ai", "done", "openai/fleet-test-model"),
+        ("engineer", "answered", "alice"), ("ai", "done", "openai/fleet-test-model")]
+    assert msgs[1]["text"] == "**No.** Memory is fine now." and msgs[0]["progress"] is None
+    assert [c["tool"] for c in json.loads(msgs[1]["tool_calls"])] == ["fleet_run_tool"]
+    events = [e["text"] for e in incidents.timeline(store, inc["id"])]
+    assert "AI investigation asked for by bob" in events and "AI investigation started (asked for by bob)" in events
+
+
+def test_chat_failure_and_recovery(node_fleet):
+    store, clock, signal, connect, _ = node_fleet
+    signal("container_died")
+    inc = _incident(store)
+    assert chat.ask(store, inc["id"], "  ", "alice") == "empty"
+    assert chat.ask(store, inc["id"], "x" * 5000, "alice") == "too long"
+    assert chat.ask(store, 999, "hi", "alice") == "missing"
+    chat.ask(store, inc["id"], "why?", "alice")
+    llm, model, _ = load_llm({"MODEL": "openai/fleet-test-model", "API_KEY": "t", "API_BASE": "http://127.0.0.1:9/v1"})
+    Investigator(store, llm, model, Limits(), connect=connect).chat_once()
+    failed = chat.conversation(store, inc["id"])
+    assert len(failed) == 1 and failed[0]["status"] == "failed" and failed[0]["error"]
+
+    chat.ask(store, inc["id"], "again?", "alice")
+    chat.next_question(store)  # the investigator took it, then stopped
+    assert chat.recover(store) == 1
+    assert chat.conversation(store, inc["id"])[-1]["error"].startswith("interrupted")
+    incidents.delete(store, [inc["id"]])
+    assert store.query("SELECT COUNT(*) AS n FROM chat")[0]["n"] == 0
+
+
+def test_chat_cost_counts_toward_the_budget(fleet):
+    store, clock, signal = fleet
+    signal("container_died")
+    inc = _incident(store)
+    chat.ask(store, inc["id"], "why?", "alice")
+    chat.answer(store, chat.next_question(store), "because", "m", cost=10.5)
+    assert investigations.spent(store)[1] == 10.5
+    assert "budget" in investigations.auto_paused(store, Limits(daily_budget_usd=10))

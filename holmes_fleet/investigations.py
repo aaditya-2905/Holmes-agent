@@ -81,7 +81,7 @@ class Job:
 # ------------------------------------------------------------------ queue
 
 
-def request(store: Store, incident_id: int, now: Optional[float] = None) -> str:
+def request(store: Store, incident_id: int, now: Optional[float] = None, by: Optional[str] = None) -> str:
     """An engineer asks. Returns queued | already queued | running | missing."""
     now = now or time.time()
     with store.tx() as db:
@@ -93,19 +93,20 @@ def request(store: Store, incident_id: int, now: Optional[float] = None) -> str:
         if db.execute("SELECT 1 FROM investigations WHERE incident_id=? AND status='queued'",
                       (incident_id,)).fetchone():
             return "already queued"
-        db.execute("INSERT INTO investigations (incident_id, trigger, status, requested_at) "
-                   "VALUES (?, 'engineer', 'queued', ?)", (incident_id, now))
+        db.execute("INSERT INTO investigations (incident_id, trigger, status, requested_at, requested_by) "
+                   "VALUES (?, 'engineer', 'queued', ?, ?)", (incident_id, now, by))
         db.execute("UPDATE incidents SET investigation='queued' WHERE id=?", (incident_id,))
-        _event(db, incident_id, now, "investigation", "AI investigation asked for by an engineer")
+        _event(db, incident_id, now, "investigation", f"AI investigation asked for by {by or 'an engineer'}")
     return "queued"
 
 
 def spent(store: Store, now: Optional[float] = None) -> Tuple[int, float]:
-    """Investigations started in the last 24 h, and what they cost."""
+    """Investigations started in the last 24 h, and what they and the chat cost."""
     now = now or time.time()
     row = store.query("SELECT COUNT(*) AS n, COALESCE(SUM(cost), 0) AS cost FROM investigations "
                       "WHERE started_at >= ?", (now - 86400,))[0]
-    return row["n"], row["cost"]
+    chat = store.query("SELECT COALESCE(SUM(cost), 0) AS cost FROM chat WHERE ts >= ?", (now - 86400,))[0]
+    return row["n"], row["cost"] + chat["cost"]
 
 
 def auto_paused(store: Store, limits: Limits, now: Optional[float] = None) -> Optional[str]:
@@ -164,7 +165,10 @@ def _start(store: Store, incident_id: int, trigger: str, now: float, job_id: Opt
         db.execute("UPDATE investigations SET status='running', started_at=? WHERE id=?", (now, job_id))
         db.execute("UPDATE incidents SET investigation='running', "
                    "status=CASE status WHEN 'open' THEN 'investigating' ELSE status END WHERE id=?", (incident_id,))
-        who = "automatic" if trigger == "auto" else "asked for by an engineer"
+        who = "automatic"
+        if trigger != "auto":
+            row = db.execute("SELECT requested_by FROM investigations WHERE id=?", (job_id,)).fetchone()
+            who = f"asked for by {(row and row['requested_by']) or 'an engineer'}"
         _event(db, incident_id, now, "investigation", f"AI investigation started ({who})")
     assert job_id is not None
     return Job(job_id, incident_id, trigger)
@@ -208,6 +212,12 @@ def recover(store: Store, now: Optional[float] = None) -> int:
         fail(store, Job(row["id"], row["incident_id"], row["trigger"]),
              "interrupted: the investigator stopped while it was running", now=now)
     return len(stale)
+
+
+def set_progress(store: Store, job: Job, text: str) -> None:
+    """What the AI is doing right now, for the UI."""
+    with store.tx() as db:
+        db.execute("UPDATE investigations SET progress=? WHERE id=? AND status='running'", (text[:300], job.id))
 
 
 def latest(store: Store, incident_id: int) -> Optional[Any]:

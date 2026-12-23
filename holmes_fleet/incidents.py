@@ -279,7 +279,7 @@ def signals_of(store: Store, incident_id: int) -> List[Any]:
     return store.query("SELECT * FROM signals WHERE incident_id=? ORDER BY ts, seq", (incident_id,))
 
 
-def acknowledge(store: Store, incident_id: int, now: Optional[float] = None) -> str:
+def acknowledge(store: Store, incident_id: int, now: Optional[float] = None, by: Optional[str] = None) -> str:
     now = now or time.time()
     with store.tx() as db:
         inc = db.execute("SELECT status FROM incidents WHERE id=?", (incident_id,)).fetchone()
@@ -289,11 +289,11 @@ def acknowledge(store: Store, incident_id: int, now: Optional[float] = None) -> 
             return inc["status"]
         db.execute("UPDATE incidents SET status='acknowledged', acknowledged_at=? WHERE id=?", (now, incident_id))
         db.execute("INSERT INTO incident_events VALUES (?,?,?,?)", (incident_id, now, "acknowledged",
-                                                                   "acknowledged by an engineer"))
+                                                                   f"acknowledged by {by or 'an engineer'}"))
     return "acknowledged"
 
 
-def resolve(store: Store, incident_id: int, now: Optional[float] = None) -> str:
+def resolve(store: Store, incident_id: int, now: Optional[float] = None, by: Optional[str] = None) -> str:
     now = now or time.time()
     with store.tx() as db:
         inc = db.execute("SELECT status FROM incidents WHERE id=?", (incident_id,)).fetchone()
@@ -305,7 +305,7 @@ def resolve(store: Store, incident_id: int, now: Optional[float] = None) -> str:
         db.execute("UPDATE incidents SET status='resolved', resolved_at=?, resolved_by='user', firing='[]' "
                    "WHERE id=?", (now, incident_id))
         db.execute("INSERT INTO incident_events VALUES (?,?,?,?)", (incident_id, now, "resolved",
-                                                                   "resolved by an engineer"))
+                                                                   f"resolved by {by or 'an engineer'}"))
     return "resolved"
 
 
@@ -320,6 +320,7 @@ def delete(store: Store, incident_ids: Sequence[int]) -> int:
             db.execute("DELETE FROM signals WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM incident_events WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM investigations WHERE incident_id=?", (incident_id,))
+            db.execute("DELETE FROM chat WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM incidents WHERE id=?", (incident_id,))
         for sig in signals:
             try:

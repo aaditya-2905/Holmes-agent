@@ -1,9 +1,18 @@
 # Holmes fleet control plane. Build context is the repo root:
 #   docker build -f local-sre/fleet.Dockerfile .
-# Normally used through ./fleet (docker-compose.fleet.yaml), which runs two services from this image:
+# Normally used through ./fleet (docker-compose.fleet.yaml), which runs three services from this image:
 #   fleet          holmes-fleet run: pulls from the servers over SSH, keeps the incidents (standard library only)
 #   investigator   python -m holmes_fleet.investigator: Holmes investigates incidents (needs the Holmes packages)
+#   ui             holmes-fleet ui: the web UI (standard library only; the page is built below)
 # Everything they keep is in /data (a volume).
+
+FROM node:22.22.2-alpine AS page
+WORKDIR /ui
+COPY local-sre/fleet-ui/package.json local-sre/fleet-ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY local-sre/fleet-ui/ ./
+RUN npm run build
+
 
 FROM python:3.12-slim-bookworm AS builder
 
@@ -32,6 +41,7 @@ COPY --from=builder /venv /venv
 WORKDIR /app
 COPY holmes ./holmes
 COPY holmes_fleet ./holmes_fleet
+COPY --from=page /ui/dist ./ui
 # The filesystem is read-only at run time: compile now, or every start compiles everything again.
 RUN /venv/bin/python -m compileall -q -j 0 /venv /app >/dev/null
 
@@ -40,7 +50,8 @@ ENV PATH="/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     HOME=/tmp \
-    HOLMES_FLEET_HOME=/data
+    HOLMES_FLEET_HOME=/data \
+    HOLMES_FLEET_UI_DIR=/app/ui
 
 USER 10001
 VOLUME /data
