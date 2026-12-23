@@ -20,8 +20,9 @@ import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from collections import deque
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from holmes_node.cgroups import CgroupReader
 from holmes_node.config import Config, apply_log_overrides
@@ -29,7 +30,7 @@ from holmes_node.containers import ApiError, ContainerApi, ContainerInfo
 from holmes_node.discovery import Discovery
 from holmes_node.evidence import EvidenceCollector, HistoryBuffer
 from holmes_node.logwatch import LogWatcher
-from holmes_node.metrics import AppSampler, HostSampler
+from holmes_node.metrics import AppSample, AppSampler, HostSample, HostSampler
 from holmes_node.models import App, Inventory
 from holmes_node.rules import (
     Cooldown,
@@ -57,6 +58,18 @@ PRUNE_EVERY = 3600
 HOST_RULES = ("host_memory", "host_cpu", "host_memory_pressure", "host_io_pressure", "host_swap")
 DISK_RULES = ("disk_space", "disk_inodes")
 APP_RULES = ("app_memory_limit", "app_cpu", "app_memory_pressure")
+
+# The usage snapshot in status.json (the control plane shows it): the latest
+# figures, and the last hour as one averaged point a minute.
+TREND_STEP = 60
+TREND_POINTS = 60
+USAGE_HOST_KEYS = ("cpu_pct", "mem_used_pct", "mem_total_bytes", "mem_available_bytes", "swap_used_pct", "load1",
+                   "psi_cpu", "psi_memory", "psi_io")
+MAX_USAGE_DISKS = 24
+
+
+def _r(value: Any) -> Any:
+    return round(value, 1) if isinstance(value, float) else value
 
 
 @dataclass
@@ -111,6 +124,10 @@ class Watcher:
         self._host_subject = Subject("host", "host", "host")
         self._pruned_at = 0.0
         self.last_cycle: Dict[str, object] = {}
+        self._last_host: Optional[HostSample] = None
+        self._last_apps: Dict[str, AppSample] = {}
+        self._trend: Deque[Tuple[float, Optional[float], Optional[float]]] = deque(
+            maxlen=int(TREND_STEP * TREND_POINTS / max(config.sample_interval, 1)) + 1)
         self.running = False  # True inside run(); "holmes-node" uses the pid to tell if it's alive
 
     # ---------------------------------------------------------- inventory
@@ -252,6 +269,9 @@ class Watcher:
         signals: List[Signal] = []
         host = self.host_sampler.sample()
         self.history.add_host(host.to_dict())
+        self._last_host = host
+        self._last_apps = {}
+        self._trend.append((now, host.cpu_pct, host.mem_used_pct))
         host_subject = Subject("host", "host", (self.inventory.host.get("hostname") if self.inventory else "host") or "host")
         for name in HOST_RULES:
             rule = self.config.rule(name)
@@ -283,6 +303,7 @@ class Watcher:
             if s.memory_bytes is None and s.cpu_usage_missing():
                 continue  # cgroup is gone (container exited); inventory will catch up
             self.history.add_app(app.id, s.to_dict())
+            self._last_apps[app.id] = s
             subject = Subject("app", app.id, app.name)
             for name in APP_RULES:
                 rule = self.config.rule(name, app.id)
@@ -454,9 +475,36 @@ class Watcher:
             "firing": [f"{r}:{s}" for r, s in self.thresholds.firing()],
             "seq": self.spool.seq,
             "pid": os.getpid() if self.running else None,
+            "usage": self.usage(start),
         }
         self._write_status()
         return recorded
+
+    def usage(self, now: float) -> Optional[Dict[str, Any]]:
+        """What the server uses right now, per disk and per watched app, and the last hour's CPU and memory."""
+        host = self._last_host
+        if host is None:
+            return None
+        buckets: List[List[Tuple[Optional[float], Optional[float]]]] = [[] for _ in range(TREND_POINTS)]
+        for ts, cpu, mem in self._trend:
+            back = int((now - ts) // TREND_STEP)
+            if 0 <= back < TREND_POINTS:
+                buckets[TREND_POINTS - 1 - back].append((cpu, mem))
+
+        def mean(values: List[Optional[float]]) -> Optional[float]:
+            known = [v for v in values if v is not None]
+            return round(sum(known) / len(known), 1) if known else None
+
+        return {
+            "ts": now,
+            "host": {k: _r(getattr(host, k)) for k in USAGE_HOST_KEYS},
+            "disks": [{k: _r(v) for k, v in asdict(d).items()} for d in host.disks[:MAX_USAGE_DISKS]],
+            "apps": {app_id: {"cpu_pct": _r(s.cpu_host_pct), "memory_bytes": s.memory_bytes,
+                              "mem_limit_pct": _r(s.mem_limit_pct)}
+                     for app_id, s in self._last_apps.items()},
+            "trend": {"step": TREND_STEP, "cpu_pct": [mean([c for c, _ in b]) for b in buckets],
+                      "mem_used_pct": [mean([m for _, m in b]) for b in buckets]},
+        }
 
     def _write_status(self) -> None:
         path = os.path.join(self.spool.dir, "status.json")

@@ -136,6 +136,36 @@ export interface Overview {
   incidents: { open: number; critical: number; high: number; medium: number; low: number };
 }
 
+export interface Disk {
+  mount: string;
+  device: string;
+  fstype: string;
+  used_pct: number | null;
+  inodes_used_pct: number | null;
+  free_bytes: number | null;
+}
+
+/** What a server uses, as its watcher sent it with the last pull (null from an agent too old to send it). */
+export interface Usage {
+  at: number | null; // the pull it came with
+  stale: boolean; // that pull is old, or the server can't be reached now
+  cpu_pct: number | null;
+  mem_used_pct: number | null;
+  mem_total_bytes: number | null;
+  mem_available_bytes: number | null;
+  swap_used_pct: number | null;
+  load1: number | null;
+  disk: Disk | null; // the fullest
+}
+
+export interface UsageDetail extends Usage {
+  psi_cpu: number | null;
+  psi_memory: number | null;
+  psi_io: number | null;
+  disks: Disk[];
+  trend: { step: number; cpu_pct: (number | null)[]; mem_used_pct: (number | null)[] };
+}
+
 export interface ServerSummary {
   name: string;
   address: string;
@@ -151,6 +181,9 @@ export interface ServerSummary {
   kernel: string | null;
   cpus: number | null;
   memory_bytes: number | null;
+  arch: string | null;
+  booted_at: number | null;
+  usage: Usage | null;
   watcher: string | null;
   missed_signals: number;
   apps: number;
@@ -181,6 +214,10 @@ export interface App {
   exit_code: number | null;
   started_at: string | null;
   description: string | null;
+  project: string | null; // Docker Compose / podman-compose project
+  service: string | null;
+  cpu_pct: number | null; // of the whole server, latest sample
+  mem_limit_pct: number | null;
   memory_bytes: number | null;
   memory_limit_bytes: number | null;
   oom_kills: number | null;
@@ -236,6 +273,7 @@ export type Patch =
   | { op: "log_disable"; app: string; ref: string; value: boolean };
 
 export interface ServerDetail extends ServerSummary {
+  usage: UsageDetail | null;
   host: Record<string, unknown>;
   capabilities: { name: string; available: boolean; detail: string; hint: string }[];
   inventory_at: number | null;
@@ -245,6 +283,7 @@ export interface ServerDetail extends ServerSummary {
   changes: Change[];
   mutes: Mute[];
   puller: PullerStatus;
+  agent_latest: string; // the agent this control plane installs
 }
 
 export interface EvidenceContent {
@@ -316,7 +355,7 @@ export const api = {
   ask: (id: number, text: string) => request<{ result: string }>("POST", `/api/incidents/${id}/chat`, { text }),
   evidence: (id: number, signal: string, file: string) =>
     request<EvidenceContent>("GET", `/api/incidents/${id}/evidence/${enc(signal)}/${enc(file)}`),
-  servers: () => request<{ servers: ServerSummary[]; add_hint: string; puller: PullerStatus }>("GET", "/api/servers"),
+  servers: () => request<{ servers: ServerSummary[]; add_hint: string; puller: PullerStatus; agent_latest: string }>("GET", "/api/servers"),
   server: (name: string) => request<ServerDetail>("GET", `/api/servers/${enc(name)}`),
   change: (id: number) => request<Change>("GET", `/api/changes/${id}`),
   addServer: (step: "scan" | "add", name: string, address: string, fingerprint?: string) =>

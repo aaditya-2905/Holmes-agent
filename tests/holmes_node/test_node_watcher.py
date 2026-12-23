@@ -11,7 +11,7 @@ from holmes_node.containers import ApiError, ContainerInfo
 from holmes_node.evidence import EvidenceCollector, top_processes
 from holmes_node import logwatch
 from holmes_node.logwatch import FileTailer, JournalReader, demux_docker_stream, is_error_line, parse_rfc3339
-from holmes_node.metrics import HostSample, HostSampler
+from holmes_node.metrics import AppSample, HostSample, HostSampler
 from holmes_node.models import App, Capability, Inventory, LogSource, Resources
 from holmes_node.procfs import ProcReader
 from holmes_node.redact import redact_text
@@ -467,6 +467,31 @@ def test_watcher_host_memory_fires_and_captures_after_logs(watcher):
     assert ("host_memory", "after") not in watcher.evidence.calls
     status = json.loads(open(os.path.join(watcher.spool.dir, "status.json")).read())
     assert status["firing"] == ["host_memory:host:host"] and status["apps_watched"] == 2
+
+
+def test_watcher_status_has_usage_and_an_hour_of_trend(watcher, monkeypatch):
+    assert watcher.usage(0) is None  # nothing sampled yet
+    for app in watcher.discovery.apps:
+        app.cgroup = f"/system.slice/{app.name}"
+    monkeypatch.setattr(watcher.app_sampler, "sample", lambda app_id, cgroup: AppSample(
+        ts=0, memory_bytes=100 << 20, mem_limit_pct=None, cpu_cores=0.05, cpu_host_pct=1.25, psi_memory=0.0,
+        oom_kills=0))
+    watcher.host_sampler.mem = 40.0
+    for _ in range(6):
+        _step(watcher)  # one minute at 40 %
+    watcher.host_sampler.mem = 70.0
+    for _ in range(6):
+        _step(watcher)  # the next at 70 %
+    status = json.loads(open(os.path.join(watcher.spool.dir, "status.json")).read())
+    usage = status["usage"]
+    assert usage["ts"] == watcher.clock_obj.t
+    assert usage["host"]["mem_used_pct"] == 70.0 and usage["host"]["cpu_pct"] == 10.0
+    assert set(usage["apps"]) == {"docker:api", "systemd:system:billing.service"}  # watched apps only, no dbus
+    assert usage["apps"]["docker:api"] == {"cpu_pct": 1.2, "memory_bytes": 100 << 20, "mem_limit_pct": None}
+    mem = usage["trend"]["mem_used_pct"]
+    assert usage["trend"]["step"] == 60 and len(mem) == 60
+    assert mem[-1] == 70.0 and mem[-2] == 40.0 and mem[0] is None  # oldest minutes: not running yet
+    json.dumps(usage)  # all plain JSON
 
 
 def test_watcher_after_capture_for_app_signals(watcher):

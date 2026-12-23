@@ -150,8 +150,9 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Feature | Status |
 |---|---|
 | Username/password login (`./fleet user add NAME`); UI only on `127.0.0.1`, reached by SSH tunnel; throttled logins, HttpOnly SameSite cookies, CSRF and DNS-rebinding checks | ✅ |
-| **Fleet**: servers, health, last contact, capabilities and what to grant | ✅ |
-| **Apps**: per server, with state, memory, restarts, log sources and open incidents | ✅ · 📋 across servers |
+| **Fleet**: servers, health, live CPU / memory / fullest disk (against the alert rules), last contact, which agents to update | ✅ |
+| **Server overview**: CPU, memory, disk and swap now; the last hour of CPU and memory; every local disk; busiest apps; open incidents; system facts | ✅ (agent 0.2.0+) |
+| **Apps**: per server, grouped by Compose project, other containers, services and OS services; state, CPU, memory (against its limit), restarts, open incidents; search and "needs a look"; log sources and rules per app | ✅ · 📋 across servers |
 | **Incidents**: list with filters (open/resolved/all, severity, server, app) and search | ✅ · 📋 category and time filters |
 | **Incident detail**: report, timeline, charts around the trigger, logs with errors highlighted, chat | ✅ |
 | Acknowledge, resolve, investigate / re-investigate, delete; who did it goes in the timeline | ✅ |

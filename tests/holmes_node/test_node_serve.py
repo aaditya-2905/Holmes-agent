@@ -67,6 +67,18 @@ def test_hello_and_protocol_errors(setup):
     assert session.handle(b'{"jsonrpc":"2.0","method":"hello"}') is None
 
 
+def test_hello_passes_on_usage_only_while_the_watcher_runs(setup):
+    session, tmp_path = setup
+    usage = {"ts": 1.0, "host": {"cpu_pct": 12.5}, "disks": [], "apps": {}, "trend": {}}
+    status = {"ts": session.clock(), "pid": os.getpid(), "apps_watched": 2, "firing": [], "usage": usage}
+    (tmp_path / "state" / "status.json").write_text(json.dumps(status))
+    watcher = call(session, "hello")["result"]["watcher"]
+    assert watcher["state"] == "running" and watcher["usage"] == usage
+    (tmp_path / "state" / "status.json").write_text(json.dumps({**status, "ts": session.clock() - 600}))
+    watcher = call(session, "hello")["result"]["watcher"]
+    assert watcher["state"] == "not running" and watcher["usage"] is None
+
+
 def test_serve_loop_one_line_per_answer_and_oversized(setup):
     session, _ = setup
     big = b'{"x":"' + b"a" * (serve.MAX_REQUEST + 10) + b'"}\n'

@@ -175,8 +175,9 @@ class Session(Context):
             except ProcessLookupError:
                 alive = False
         running = alive and self.clock() - ts < 180
+        usage = status.get("usage") if running and isinstance(status.get("usage"), dict) else None
         return {"state": "running" if running else "not running", "last_check": ts,
-                "apps_watched": status.get("apps_watched"), "firing": status.get("firing", [])}
+                "apps_watched": status.get("apps_watched"), "firing": status.get("firing", []), "usage": usage}
 
     # ------------------------------------------------------------ methods
 

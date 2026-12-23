@@ -43,6 +43,7 @@ from holmes_fleet import __version__, changes, chat, incidents, investigations, 
 from holmes_fleet.incidents import ACTIVE
 from holmes_fleet.settings import ChangeError
 from holmes_fleet.store import NAME, SIGNAL_ID, Server, Store, StoreError
+from holmes_node import __version__ as AGENT_VERSION
 
 log = logging.getLogger("holmes_fleet.web")
 
@@ -329,15 +330,83 @@ def public_key(store: Store) -> Optional[str]:
         return None
 
 
-def _app_json(a: Dict[str, Any], open_by_app: Dict[str, int]) -> Dict[str, Any]:
+# Usage older than this (by the control plane's clock: the last good pull) is shown as out of date.
+USAGE_FRESH_SECONDS = 300
+# Container labels that name the project an app belongs to (Docker Compose, podman-compose).
+PROJECT_LABELS = ("com.docker.compose.project", "io.podman.compose.project")
+SERVICE_LABELS = ("com.docker.compose.service", "io.podman.compose.service")
+
+
+def _num(value: Any) -> Optional[float]:
+    """A finite number from the agent's JSON, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value in (
+            float("inf"), float("-inf")):
+        return None
+    return value
+
+
+def _pct(value: Any) -> Optional[float]:
+    n = _num(value)
+    return None if n is None else round(min(max(float(n), 0.0), 100.0), 1)
+
+
+def _disk_json(d: Dict[str, Any]) -> Dict[str, Any]:
+    return {"mount": str(d.get("mount") or "")[:255], "device": str(d.get("device") or "")[:255],
+            "fstype": str(d.get("fstype") or "")[:32], "used_pct": _pct(d.get("used_pct")),
+            "inodes_used_pct": _pct(d.get("inodes_used_pct")), "free_bytes": _num(d.get("free_bytes"))}
+
+
+def _usage(s: Server, now: float, full: bool) -> Optional[Dict[str, Any]]:
+    """The server's latest usage, as its watcher sent it with the last pull; None from an older agent."""
+    raw = (s.watcher or {}).get("usage")
+    if not isinstance(raw, dict) or not isinstance(raw.get("host"), dict):
+        return None
+    host = raw["host"]
+    disks = sorted((_disk_json(d) for d in (raw.get("disks") or [])[:64] if isinstance(d, dict)),
+                   key=lambda d: -(d["used_pct"] or 0))
+    out: Dict[str, Any] = {
+        "at": s.last_ok_at,
+        "stale": _server_state(s) != "ok" or not s.last_ok_at or now - s.last_ok_at > USAGE_FRESH_SECONDS,
+        "cpu_pct": _pct(host.get("cpu_pct")), "mem_used_pct": _pct(host.get("mem_used_pct")),
+        "mem_total_bytes": _num(host.get("mem_total_bytes")),
+        "mem_available_bytes": _num(host.get("mem_available_bytes")),
+        "swap_used_pct": _pct(host.get("swap_used_pct")), "load1": _num(host.get("load1")),
+        "disk": disks[0] if disks else None,
+    }
+    if full:
+        trend = raw.get("trend") if isinstance(raw.get("trend"), dict) else {}
+        out.update({
+            "psi_cpu": _pct(host.get("psi_cpu")), "psi_memory": _pct(host.get("psi_memory")),
+            "psi_io": _pct(host.get("psi_io")), "disks": disks,
+            "trend": {"step": _num(trend.get("step")) or 60,
+                      **{k: [_pct(v) for v in (trend.get(k) or [])[:240]] if isinstance(trend.get(k), list) else []
+                         for k in ("cpu_pct", "mem_used_pct")}},
+        })
+    return out
+
+
+def _label(labels: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[str]:
+    for key in keys:
+        if isinstance(labels.get(key), str) and labels[key]:
+            return labels[key][:128]
+    return None
+
+
+def _app_json(a: Dict[str, Any], open_by_app: Dict[str, int], live: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     res = a.get("resources") if isinstance(a.get("resources"), dict) else {}
     sources = [s for s in a.get("log_sources") or [] if isinstance(s, dict)]
+    labels = a.get("labels") if isinstance(a.get("labels"), dict) else {}
+    live = live if isinstance(live, dict) else {}
+    memory = _num(live.get("memory_bytes"))
     return {
         "id": a.get("id"), "name": a.get("name"), "kind": a.get("kind"), "runtime": a.get("runtime"),
         "role": a.get("role"), "state": a.get("state"), "owner": a.get("owner"), "image": a.get("image"),
         "unit": a.get("unit"), "restart_count": a.get("restart_count"), "exit_code": a.get("exit_code"),
         "started_at": a.get("started_at"), "description": a.get("description"),
-        "memory_bytes": res.get("memory_bytes"), "memory_limit_bytes": res.get("memory_limit_bytes"),
+        "project": _label(labels, PROJECT_LABELS), "service": _label(labels, SERVICE_LABELS),
+        "cpu_pct": _pct(live.get("cpu_pct")), "mem_limit_pct": _pct(live.get("mem_limit_pct")),
+        "memory_bytes": memory if memory is not None else res.get("memory_bytes"),
+        "memory_limit_bytes": res.get("memory_limit_bytes"),
         "oom_kills": res.get("oom_kills"), "pids": res.get("pids"),
         "log_sources": [{k: s.get(k) for k in ("kind", "ref", "via", "readable", "note")} for s in sources],
         "open_incidents": open_by_app.get(str(a.get("id")), 0),
@@ -345,9 +414,11 @@ def _app_json(a: Dict[str, Any], open_by_app: Dict[str, int]) -> Dict[str, Any]:
     }
 
 
-def _server_json(s: Server, open_incidents: int) -> Dict[str, Any]:
+def _server_json(s: Server, open_incidents: int, now: Optional[float] = None, full: bool = False) -> Dict[str, Any]:
+    now = time.time() if now is None else now
     inv = s.inventory or {}
     host = inv.get("host") if isinstance(inv.get("host"), dict) else {}
+    uptime = _num(host.get("uptime_seconds"))
     apps = [a for a in inv.get("apps", []) if isinstance(a, dict)]
     caps = [c for c in inv.get("capabilities", []) if isinstance(c, dict)]
     return {
@@ -356,7 +427,9 @@ def _server_json(s: Server, open_incidents: int) -> Dict[str, Any]:
         "last_ok_at": s.last_ok_at, "last_attempt_at": s.last_attempt_at, "added_at": s.added_at,
         "agent_version": s.agent_version, "hostname": s.hostname or host.get("hostname"),
         "os": host.get("os"), "kernel": host.get("kernel"), "cpus": host.get("cpus"),
-        "memory_bytes": host.get("memory_bytes"),
+        "memory_bytes": host.get("memory_bytes"), "arch": host.get("arch"),
+        "booted_at": (s.inventory_at - uptime) if uptime is not None and s.inventory_at else None,
+        "usage": _usage(s, now, full),
         "watcher": (s.watcher or {}).get("state"), "missed_signals": s.missed_signals,
         "apps": sum(1 for a in apps if a.get("role") == "app" and not a.get("ignored")),
         "open_incidents": open_incidents, "fingerprint": s.fingerprint,
@@ -368,7 +441,7 @@ def list_servers(store: Store) -> Dict[str, Any]:
     open_by_server: Dict[str, int] = collections.Counter(r["server"] for r in incidents.listing(store, limit=100000))
     return {"servers": [_server_json(s, open_by_server.get(s.name, 0)) for s in store.servers()],
             "add_hint": os.environ.get("HOLMES_FLEET_CMD", "holmes-fleet") + " add web-01 holmes@10.0.0.5",
-            "puller": puller_status(store)}
+            "puller": puller_status(store), "agent_latest": AGENT_VERSION}
 
 
 def server_detail(store: Store, name: str) -> Dict[str, Any]:
@@ -382,13 +455,16 @@ def server_detail(store: Store, name: str) -> Dict[str, Any]:
         for kind, ident, _ in _loads(inc["subjects"], []):
             if kind == "app":
                 open_by_app[ident] += 1
-    out = _server_json(s, len(active))
+    out = _server_json(s, len(active), full=True)
     inv = s.inventory or {}
+    usage = (s.watcher or {}).get("usage")
+    live = usage.get("apps") if isinstance(usage, dict) and isinstance(usage.get("apps"), dict) else {}
     out["host"] = inv.get("host") if isinstance(inv.get("host"), dict) else {}
     out["capabilities"] = [{k: c.get(k) for k in ("name", "available", "detail", "hint")}
                            for c in inv.get("capabilities", []) if isinstance(c, dict)]
     out["inventory_at"] = s.inventory_at
-    out["app_list"] = [_app_json(a, open_by_app) for a in inv.get("apps", []) if isinstance(a, dict)]
+    out["app_list"] = [_app_json(a, open_by_app, live.get(str(a.get("id"))))
+                       for a in inv.get("apps", []) if isinstance(a, dict)]
     recent = store.query("SELECT * FROM incidents WHERE server=? ORDER BY opened_at DESC LIMIT 20", (name,))
     summaries = _summaries(store, [r["id"] for r in recent])
     out["incidents"] = [incident_json(r, summaries.get(r["id"])) for r in recent]
@@ -396,6 +472,7 @@ def server_detail(store: Store, name: str) -> Dict[str, Any]:
     out["changes"] = changes.listing(store, name)
     out["mutes"] = [mute_json(m) for m in incidents.mutes(store, server=name)]
     out["puller"] = puller_status(store)
+    out["agent_latest"] = AGENT_VERSION
     return out
 
 
