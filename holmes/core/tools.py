@@ -50,6 +50,7 @@ from holmes.core.transformers import (
 from holmes.plugins.prompts import load_and_render_prompt
 from holmes.utils.config_utils import merge_transformers
 from holmes.utils.memory_limit import check_oom_and_append_hint, get_ulimit_prefix
+from holmes.utils.secret_guard import redact, tool_subprocess_env
 from holmes.utils.pydantic_utils import build_config_example
 
 if TYPE_CHECKING:
@@ -420,8 +421,15 @@ class Tool(ABC, BaseModel):
         start_time = time.time()
         result = self._invoke(params=params, context=context)
         result.icon_url = self.icon_url
+        # No-op unless HOLMES_PROTECT_SECRETS is set (see holmes/utils/secret_guard.py).
+        # Redact before the transformers: an llm_summarize transformer sends the raw
+        # output to a model, so secrets must already be gone.
+        result.data = redact(result.data)
+        result.error = redact(result.error)
 
         transformed_result = self._apply_transformers(result)
+        transformed_result.data = redact(transformed_result.data)
+        transformed_result.error = redact(transformed_result.error)
         elapsed = time.time() - start_time
         transformed_result.elapsed_seconds = elapsed
         output_str = (
@@ -735,6 +743,7 @@ class YAMLTool(Tool, BaseModel):
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                env=tool_subprocess_env(),
             )
 
             output = result.stdout.strip()

@@ -1,0 +1,187 @@
+"""Read-only client for Docker-compatible APIs (Docker, rootless Docker, Podman).
+
+Only GET requests are ever sent. Environment variables of containers are
+never read or returned.
+"""
+
+from __future__ import annotations
+
+import glob
+import http.client
+import json
+import os
+import socket
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote
+
+_TIMEOUT = 5.0
+
+CANDIDATE_SOCKETS = (
+    "/run/docker-proxy/docker.sock",
+    "/run/docker.sock",
+    "/var/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/run/user/*/docker.sock",
+    "/run/user/*/podman/podman.sock",
+)
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float = _TIMEOUT) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._path)
+        self.sock = sock
+
+
+class ApiError(Exception):
+    pass
+
+
+@dataclass
+class ContainerInfo:
+    id: str
+    name: str
+    image: str
+    state: str
+    runtime: str  # docker | podman
+    socket: str
+    exit_code: Optional[int] = None
+    oom_killed: bool = False
+    restart_count: Optional[int] = None
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+    log_driver: Optional[str] = None
+    labels: Dict[str, str] = field(default_factory=dict)
+    mounts: List[Dict[str, str]] = field(default_factory=list)
+    user: Optional[str] = None
+
+
+class ContainerApi:
+    def __init__(self, socket_path: str) -> None:
+        self.socket = socket_path
+        self.runtime = "docker"
+
+    def get_raw(self, path: str, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+        """GET ``path`` and return the body; raise ApiError on any failure."""
+        conn = _UnixHTTPConnection(self.socket)
+        try:
+            conn.request("GET", path, headers={"Host": "localhost"})
+            resp = conn.getresponse()
+            body = resp.read(max_bytes + 1)
+        except (OSError, http.client.HTTPException) as e:
+            raise ApiError(f"GET {path} on {self.socket}: {e}") from e
+        finally:
+            conn.close()
+        if len(body) > max_bytes:
+            raise ApiError(f"GET {path} on {self.socket}: response over {max_bytes} bytes")
+        if resp.status != 200:
+            raise ApiError(
+                f"GET {path} on {self.socket}: HTTP {resp.status} {body[:300].decode('utf-8', 'replace')}"
+            )
+        return body
+
+    def get(self, path: str, max_bytes: int = 8 * 1024 * 1024) -> Any:
+        body = self.get_raw(path, max_bytes)
+        try:
+            return json.loads(body)
+        except ValueError as e:
+            raise ApiError(f"GET {path} on {self.socket}: invalid JSON") from e
+
+    def probe(self) -> str:
+        """Return "docker" or "podman"; raise ApiError if unusable."""
+        version = self.get("/version")
+        names = [str(c.get("Name", "")) for c in version.get("Components") or []]
+        platform = str((version.get("Platform") or {}).get("Name", ""))
+        if any("podman" in n.lower() for n in names) or "podman" in platform.lower():
+            self.runtime = "podman"
+        else:
+            self.runtime = "docker"
+        return self.runtime
+
+    def containers(self, inspect_limit: int = 200) -> List[ContainerInfo]:
+        listing = self.get("/containers/json?all=1")
+        out: List[ContainerInfo] = []
+        for i, item in enumerate(listing):
+            cid = item.get("Id", "")
+            names = item.get("Names") or []
+            name = (names[0] if names else cid[:12]).lstrip("/")
+            info = ContainerInfo(
+                id=cid,
+                name=name,
+                image=item.get("Image", ""),
+                state=item.get("State", ""),
+                runtime=self.runtime,
+                socket=self.socket,
+                labels=_safe_labels(item.get("Labels") or {}),
+            )
+            if i < inspect_limit:
+                self._inspect_into(info)
+            out.append(info)
+        return out
+
+    def _inspect_into(self, info: ContainerInfo) -> None:
+        try:
+            data = self.get("/containers/" + quote(info.id, safe="") + "/json")
+        except ApiError:
+            return
+        state = data.get("State") or {}
+        info.exit_code = state.get("ExitCode")
+        info.oom_killed = bool(state.get("OOMKilled"))
+        info.started_at = state.get("StartedAt")
+        info.finished_at = state.get("FinishedAt")
+        info.restart_count = data.get("RestartCount")
+        info.log_driver = ((data.get("HostConfig") or {}).get("LogConfig") or {}).get("Type")
+        info.user = (data.get("Config") or {}).get("User") or None
+        info.mounts = [
+            {
+                "type": str(m.get("Type", "")),
+                "source": str(m.get("Source", "")),
+                "destination": str(m.get("Destination", "")),
+            }
+            for m in data.get("Mounts") or []
+        ]
+
+
+_LABEL_KEEP_PREFIXES = (
+    "com.docker.compose.project",
+    "com.docker.compose.service",
+    "io.podman.compose.project",
+    "io.podman.compose.service",
+    "PODMAN_SYSTEMD_UNIT",
+    "org.opencontainers.image.title",
+    "org.opencontainers.image.version",
+    "holmes.",
+)
+
+
+def _safe_labels(labels: Dict[str, Any]) -> Dict[str, str]:
+    """Keep only labels useful for grouping; labels can carry secrets."""
+    return {
+        k: str(v)[:200]
+        for k, v in labels.items()
+        if any(k.startswith(p) for p in _LABEL_KEEP_PREFIXES)
+    }
+
+
+def candidate_sockets(extra: Optional[List[str]] = None) -> List[str]:
+    paths: List[str] = []
+    docker_host = os.environ.get("DOCKER_HOST", "")
+    if docker_host.startswith("unix://"):
+        paths.append(docker_host[len("unix://"):])
+    for pattern in list(extra or []) + list(CANDIDATE_SOCKETS):
+        paths.extend(sorted(glob.glob(pattern)) if "*" in pattern else [pattern])
+    seen = set()
+    unique = []
+    for p in paths:
+        real = os.path.realpath(p)
+        if real in seen or not os.path.exists(p):
+            continue
+        seen.add(real)
+        unique.append(p)
+    return unique

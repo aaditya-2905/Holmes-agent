@@ -1,0 +1,151 @@
+# Fleet SRE: plan
+
+**Goal:** one control plane watches many Linux servers and the apps on them. When something goes wrong (memory > 80%, CPU > 90%, a crash, a burst of errors), the evidence is captured at that moment. Holmes investigates, and the result appears as an organized incident in the UI.
+
+Features, responsibilities and status of each: [FLEET_FEATURES.md](FLEET_FEATURES.md).
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| Where the AI runs | Only on the control plane, which holds the only LLM key |
+| Scale | About 10 servers to start; no HA |
+| Control plane host | The user's machine today, possibly a VM later. It must be portable: everything lives in one data folder |
+| Connection | **The control plane connects to the servers and pulls data.** There is no hub, no inbound port on the control plane, and servers can be anywhere |
+| Servers | Mixed: cloud and on-premises, any systemd-based Linux distribution |
+| Privileges | **Nothing runs as root.** Apps run as their own users (systemd `User=`, rootless Podman, user services), and so does the node agent |
+| App runtimes | Docker, Podman (including rootless), systemd system and user services |
+| Logs | Discovered automatically for each app, with overrides from the UI |
+| UI login | Username and password |
+| Kubernetes | Later |
+
+## Architecture
+
+```
+ CONTROL PLANE (your machine → VM)                  SERVER (any network)
+ ┌────────────────────────────────┐   SSH, started   ┌────────────────────────────────────┐
+ │ Puller: one SSH session per    │ ───────────────► │ sshd (already exists everywhere)   │
+ │   server, pinned host key      │  by the control  │  └► user "holmes" (or an app user) │
+ │ Store: SQLite + evidence files │  plane           │     authorized_keys:               │
+ │ Incident engine (dedupe,       │                  │       restrict,command="holmes-node│
+ │   correlate, lifecycle)        │                  │       serve"   → no shell, no      │
+ │ Investigator (Holmes, LLM key) │  JSON-RPC on     │       forwarding, only the agent's │
+ │ UI on 127.0.0.1 + passwords    │  stdin/stdout    │       RPC                          │
+ └────────────────────────────────┘                  │ holmes-node watch (user service):  │
+                                                     │   discovery, sampling, rules,      │
+                                                     │   evidence → local spool           │
+                                                     └────────────────────────────────────┘
+```
+
+### Why SSH is the transport
+
+- **No new open port.** SSH is already open and hardened on every server, cloud or on-premises.
+- **Strong identity in both directions.**
+  - The control plane pins each server's host key at enrollment.
+  - Each server accepts only the control plane's key, or any key signed by the control plane's SSH CA, using the `cert-authority` option in the `holmes` user's `authorized_keys`. No change to `sshd_config` and no root needed.
+- **A forced command is the only thing the key can do.**
+  - `restrict,command="holmes-node serve"` gives no shell, no port forwarding, no PTY and no agent forwarding.
+  - A stolen control-plane key therefore reaches only the agent's read-only RPC.
+- **It works with a control plane behind NAT,** because only outbound connections are made from it.
+- **Transports are pluggable.** An mTLS TCP listener can be added later for places where SSH is not allowed.
+
+### What runs on a server
+
+- **`holmes-node watch`** is a long-running non-root service: a systemd **user** service with linger enabled, or a system unit with `User=holmes`. It does the following and needs no network:
+  - discovers apps and log sources every few minutes;
+  - samples host and per-app metrics every 10 s, keeping 1 h in memory;
+  - evaluates rules (duration, hysteresis, cooldown);
+  - on a trigger, writes a signal plus an evidence bundle to a local spool (`~/.local/state/holmes-node/`), capped at 7 days or 500 MB.
+- **`holmes-node serve`** is started per SSH session and speaks JSON-RPC over stdio. It reads the spool and answers queries. It changes only its own config, and only within the local path policy.
+
+**Security rule:** the server enforces its own policy, and the control plane is not trusted.
+- Only named, read-only tools run, with the same allow-list and argument rules as the Holmes bash toolset.
+- Log paths are checked against a local allow/deny policy. `/etc/shadow`, `~/.ssh`, `*.key` and `*.pem` are always refused.
+- Secrets are redacted before anything leaves the server.
+
+### Non-root discovery: what the agent can see
+
+| Source | Readable without root | Used for |
+|---|---|---|
+| `/sys/fs/cgroup/**` | yes | every app (system services, user services, Docker, Podman), with CPU, memory, OOM kills and pressure for each |
+| `/proc/<pid>/{comm,cmdline,status}` | yes | process names, arguments (log paths in flags), owning user |
+| `/proc/<pid>/fd` | only for the agent's own user | open log files (best source when available) |
+| `systemctl show` (system units) | yes | state, restart count, exit status, `StandardOutput=file:`, `LogsDirectory=` |
+| System journal | with the `systemd-journal` (or `adm`) group | unit logs, kernel and OOM messages |
+| Docker or Podman API socket | when the agent's user can open it (`docker` group, or the agent runs as the rootless Podman user) | container names, images, exit codes, restarts, mounts, logs |
+| `/var/log/<app>/` | depends on file permissions (`adm` group usually) | conventional log locations |
+
+The agent reports which of these it can use in a `capabilities` section, with a hint for each missing one (for example "add holmes to group systemd-journal"). The UI shows these hints, so users know exactly what to grant.
+
+**App identity is stable across restarts and redeploys:**
+- `systemd:system:<unit>`
+- `systemd:user:<uid>:<unit>`
+- `docker:<container name>`
+- `podman:<uid>:<container name>`
+
+A Podman container started by a systemd unit is merged into that unit's app.
+
+### The investigator
+
+- **Separate process, same data.** The puller and the command line use only the Python standard library. The investigator (`python -m holmes_fleet.investigator`) is the only part that imports Holmes and holds the LLM key. In the container setup it is its own service, reading `fleet.env`. They share the SQLite store; an engineer's request is a row in `investigations`, so `./fleet investigate N` works without Holmes.
+- **What starts one:**
+  - high and critical incidents, automatically, once each, after a short settle time: at least 1 minute, and until the "after" logs are in, at most 5 minutes;
+  - any incident, when an engineer runs `investigate N`, which goes first and ignores the limits.
+  - "Server unreachable" and "nothing is being watched" incidents are not automatic: the AI could only say the server can't be reached or its watcher stopped.
+- **Limits** (`FLEET_AI_*` in `fleet.env`):
+  - at most 6 automatic investigations an hour, and none once $10 has been spent in the last 24 h; the others wait while their incident is open;
+  - per investigation, 30 LLM calls and 10 minutes;
+  - a stopped investigator records the investigation as interrupted.
+- **Tools** (a Holmes toolset; no shell, no bash toolset):
+
+  | Tool | What it does |
+  |---|---|
+  | `fleet_read_evidence` | Reads the incident's captured files from the store (metrics shown as a time table). |
+  | `fleet_servers` | Lists the servers. |
+  | `fleet_apps` | The live inventory. |
+  | `fleet_app_logs` | `logs.tail`, by app id. |
+  | `fleet_run_tool` | Runs holmes-node's allow-listed `tool.run`. |
+  | `fleet_signal_history`, `fleet_incident_history` | Earlier occurrences. |
+
+  Every server call goes through holmes-node, which applies its own allow-list and path policy.
+- **Report:** Markdown with fixed sections: Summary, Root cause (with confidence), Impact, Timeline, Evidence, Recommended actions, Open questions. It is stored with the model, cost, tokens and the list of tool calls. The summary goes into the incident's timeline.
+- **Prompt injection:** logs are untrusted text. The prompt says so, the tools can only read, and the report tells the engineer to review recommended commands before running them.
+
+- **Chat.** In the UI an engineer can ask about an incident. A question is a row in `chat`; the investigator answers it on its own thread (a question isn't stuck behind a long investigation), with the same tools, starting from the incident, its latest report and the earlier messages. One question at a time per incident. Questions are never held back by the limits, but their cost counts toward the daily budget.
+
+### The UI
+
+- **Part of the control plane, nothing on the servers.** `holmes-fleet ui` is a small web server using only the Python standard library. It serves the page (Preact, built from `local-sre/fleet-ui`) and a JSON API over the same store as the command line. It never connects to a server and never sees the LLM key: "Investigate" and chat questions are rows the investigator picks up, and rule changes and new servers are rows the puller carries out (it holds the SSH key). In the container setup it is the third service.
+- **Reachable from this machine only.** The port is published on the host's `127.0.0.1`. From elsewhere, use an SSH tunnel. Only loopback host names are answered (against DNS rebinding); more can be allowed with `FLEET_UI_HOSTS`, for example behind your own HTTPS reverse proxy.
+- **Logins.** Users are added on the control plane (`./fleet user add NAME`); there is no sign-up page. Passwords are PBKDF2-SHA256 hashes. A session is a random token in an `HttpOnly`, `SameSite=Strict` cookie, of which only the SHA-256 is stored. Sessions end after 12 h unused or 7 days, and on a password change or removal. Failed logins are throttled: 5 per user and 20 per address in 15 minutes.
+- **Requests from other sites are refused.** Changes are POSTs that need an `X-Requested-With` header and a matching `Origin`. The page has a strict Content-Security-Policy (no inline scripts), and the AI's Markdown is sanitized before it is shown.
+- **Who did what.** Acknowledge, resolve, investigate and mark as noise are recorded in the incident's timeline with the user's name; rule and log-source changes are listed on the server's page with who asked for them, and every `config.set` is also in the server's own `audit.log`.
+- **Pages:**
+  - **Incidents:** open, resolved or all; severity, server, app and text filters (kept in the address, so links and Back work).
+  - **Incident:** the AI report or what the AI is doing now, chat, evidence (metrics as charts with the trigger time and the rule's threshold, logs with errors highlighted and a filter), timeline, signals; acknowledge, resolve, investigate again, delete.
+  - **Servers:** state, apps, open incidents, what each agent can't see and how to grant it; add a server (its host key fingerprint is shown to compare before it is trusted); remove one (its incidents are kept).
+  - **Server:** alert rules for the whole server; per app: rules for that app only, stop watching it, its log sources (turn one off, add a file or pattern); muted alerts; the changes made from here.
+
+### Changing a server from the UI (3b)
+
+- **The puller does it, the server decides.** The UI writes a change to the store; the puller carries it out within a second: `config.get`, apply the change, `config.set`, then reads the config and inventory back so the page shows the result. The agent checks the file again against its own policy (log paths must look like logs, under allowed folders, never credentials), and a server can refuse every change with `"remote_changes": false`.
+- **A change is a small patch, not the whole file** ("host memory: fires above 85"), so two engineers changing different rules don't overwrite each other, and hand edits on the server are kept. The control plane checks it before queueing (with the agent's own validation, plus: an alert must clear at or below where it fires), so a mistake is shown at once.
+- **Adding a server** is two steps: the puller reads the server's host key and the page shows its fingerprint to compare (`ssh-keygen -lf …` on the server); only after "It's the same" is the key pinned, checked again against the server, and the first pull made. If the agent isn't installed yet, the page shows the exact `install.sh` command with the control plane's key.
+- **Mark as noise** (control plane only): the incident is resolved and its alerts are muted. They are still pulled and filed with that incident, with a count, but they open and reopen nothing. Undo on the incident or on the server's page. "Server unreachable" and "nothing is being watched" are never noise. To make an alert fire less instead, change its rule.
+- Banners say when the puller or the investigator isn't running or the AI isn't set up, with the command that fixes it. The page follows the system's light or dark setting and works on a phone.
+
+## Phases
+
+| Phase | Scope | Status |
+|---|---|---|
+| **1a** | `holmes_node` package (stdlib only, Python ≥ 3.7): host info, app discovery from cgroups + systemd + Docker/Podman APIs, dynamic log-source discovery, capability report, local path policy, `holmes-node inventory` CLI | **done**: `python3 -m holmes_node inventory [APP]`, tests in `tests/holmes_node/` |
+| **1b** | Sampler + rules engine (host memory/CPU/PSI/disk, per-app memory/CPU/OOM, unit failed, container died/restarting, error-rate in logs) → signals + evidence spool | **done**: `python3 -m holmes_node` (overview), `watch`, `signals` |
+| **1c** | `holmes-node serve` JSON-RPC over stdio: `hello`, `inventory`, `signals.since(cursor)`, `evidence.list`/`evidence.get`, `logs.tail`, `tools.list`/`tool.run` (15 allow-listed read-only tools), `config.get`/`config.set` (policy-checked; servers can lock it with `"remote_changes": false`); every call written to `audit.log` | **done**: tested over a real sshd with the locked-down key |
+| **1d** | Install script (non-root: user service + linger, or system unit with `User=`), `authorized_keys` line generator | **done**: `sh holmes_node/install.sh --key …`, `holmes-node authorize` |
+| **2a** | Control plane: server registry and enrollment (host key pinning), SSH puller using the OpenSSH client, SQLite store, evidence storage | **done**: `python3 -m holmes_fleet` (`add`, `run`, `pull`, `signals`, `show`, `trust`, `remove`, `key`) |
+| **2b** | Incident engine: fingerprinting, dedupe, correlation window, lifecycle (open → investigating → investigated → acknowledged → resolved, reopen), "server unreachable" incidents; control plane as a container (`./fleet`) | **done**: `./fleet incidents`, `incident N`, `ack`, `resolve`, `delete`, `backup`, `restore` |
+| **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | **done**: second container (`investigator`), `./fleet investigate N`, report in `./fleet incident N` |
+| **3a** | UI: logins, Incidents (list, filters, detail with report/evidence/timeline), Servers (apps, log sources, capabilities), actions, chat about an incident | **done**: `./fleet user add NAME`, http://127.0.0.1:8090 (third container, `ui`) |
+| **3b** | From the UI: edit rules and log sources per app (through holmes-node's policy-checked `config.set`), mark as noise, add a server | **done**: carried out by the puller (`holmes_fleet/changes.py`), schema 5 |
+| **3c** | Ready for real servers: `./fleet install NAME you@HOST` (install or upgrade with the operator's own login, host key read over it), "nothing is being watched" incidents, Python 3.7+, health checks and capped container logs, go-live checklist in the README | **done**: `local-sre/fleet-install.sh` |
+| **4** | Notifications (Slack/email), mTLS transport, Kubernetes clusters | |

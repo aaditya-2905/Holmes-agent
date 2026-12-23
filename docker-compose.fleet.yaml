@@ -1,0 +1,109 @@
+# Holmes fleet control plane: pulls signals from your servers over SSH, turns them into incidents,
+# and has the AI investigate them. Use it through ./fleet:
+#
+#   cp fleet.env.example fleet.env         set MODEL and your LLM API key (for the AI investigations)
+#   ./fleet start                          build and start (keeps running, restarts on boot)
+#   ./fleet user add alice                 a login for the UI: http://127.0.0.1:8090
+#   ./fleet add web-01 holmes@10.0.0.5     add a server
+#   ./fleet                                every server at a glance, open incidents
+#
+# Three services, one image, one volume (holmes-fleet_fleet-data; ./fleet backup / ./fleet restore to move it):
+#   fleet          the puller and the incident engine; never sees the LLM key
+#   investigator   Holmes; the only one that reads fleet.env and talks to the LLM provider
+#   ui             the web UI, on this machine's 127.0.0.1 only (other port: FLEET_UI_PORT=9000 ./fleet start;
+#                  from another machine: ssh -L 8090:127.0.0.1:8090 this-machine). It never sees the LLM key
+#                  and never connects to the servers: it reads and writes the same data as ./fleet
+# All run as a non-root user with no capabilities and a read-only filesystem. Only the UI listens; the
+# others only make outgoing connections (SSH to your servers; the investigator also HTTPS to the LLM provider).
+
+name: holmes-fleet
+
+x-hardened: &hardened
+  image: holmes-fleet:latest
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp
+  extra_hosts:
+    - host.docker.internal:host-gateway     # servers reachable only from this machine: add them as user@host.docker.internal
+  init: false                               # the image runs tini already
+  logging:                                  # container logs: at most 3 x 10 MB per service
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+x-hints: &hints                             # what ./fleet and the UI tell you to run
+  HOLMES_FLEET_CMD: ./fleet
+  HOLMES_FLEET_START: ./fleet start
+  HOLMES_FLEET_UI_START: ./fleet start
+  HOLMES_FLEET_AI_START: ./fleet start
+  HOLMES_FLEET_AI_SETUP: "put MODEL and your API key in fleet.env (copy fleet.env.example), then: ./fleet start"
+
+services:
+  fleet:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: local-sre/fleet.Dockerfile
+    environment:
+      <<: *hints
+    volumes:
+      - fleet-data:/data
+      - /etc/localtime:/etc/localtime:ro      # times in your timezone
+    healthcheck:                              # healthy = it finished a round of pulls in the last 5 min
+      test: ["CMD", "python", "-c", "import json,time,sys; s=json.load(open('/data/puller.json')); sys.exit(time.time()-s['ts']>300)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 3
+    mem_limit: 512m
+
+  investigator:
+    <<: *hardened
+    entrypoint: ["tini", "--", "python", "-m", "holmes_fleet.investigator"]
+    command: []
+    depends_on: [fleet]                       # same image, built by the fleet service
+    env_file:
+      - path: fleet.env                       # MODEL, the provider's API key, optional FLEET_AI_* limits
+        required: false                       # without it the investigator idles and ./fleet says how to set it up
+    environment:
+      HOLMES_PROTECT_SECRETS: "true"          # keep the API key out of anything a tool returns
+    volumes:
+      - fleet-data:/data
+      - /etc/localtime:/etc/localtime:ro
+    healthcheck:                              # healthy = it reported in the last 90 s
+      test: ["CMD", "python", "-c", "import json,time,sys; s=json.load(open('/data/investigator.json')); sys.exit(time.time()-s['ts']>90)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    stop_grace_period: 20s                    # an investigation in progress is recorded as interrupted
+    mem_limit: 1g
+
+  ui:
+    <<: *hardened
+    command: ["ui", "--listen", "0.0.0.0:8090"]  # inside the container; published below on 127.0.0.1 only
+    depends_on: [fleet]
+    environment:
+      <<: *hints
+      HOLMES_FLEET_UI_URL: http://127.0.0.1:${FLEET_UI_PORT:-8090}
+      FLEET_UI_HOSTS: ${FLEET_UI_HOSTS:-}     # more host names to answer to (e.g. behind your HTTPS proxy)
+    ports:
+      - "127.0.0.1:${FLEET_UI_PORT:-8090}:8090"
+    volumes:
+      - fleet-data:/data
+      - /etc/localtime:/etc/localtime:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    mem_limit: 256m
+
+volumes:
+  fleet-data:

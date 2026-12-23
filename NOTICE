@@ -15,8 +15,21 @@ Modifications to the upstream code:
   - Added:    .env.example
   - Modified: docker-compose.yaml (replaced with the local agent + UI stack)
   - Modified: holmes/plugins/toolsets/bash/command_arg_rules.py (added argument
-              checks for journalctl, ip and dig)
+              checks for journalctl, ip, dig and kubectl config view)
+  - Modified: holmes/plugins/toolsets/bash/validation.py (shell expansions need
+              approval only in argument-checked forms of kubectl)
+  - Added:    holmes/utils/secret_guard.py; Modified: holmes/core/tools.py,
+              holmes/plugins/toolsets/bash/common/bash.py and server.py to use
+              it (opt-in HOLMES_PROTECT_SECRETS)
+  - Added:    docker-compose.prod.yaml (production / internal-server stack)
   - Added:    tests/plugins/toolsets/bash/test_local_sre_bash_rules.py
+  - Added:    tests/plugins/toolsets/test_local_sre_toolsets.py
+  - Added:    tests/utils/test_secret_guard.py
+  - Added:    holmes_node/ (fleet node agent) and tests/holmes_node/
+  - Added:    holmes_fleet/ (fleet control plane) and tests/holmes_fleet/
+  - Added:    local-sre/fleet-ui/ (fleet web UI)
+  - Added:    fleet, docker-compose.fleet.yaml, local-sre/fleet.Dockerfile, fleet.env.example
+  - Added:    local-sre/FLEET_PLAN.md, local-sre/FLEET_FEATURES.md
   - Replaced: README.md
 
 All other files are unmodified from upstream HolmesGPT.

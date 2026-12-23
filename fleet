@@ -1,0 +1,102 @@
+#!/bin/sh
+# The Holmes fleet control plane, in containers. Needs only Docker with Compose.
+#
+#   cp fleet.env.example fleet.env        set MODEL and your LLM API key (for the AI investigations)
+#   ./fleet start                         build (first time) and start, in the background
+#   ./fleet user add alice                a login for the UI: http://127.0.0.1:8090
+#   ./fleet install web-01 you@10.0.0.5   install (or upgrade) the agent on a server and add it
+#   ./fleet add web-01 holmes@10.0.0.5    add a server whose agent is installed already
+#   ./fleet                               every server at a glance, open incidents
+#   ./fleet incidents | incident N | investigate N | ack N | resolve N
+#   ./fleet logs [SERVICE] | stop | backup | restore FILE
+#   ./fleet help                          every command
+set -eu
+cd "$(dirname "$0")"
+COMPOSE="docker compose -f docker-compose.fleet.yaml"
+QUIET="docker compose --progress quiet -f docker-compose.fleet.yaml"
+VOLUME="holmes-fleet_fleet-data"
+
+running() { [ -n "$($COMPOSE ps -q --status running fleet 2>/dev/null)" ]; }
+# After a start: wait (up to 30 s) until the investigator and the UI have reported in since then.
+wait_ready() {
+    since=$1
+    i=0
+    while [ $i -lt 30 ]; do
+        $COMPOSE exec -T fleet python -c "import json,sys; sys.exit(any(json.load(open(f'/data/{n}.json'))['ts'] < $since for n in ('investigator', 'ui')))" 2>/dev/null && return 0
+        sleep 1
+        i=$((i + 1))
+    done
+}
+# A terminal for the command only when we have one (decided here: inside $(...) stdout is never one).
+TTY="-T"
+if [ -t 0 ] && [ -t 1 ]; then TTY=""; fi
+image() { docker image inspect holmes-fleet:latest >/dev/null 2>&1 || $COMPOSE build; }
+
+# Run holmes-fleet inside the running container, or in a one-off one.
+# Always pass a command: an empty one would start the image's default (the puller).
+fleet() {
+    [ $# -gt 0 ] || set -- status
+    if running; then
+        # shellcheck disable=SC2086
+        $COMPOSE exec $TTY fleet holmes-fleet "$@"
+    else
+        image
+        # shellcheck disable=SC2086
+        $QUIET run --rm --no-deps $TTY fleet "$@"
+    fi
+}
+
+case "${1:-}" in
+    start)
+        since=$(date +%s)
+        $COMPOSE up -d --build
+        wait_ready "$since"
+        fleet
+        ;;
+    stop)
+        $COMPOSE down
+        echo "Stopped. Data kept in the volume $VOLUME; start again with: ./fleet start"
+        ;;
+    logs)
+        shift
+        exec $COMPOSE logs -f --tail=100 "$@"   # all services, or one: ./fleet logs ui
+        ;;
+    run)
+        echo "Use ./fleet start: it runs the puller in the background and restarts it on boot." >&2
+        exit 2
+        ;;
+    backup)
+        file="${2:-holmes-fleet-backup-$(date +%Y%m%d-%H%M%S).tar.gz}"
+        umask 077
+        if running; then
+            $COMPOSE exec -T fleet holmes-fleet export > "$file"
+        else
+            image
+            $QUIET run --rm --no-deps -T fleet export > "$file"
+        fi
+        echo "Backed up to $file (it contains the control plane's SSH key: keep it private)."
+        ;;
+    restore)
+        file="${2:?usage: ./fleet restore holmes-fleet-backup-....tar.gz}"
+        [ -f "$file" ] || { echo "no file $file" >&2; exit 1; }
+        if running; then
+            echo "Stop it first: ./fleet stop" >&2
+            exit 1
+        fi
+        image
+        $QUIET run --rm --no-deps -T fleet import < "$file"
+        echo "Start it with: ./fleet start"
+        ;;
+    install)
+        shift
+        exec sh local-sre/fleet-install.sh "$@"
+        ;;
+    help|-h|--help)
+        sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+        echo
+        fleet --help
+        ;;
+    *)
+        fleet "$@"
+        ;;
+esac

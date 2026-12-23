@@ -1,0 +1,14 @@
+# Only what fleet.Dockerfile copies: the control plane, Holmes for the investigator, the agent's config rules
+# (to check changes made in the UI), and the UI's sources.
+*
+!pyproject.toml
+!poetry.lock
+!holmes
+!holmes_fleet
+!holmes_node
+holmes_node/install.sh
+!local-sre/fleet-ui
+local-sre/fleet-ui/node_modules
+local-sre/fleet-ui/dist
+**/__pycache__
+**/*.pyc

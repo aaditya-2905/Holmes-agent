@@ -7,6 +7,10 @@ server {
   listen 127.0.0.1:${UI_PORT};
   root /usr/share/nginx/html;
 
+  # Login for the whole UI when UI_REQUIRE_AUTH=true (production stack); empty otherwise.
+  # Written by /docker-entrypoint.d/10-mkdir-conf.sh.
+  include /tmp/nginx-conf/auth.inc;
+
   add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
   add_header X-Content-Type-Options nosniff always;
   add_header Referrer-Policy no-referrer always;
@@ -28,6 +32,14 @@ server {
     try_files $uri /index.html;
   }
 
+  # Container healthcheck: no login, doesn't depend on the agent.
+  location = /nginx-health {
+    auth_basic off;
+    access_log off;
+    default_type text/plain;
+    return 200 "ok";
+  }
+
   location = /healthz {
     proxy_pass http://holmes_agent;
     proxy_http_version 1.1;
@@ -45,6 +57,11 @@ server {
     proxy_pass_request_headers off;
     proxy_set_header Content-Type $content_type;
     proxy_set_header Content-Length $content_length;
+    # The agent's API key (production stack). nginx sends no header when it is empty.
+    proxy_set_header X-API-Key "${HOLMES_API_KEY}";
+
+    # One line per API call, with the logged-in UI user (production stack: who asked/approved what).
+    access_log /dev/stdout audit;
 
     # Server-sent events: deliver every chunk as soon as the agent emits it.
     proxy_buffering off;

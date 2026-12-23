@@ -32,7 +32,11 @@ export TOOL_MEMORY_LIMIT_MB="${TOOL_MEMORY_LIMIT_MB:-2048}"
 # Request headers are forwarded to tools, and a YAML tool call is refused outright if
 # ANY forwarded header contains a shell metacharacter - curl's default "Accept: */*"
 # included - so every script tool fails. Don't forward standard client headers.
-export HOLMES_PASSTHROUGH_BLOCKED_HEADERS="${HOLMES_PASSTHROUGH_BLOCKED_HEADERS:-authorization,cookie,set-cookie,accept,accept-encoding,accept-language,user-agent,content-type,content-length,connection,host,origin,referer}"
+export HOLMES_PASSTHROUGH_BLOCKED_HEADERS="${HOLMES_PASSTHROUGH_BLOCKED_HEADERS:-authorization,x-api-key,cookie,set-cookie,accept,accept-encoding,accept-language,user-agent,content-type,content-length,connection,host,origin,referer}"
+
+# Keep the API keys in this environment out of tool subprocesses and tool output
+# (holmes/utils/secret_guard.py).
+export HOLMES_PROTECT_SECRETS="${HOLMES_PROTECT_SECRETS:-true}"
 
 echo "Starting Holmes on http://$HOLMES_HOST:$HOLMES_PORT with model $MODEL"
 exec .venv/bin/python -u server.py

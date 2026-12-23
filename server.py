@@ -78,6 +78,7 @@ from holmes.utils.holmes_status import (
 )
 from holmes.utils.holmes_sync_skills import holmes_sync_skills_status
 from holmes.utils.holmes_sync_toolsets import holmes_sync_toolsets_status
+from holmes.utils.secret_guard import PROTECT_SECRETS, make_process_undumpable
 from holmes.utils.auth import AUTH_EXEMPT_PATHS, extract_api_key
 from holmes.utils.log import (
     EndpointFilter,
@@ -446,6 +447,11 @@ async def lifespan(app: FastAPI):
     # stop() blocks on Supabase writes and thread joins; keep it off the event loop.
     await run_in_threadpool(stop_conversation_runtime)
 
+
+# Opt-in: keep the server's credentials away from the tools it runs (secret_guard.py).
+if PROTECT_SECRETS:
+    if make_process_undumpable():
+        logging.info("HOLMES_PROTECT_SECRETS: tool environments scrubbed, server non-dumpable, tool output redacted")
 
 app = FastAPI(lifespan=lifespan)
 _SERVER_START_TIME = time.time()
