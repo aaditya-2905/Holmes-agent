@@ -58,7 +58,12 @@ jobs:
         HEAD_REPO="${{ github.event.pull_request.head.repo.full_name }}"
         BASE_REPO="${{ github.repository }}"
 
-        if [ -z "$HEAD_REPO" ]; then
+        if [ "$BASE_REPO" != "HolmesGPT/holmesgpt" ]; then
+          # Pushing needs upstream's Google Cloud registry, which only the upstream repo can log in to.
+          # Anywhere else (a copy of the repo), build the images to check them, without pushing.
+          echo "📌 Not the upstream repo ($BASE_REPO) - will build but not push"
+          echo "is_fork=true" >> $GITHUB_OUTPUT
+        elif [ -z "$HEAD_REPO" ]; then
           # Head repo data is unavailable (repo may have been deleted)
           # Treat as fork to avoid attempting authenticated pushes
           echo "⚠️ Head repo data is unavailable - skipping authenticated push"
