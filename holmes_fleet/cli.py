@@ -25,7 +25,6 @@ import getpass
 import json
 import logging
 import os
-import re
 import signal
 import sys
 import tarfile
@@ -34,15 +33,13 @@ import time
 from typing import List, Optional
 
 from holmes_fleet import __version__
-from holmes_fleet import incidents, investigations, users, web
+from holmes_fleet import changes, incidents, investigations, users, web
 from holmes_fleet.client import Address, FleetError, command_name
 from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.puller import Puller, PullResult
 from holmes_fleet.sshkeys import SshKeyError, ensure_key, known_hosts_line, pick, scan
-from holmes_fleet.store import Server, Store, StoreError, default_home, export_to, import_from
+from holmes_fleet.store import Server, Store, StoreError, default_home, export_to, import_from, parse_address
 
-USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}\$?$")  # also domain logins: jo@corp.example
-HOST = re.compile(r"^(?:\[(?P<v6>[0-9a-fA-F:.]+)\]|(?P<host>[A-Za-z0-9][A-Za-z0-9.-]{0,252}))(?::(?P<port>\d{1,5}))?$")
 STALE = 120.0  # a running puller writes its status every pull
 
 
@@ -79,17 +76,6 @@ def _table(rows: List[List[str]], out) -> None:
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         out.write("  " + "  ".join(c.ljust(widths[i]) for i, c in enumerate(r)).rstrip() + "\n")
-
-
-def parse_address(text: str) -> Address:
-    user, at, rest = text.strip().rpartition("@")
-    m = HOST.match(rest)
-    if not at or not USER.match(user) or not m:
-        raise StoreError(f"{text!r} is not USER@HOST or USER@HOST:PORT (e.g. holmes@10.0.0.5)")
-    port = int(m.group("port") or 22)
-    if not 0 < port < 65536:
-        raise StoreError(f"port {port} is out of range")
-    return Address(user, m.group("v6") or m.group("host"), port)
 
 
 def _confirm(question: str) -> bool:
@@ -400,7 +386,15 @@ def cmd_run(store: Store, args: argparse.Namespace) -> int:
             log.info("incident #%d resolved automatically", incident_id)
         _write_status(store, results)
 
-    Puller(store).run(stop, interval=interval, on_cycle=after_round)
+    puller = Puller(store)
+    try:
+        ensure_key(store.key_path)  # servers added from the UI need it for the agent's install command
+    except SshKeyError as e:
+        log.warning("%s", e)
+    applier = threading.Thread(target=changes.Applier(store, puller).run, args=(stop,), name="changes", daemon=True)
+    applier.start()
+    puller.run(stop, interval=interval, on_cycle=after_round)
+    applier.join(timeout=30)
     return 0
 
 
@@ -498,7 +492,9 @@ def cmd_incident(store: Store, args: argparse.Namespace, out=None) -> int:
     out.write(f"#{inc['id']}  {inc['title']}\n")
     status = inc["status"]
     if inc["status"] == "resolved":
-        status += f" ({'automatically' if inc['resolved_by'] == 'auto' else 'by an engineer'}, {_when(inc['resolved_at'])})"
+        how = {"auto": "automatically", "noise": "as noise: its alerts are muted"}.get(inc["resolved_by"],
+                                                                                      "by an engineer")
+        status += f" ({how}, {_when(inc['resolved_at'])})"
     facts = [
         ("severity", inc["severity"]), ("status", status), ("server", inc["server"]),
         ("affects", ", ".join(f"{k} {n}" if k != "host" else "the host" for k, _, n in json.loads(inc["subjects"]))),

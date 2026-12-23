@@ -33,7 +33,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | **Store** | Control plane | Keeping servers, apps, incidents, reports and evidence in one portable folder (SQLite + files), until someone deletes them | Storing unmasked secrets |
 | **Incident engine** | Control plane | Turning signals into incidents: one problem = one incident; grouping related signals; tracking status; reopening recurring problems; raising "server unreachable" | Creating a new incident for every repeat of the same problem |
 | **Investigator (AI)** | Control plane | Investigating high and critical incidents automatically, and others when an engineer asks, using the evidence plus live read-only tools on the affected servers; writing a structured report; staying within the spending limits | Running commands that change anything; reading credentials |
-| **UI** | Control plane, bound to `127.0.0.1` | Showing the fleet, the apps, the incidents and the reports; acknowledging and resolving; chatting about an incident; editing rules and log sources (planned) | Being reachable from the network (use an SSH tunnel); connecting to the servers; holding the LLM key |
+| **UI** | Control plane, bound to `127.0.0.1` | Showing the fleet, the apps, the incidents and the reports; acknowledging and resolving; chatting about an incident; marking noise; asking for rule and log-source changes and new servers, which the puller carries out | Being reachable from the network (use an SSH tunnel); connecting to the servers; holding the LLM key |
 | **You (operator)** | | Adding servers; granting optional read groups; reviewing incidents; deciding and running fixes; tuning rules | |
 
 ## Features
@@ -63,7 +63,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Usual locations (`/var/log/<app>`, `/opt/<app>/logs`, `<working dir>/logs`) | ✅ |
 | Container runtime log API | ✅ |
 | Folders watched as patterns, so new and rotated files are picked up | ✅ |
-| Add or turn off log sources per app from the UI | 📋 |
+| Add or turn off log sources per app from the UI (checked by the server's own policy) | ✅ |
 
 ### 3. Detection rules (node agent)
 
@@ -150,8 +150,9 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | **Incidents**: list with filters (open/resolved/all, severity, server, app) and search | ✅ · 📋 category and time filters |
 | **Incident detail**: report, timeline, charts around the trigger, logs with errors highlighted, chat | ✅ |
 | Acknowledge, resolve, investigate / re-investigate, delete; who did it goes in the timeline | ✅ |
-| Mark as noise | 📋 |
-| Edit rules and log sources per app | 📋 |
+| Mark as noise: the incident is resolved and its alerts stop opening incidents (still recorded, counted; undo any time) | ✅ |
+| Edit rules for a server and per app, stop watching an app, edit log sources; who changed what is listed | ✅ |
+| Add a server (compare its host key fingerprint first) and remove one | ✅ |
 | Overview: open incidents, incidents per day, noisiest apps, time to resolve | 💤 |
 
 ### 9. Later

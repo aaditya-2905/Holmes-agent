@@ -169,8 +169,8 @@ function Shell({ user, route, onLogout }: { user: string; route: ReturnType<type
         {o && <Banners o={o} />}
         {route.page === "incidents" && <IncidentsPage query={route.query} overview={o} servers={serverNames} />}
         {route.page === "incident" && <IncidentPage key={route.id} id={Number(route.id)} />}
-        {route.page === "servers" && <ServersPage cmd={o?.cmd ?? "./fleet"} />}
-        {route.page === "server" && <ServerPage key={route.id} name={route.id!} />}
+        {route.page === "servers" && <ServersPage cmd={o?.cmd ?? "./fleet"} startHint={o?.puller.start_hint ?? "./fleet start"} />}
+        {route.page === "server" && <ServerPage key={route.id} name={route.id!} startHint={o?.puller.start_hint ?? "./fleet start"} />}
       </main>
     </>
   );

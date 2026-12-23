@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from holmes_node import __version__
 from holmes_node.config import (
+    DEFAULT_RULES,
     Config,
     ConfigError,
     apply_log_overrides,
@@ -288,7 +289,7 @@ class Session(Context):
         except ConfigError as e:
             raw, error = {}, str(e)
         return {"path": self.config_path, "config": raw, "remote_changes": raw.get("remote_changes", True) is not False,
-                "error": error}
+                "error": error, "defaults": DEFAULT_RULES}
 
     def config_set(self, params: Dict[str, Any]) -> Dict[str, Any]:
         new = params.get("config")

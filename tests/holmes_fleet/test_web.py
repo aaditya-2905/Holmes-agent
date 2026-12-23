@@ -416,6 +416,71 @@ def test_servers(ui, fleet):
     assert c.json("GET", "/api/servers/nope")[0] == 404
 
 
+def test_settings_changes_are_queued_for_the_puller(ui, fleet):
+    store, _ = fleet
+    _, c = ui
+    c.login()
+    patch = {"op": "rule", "rule": "app_cpu", "app": "docker:api", "values": {"threshold": 95}}
+    status, body = c.json("POST", "/api/servers/web-01/settings", {"patch": patch})
+    assert status == 400 and "first pull" in body["error"]
+    store.update_server("web-01", config={"config": {}, "remote_changes": True, "path": "/home/holmes/c.json",
+                                          "error": None, "defaults": {}}, config_at=time.time())
+    status, body = c.json("POST", "/api/servers/web-01/settings", {"patch": patch})
+    assert status == 200
+    change = c.json("GET", f"/api/changes/{body['change']}")[1]
+    assert (change["status"], change["requested_by"], change["summary"]) == (
+        "waiting", "alice", "app cpu for docker:api: fires above 95")
+    status, body = c.json("POST", "/api/servers/web-01/settings",
+                          {"patch": {"op": "log_add", "app": "docker:api", "path": "/etc/shadow"}})
+    assert status == 400 and "refused" in body["error"]
+    detail = c.json("GET", "/api/servers/web-01")[1]
+    assert detail["settings"]["path"] == "/home/holmes/c.json" and detail["settings"]["at"]
+    assert [ch["status"] for ch in detail["changes"]] == ["waiting"] and detail["puller"]["running"] is False
+    assert c.json("POST", "/api/servers/nope/settings", {"patch": patch})[0] == 404
+    assert c.json("GET", "/api/changes/999")[0] == 404
+
+
+def test_add_and_remove_a_server(ui, fleet):
+    store, _ = fleet
+    _, c = ui
+    c.login()
+    status, body = c.json("POST", "/api/servers/add", {"step": "scan", "name": "app-02", "address": "holmes@10.0.0.9"})
+    assert status == 200 and c.json("GET", f"/api/changes/{body['change']}")[1]["kind"] == "scan"
+    status, body = c.json("POST", "/api/servers/add", {"step": "add", "name": "app-02", "address": "holmes@10.0.0.9",
+                                                       "fingerprint": "nope"})
+    assert status == 400 and "SHA256" in body["error"]
+    assert c.json("POST", "/api/servers/add", {"step": "scan", "name": "web-01", "address": "h@x"})[1]["error"] == \
+        "there is already a server named web-01"
+    assert c.json("POST", "/api/servers/add", {"step": "scan", "name": "x", "address": "-oProxyCommand=sh"})[0] == 400
+    assert c.json("POST", "/api/servers/add", {"step": "trust-me"})[0] == 400
+    # a server may be named "add": its page still opens
+    store.add_server("add", Address("holmes", "10.0.0.7"), f"holmes-fleet-add ssh-ed25519 {ED}", "SHA256:f")
+    assert c.json("GET", "/api/servers/add")[1]["name"] == "add"
+    assert c.json("POST", "/api/servers/add/remove", {})[1] == {"result": "removed"}
+    assert c.json("GET", "/api/servers/add")[0] == 404
+    assert c.json("GET", "/api/servers")[1]["puller"] == {"running": False, "last_round": None}
+
+
+def test_noise_from_the_page(ui, fleet):
+    store, _ = fleet
+    _, c = ui
+    c.login()
+    assert c.json("POST", "/api/incidents/1/noise", {})[1] == {"result": "noise"}
+    detail = c.json("GET", "/api/incidents/1")[1]
+    assert detail["resolved_by"] == "noise" and detail["status"] == "resolved"
+    assert [(m["rule"], m["subject"]["id"], m["created_by"]) for m in detail["mutes"]] == [
+        ("oom_kill", "docker:api", "alice")]
+    server = c.json("GET", "/api/servers/web-01")[1]
+    assert [m["fingerprint"] for m in server["mutes"]] == ["oom_kill:app:docker:api"]
+    status, body = c.json("POST", "/api/incidents/3/noise", {})  # db-01 can't be reached
+    assert status == 400 and "never noise" in body["error"]
+    assert c.json("POST", "/api/servers/web-01/unmute", {"fingerprint": "oom_kill:app:docker:api"})[1] == {
+        "result": "unmuted"}
+    assert c.json("GET", "/api/servers/web-01")[1]["mutes"] == []
+    assert c.json("POST", "/api/incidents/1/unmute", {})[1] == {"result": "unmuted"}
+    assert c.json("GET", "/api/incidents/1")[1]["resolved_by"] == "user"
+
+
 # --------------------------------------------------------------- the CLI
 
 
@@ -447,14 +512,17 @@ def test_cli_users_and_ui_line(store, monkeypatch, capsys):
 def test_schema_3_database_is_upgraded(tmp_path):
     home = tmp_path / "home"
     Store(str(home)).close()
-    db = sqlite3.connect(str(home / "fleet.db"))  # make it look like schema 3: no chat, users, new columns
-    db.executescript("DROP TABLE chat; DROP TABLE users; DROP TABLE sessions; "
+    db = sqlite3.connect(str(home / "fleet.db"))  # make it look like schema 3: no chat, users, changes, mutes
+    db.executescript("DROP TABLE chat; DROP TABLE users; DROP TABLE sessions; DROP TABLE changes; DROP TABLE mutes; "
                      "ALTER TABLE investigations DROP COLUMN requested_by; ALTER TABLE investigations DROP COLUMN "
-                     "progress; UPDATE meta SET value='3' WHERE key='schema_version';")
+                     "progress; ALTER TABLE servers DROP COLUMN config; ALTER TABLE servers DROP COLUMN config_at; "
+                     "UPDATE meta SET value='3' WHERE key='schema_version';")
     db.close()
     store = Store(str(home))
     columns = {r["name"] for r in store.query("PRAGMA table_info(investigations)")}
     assert {"requested_by", "progress"} <= columns
-    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "4"
+    assert {"config", "config_at"} <= {r["name"] for r in store.query("PRAGMA table_info(servers)")}
+    assert store.query("SELECT COUNT(*) AS n FROM mutes")[0]["n"] == 0
+    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "5"
     users.add(store, "alice", "correct horse")
     store.close()

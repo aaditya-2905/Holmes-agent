@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { api, type AiStatus, type IncidentDetail, type Run } from "../api";
 import { Ago, Notice, SeverityBadge, Spinner, StatusBadge } from "../components/bits";
 import { Evidence } from "../components/Evidence";
+import { ruleLabel } from "../components/Rules";
 import { Markdown } from "../components/Markdown";
 import { duration, fullTime, href, money, ruleName, useTick, usePoll, when } from "../util";
 
@@ -222,8 +223,9 @@ export function IncidentPage({ id }: { id: number }) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmNoise, setConfirmNoise] = useState(false);
 
-  const act = async (action: "acknowledge" | "resolve" | "investigate" | "delete") => {
+  const act = async (action: "acknowledge" | "resolve" | "investigate" | "delete" | "noise" | "unmute") => {
     setBusy(true);
     setActionError(null);
     try {
@@ -232,6 +234,7 @@ export function IncidentPage({ id }: { id: number }) {
         location.hash = href.incidents();
         return;
       }
+      setConfirmNoise(false);
       await reload();
     } catch (e) {
       setActionError(e instanceof Error ? e.message : String(e));
@@ -253,6 +256,13 @@ export function IncidentPage({ id }: { id: number }) {
 
   const apps = inc.subjects.filter((s) => s.kind === "app");
   const resolved = inc.status === "resolved";
+  const noise = inc.resolved_by === "noise";
+  // what marking it as noise would mute: each alert in it, once (never "server unreachable")
+  const alerts = [...new Map(inc.signals.filter((s) => s.rule !== "server_unreachable").map((s) => [
+    `${s.rule}:${s.subject.kind}:${s.subject.id}`,
+    ruleLabel(s.rule) + (s.subject.kind === "host" ? "" : ` (${s.subject.name})`),
+  ])).values()];
+  const hits = inc.mutes.reduce((n, m) => n + m.hits, 0);
   return (
     <div class="page">
       <a class="back" href={href.incidents()}>
@@ -282,7 +292,8 @@ export function IncidentPage({ id }: { id: number }) {
           </span>
           {resolved ? (
             <span>
-              Resolved {inc.resolved_by === "auto" ? "automatically" : ""} <Ago ts={inc.resolved_at} now={now} />
+              {noise ? "Marked as noise" : `Resolved${inc.resolved_by === "auto" ? " automatically" : ""}`}{" "}
+              <Ago ts={inc.resolved_at} now={now} />
             </span>
           ) : (
             <span>
@@ -303,13 +314,19 @@ export function IncidentPage({ id }: { id: number }) {
               Resolve
             </button>
           )}
+          {!noise && alerts.length > 0 && !confirmNoise && (
+            <button type="button" class="btn ghost" disabled={busy} onClick={() => setConfirmNoise(true)}
+              title="Nothing to fix: stop these alerts from opening incidents">
+              Mark as noise
+            </button>
+          )}
           {!confirmDelete ? (
             <button type="button" class="btn ghost danger" disabled={busy} onClick={() => setConfirmDelete(true)}>
               Delete
             </button>
           ) : (
             <span class="confirm">
-              Delete #{inc.id} with its evidence and report, for good?
+              Delete #{inc.id} with its evidence and report, for good?{noise ? " Its alerts open incidents again." : ""}
               <button type="button" class="btn danger" disabled={busy} onClick={() => act("delete")}>
                 Delete
               </button>
@@ -319,6 +336,34 @@ export function IncidentPage({ id }: { id: number }) {
             </span>
           )}
         </div>
+        {confirmNoise && (
+          <div class="confirm-box">
+            <p>
+              <b>Mark #{inc.id} as noise?</b> These alerts on {inc.server} will no longer open incidents:{" "}
+              {alerts.join(", ")}. They are still recorded here, and you can undo it.
+            </p>
+            <p class="muted small">
+              If it fires too easily rather than never mattering, <a href={href.server(inc.server)}>change the rule on {inc.server}</a> instead.
+            </p>
+            <div class="actions">
+              <button type="button" class="btn primary" disabled={busy} onClick={() => act("noise")}>
+                Mark as noise
+              </button>
+              <button type="button" class="btn ghost" onClick={() => setConfirmNoise(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {noise && (
+          <Notice kind="info">
+            Marked as noise{inc.mutes[0] ? ` by ${inc.mutes[0].created_by}` : ""}. These alerts on {inc.server} open no
+            incidents: {alerts.join(", ")}{hits ? `. ${hits} since then, recorded here` : ""}.{" "}
+            <button type="button" class="link" disabled={busy} onClick={() => act("unmute")}>
+              Undo
+            </button>
+          </Notice>
+        )}
         {actionError && <Notice kind="bad">{actionError}</Notice>}
       </header>
 

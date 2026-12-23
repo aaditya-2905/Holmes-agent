@@ -5,7 +5,8 @@
 It serves the page (local-sre/fleet-ui, built) and a JSON API over the same store
 the command line uses. It never connects to the servers and never sees the LLM
 key: an engineer's "investigate" or chat question is a row in the store that the
-investigator picks up, like ``./fleet investigate N``.
+investigator picks up, like ``./fleet investigate N``; a rule change or a new
+server is a row the puller carries out (it holds the SSH key, see changes.py).
 
 Security:
   - listen on 127.0.0.1 only (the container publishes the port on the host's
@@ -38,8 +39,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from holmes_fleet import __version__, chat, incidents, investigations, users
+from holmes_fleet import __version__, changes, chat, incidents, investigations, users
 from holmes_fleet.incidents import ACTIVE
+from holmes_fleet.settings import ChangeError
 from holmes_fleet.store import NAME, SIGNAL_ID, Server, Store, StoreError
 
 log = logging.getLogger("holmes_fleet.web")
@@ -271,6 +273,7 @@ def incident_detail(store: Store, incident_id: int) -> Dict[str, Any]:
     out["report"] = investigation_json(report, with_report=True) if report is not None else None
     out["chat"] = [{k: m[k] for k in ("id", "role", "author", "text", "ts", "status", "progress", "error", "cost")}
                    for m in chat.conversation(store, incident_id)]
+    out["mutes"] = [mute_json(m) for m in incidents.mutes(store, incident_id=incident_id)]
     out["ai"] = ai_status(store)
     return out
 
@@ -310,6 +313,22 @@ def evidence(store: Store, incident_id: int, signal_id: str, name: str) -> Dict[
     return out
 
 
+def mute_json(m: Any) -> Dict[str, Any]:
+    rule, kind, ident = (m["fingerprint"].split(":", 2) + ["", ""])[:3]
+    return {"fingerprint": m["fingerprint"], "rule": rule, "subject": {"kind": kind, "id": ident},
+            "incident_id": m["incident_id"], "created_by": m["created_by"], "created_at": m["created_at"],
+            "hits": m["hits"], "last_hit_at": m["last_hit_at"]}
+
+
+def public_key(store: Store) -> Optional[str]:
+    """The control plane's public key (the puller creates it), for the agent's install command."""
+    try:
+        with open(store.key_path + ".pub") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
 def _app_json(a: Dict[str, Any], open_by_app: Dict[str, int]) -> Dict[str, Any]:
     res = a.get("resources") if isinstance(a.get("resources"), dict) else {}
     sources = [s for s in a.get("log_sources") or [] if isinstance(s, dict)]
@@ -322,6 +341,7 @@ def _app_json(a: Dict[str, Any], open_by_app: Dict[str, int]) -> Dict[str, Any]:
         "oom_kills": res.get("oom_kills"), "pids": res.get("pids"),
         "log_sources": [{k: s.get(k) for k in ("kind", "ref", "via", "readable", "note")} for s in sources],
         "open_incidents": open_by_app.get(str(a.get("id")), 0),
+        "ignored": bool(a.get("ignored")),
     }
 
 
@@ -347,7 +367,8 @@ def _server_json(s: Server, open_incidents: int) -> Dict[str, Any]:
 def list_servers(store: Store) -> Dict[str, Any]:
     open_by_server: Dict[str, int] = collections.Counter(r["server"] for r in incidents.listing(store, limit=100000))
     return {"servers": [_server_json(s, open_by_server.get(s.name, 0)) for s in store.servers()],
-            "add_hint": os.environ.get("HOLMES_FLEET_CMD", "holmes-fleet") + " add web-01 holmes@10.0.0.5"}
+            "add_hint": os.environ.get("HOLMES_FLEET_CMD", "holmes-fleet") + " add web-01 holmes@10.0.0.5",
+            "puller": puller_status(store)}
 
 
 def server_detail(store: Store, name: str) -> Dict[str, Any]:
@@ -371,6 +392,10 @@ def server_detail(store: Store, name: str) -> Dict[str, Any]:
     recent = store.query("SELECT * FROM incidents WHERE server=? ORDER BY opened_at DESC LIMIT 20", (name,))
     summaries = _summaries(store, [r["id"] for r in recent])
     out["incidents"] = [incident_json(r, summaries.get(r["id"])) for r in recent]
+    out["settings"] = ({**s.config, "at": s.config_at} if s.config else None)
+    out["changes"] = changes.listing(store, name)
+    out["mutes"] = [mute_json(m) for m in incidents.mutes(store, server=name)]
+    out["puller"] = puller_status(store)
     return out
 
 
@@ -410,11 +435,16 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
     ("GET", re.compile(r"^/api/overview$"), "overview"),
     ("GET", re.compile(r"^/api/incidents$"), "incidents"),
     ("GET", re.compile(r"^/api/incidents/(\d+)$"), "incident"),
-    ("POST", re.compile(r"^/api/incidents/(\d+)/(acknowledge|resolve|investigate|delete)$"), "action"),
+    ("POST", re.compile(r"^/api/incidents/(\d+)/(acknowledge|resolve|investigate|delete|noise|unmute)$"), "action"),
     ("POST", re.compile(r"^/api/incidents/(\d+)/chat$"), "ask"),
     ("GET", re.compile(r"^/api/incidents/(\d+)/evidence/([^/]+)/([^/]+)$"), "evidence"),
     ("GET", re.compile(r"^/api/servers$"), "servers"),
+    ("POST", re.compile(r"^/api/servers/add$"), "add_server"),
     ("GET", re.compile(r"^/api/servers/([^/]+)$"), "server"),
+    ("POST", re.compile(r"^/api/servers/([^/]+)/settings$"), "settings"),
+    ("POST", re.compile(r"^/api/servers/([^/]+)/unmute$"), "unmute_one"),
+    ("POST", re.compile(r"^/api/servers/([^/]+)/remove$"), "remove_server"),
+    ("GET", re.compile(r"^/api/changes/(\d+)$"), "change"),
 ]
 
 
@@ -535,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(405, "method not allowed")
         except HttpError as e:
             self._error(e.status, e.message)
-        except StoreError as e:
+        except (StoreError, ChangeError) as e:
             self._error(400, str(e))
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -544,14 +574,13 @@ class Handler(BaseHTTPRequestHandler):
             self._error(500, "something went wrong on the control plane; see: ./fleet logs ui")
 
     def _route(self, method: str, path: str) -> None:
-        for verb, pattern, name in ROUTES:
-            match = pattern.match(path)
-            if match:
-                break
-        else:
+        found = [(verb, pattern.match(path), name) for verb, pattern, name in ROUTES if pattern.match(path)]
+        if not found:
             raise HttpError(404, "no such API")
-        if verb != method:
+        mine = [(m, n) for verb, m, n in found if verb == method]  # a server may be named "add"
+        if not mine:
             raise HttpError(405, "method not allowed")
+        match, name = mine[0]
         if method == "POST" and not self._same_origin():
             raise HttpError(403, "refused: the request did not come from the UI's own page")
         store = self.server.store
@@ -586,6 +615,13 @@ class Handler(BaseHTTPRequestHandler):
             self._action(user, int(args[0]), args[1])
         elif name == "ask":
             self._ask(user, int(args[0]))
+        elif name == "change":
+            change = changes.get(store, int(args[0]))
+            if change is None:
+                raise HttpError(404, "no such change")
+            self._json(200, change)
+        else:
+            self._server_change(user, name, args)
 
     def _login(self) -> None:
         body = self._body()
@@ -620,10 +656,51 @@ class Handler(BaseHTTPRequestHandler):
             result = incidents.resolve(store, incident_id, by=user)
         elif action == "investigate":
             result = investigations.request(store, incident_id, by=user)
+        elif action == "noise":
+            result = incidents.mark_noise(store, incident_id, by=user)
+            if result == "connectivity":
+                raise HttpError(400, "a server that can't be reached is never noise: fix the connection, "
+                                     "or remove the server")
+        elif action == "unmute":
+            result = incidents.unmute(store, incident_id, by=user)
         else:
             result = "deleted" if incidents.delete(store, [incident_id]) else "missing"
         log.info("%s: %s #%d -> %s", user, action, incident_id, result)
         self._json(200, {"result": result})
+
+    def _server_change(self, user: str, name: str, args: Tuple[str, ...]) -> None:
+        """Adding a server and changing its rules are carried out by the puller; removing is done here."""
+        store = self.server.store
+        body = self._body()
+        if name == "add_server":
+            step = body.get("step")
+            if step == "scan":
+                change_id = changes.request_scan(store, str(body.get("name") or ""), str(body.get("address") or ""),
+                                                 user)
+            elif step == "add":
+                change_id = changes.request_add(store, str(body.get("name") or ""), str(body.get("address") or ""),
+                                                str(body.get("fingerprint") or ""), user)
+            else:
+                raise HttpError(400, "step is scan or add")
+            log.info("%s: %s %s", user, step, body.get("name"))
+            self._json(200, {"change": change_id})
+            return
+        server = args[0]
+        try:
+            store.server(server)
+        except StoreError:
+            raise HttpError(404, f"there is no server named {server!r}") from None
+        if name == "settings":
+            change_id = changes.request_config(store, server, body.get("patch"), user)
+            log.info("%s: change #%d for %s", user, change_id, server)
+            self._json(200, {"change": change_id})
+        elif name == "unmute_one":
+            found = incidents.unmute_one(store, server, str(body.get("fingerprint") or ""), user)
+            self._json(200, {"result": "unmuted" if found else "not muted"})
+        elif name == "remove_server":
+            store.remove_server(server, delete_data=False)
+            log.info("%s removed the server %s (its incidents and evidence are kept)", user, server)
+            self._json(200, {"result": "removed"})
 
     def _ask(self, user: str, incident_id: int) -> None:
         text = str(self._body().get("text") or "")

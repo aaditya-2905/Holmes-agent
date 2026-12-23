@@ -22,7 +22,7 @@ export interface IncidentSummary {
   opened_at: number;
   last_signal_at: number;
   resolved_at: number | null;
-  resolved_by: "auto" | "user" | null;
+  resolved_by: "auto" | "user" | "noise" | null;
   acknowledged_at: number | null;
   reopen_count: number;
   signal_count: number;
@@ -105,6 +105,17 @@ export interface AiStatus {
   start_hint: string;
 }
 
+export interface Mute {
+  fingerprint: string;
+  rule: string;
+  subject: { kind: string; id: string };
+  incident_id: number;
+  created_by: string;
+  created_at: number;
+  hits: number;
+  last_hit_at: number | null;
+}
+
 export interface IncidentDetail extends IncidentSummary {
   timeline: { ts: number; kind: string; text: string }[];
   signals: Signal[];
@@ -112,6 +123,7 @@ export interface IncidentDetail extends IncidentSummary {
   report: Run | null;
   chat: ChatMessage[];
   ai: AiStatus;
+  mutes: Mute[];
 }
 
 export interface Overview {
@@ -175,7 +187,53 @@ export interface App {
   pids: number | null;
   log_sources: LogSource[];
   open_incidents: number;
+  ignored: boolean;
 }
+
+/** One rule's settings, as the agent's config has them (only some keys are set in an override). */
+export type RuleSettings = Record<string, number | string | boolean>;
+
+/** The agent's config file (holmes_node/config.py), as the server last reported it. */
+export interface AgentConfig {
+  rules?: Record<string, RuleSettings>;
+  apps?: Record<string, { ignore?: boolean; rules?: Record<string, RuleSettings> }>;
+  logs?: Record<string, { add?: string[]; disable?: string[] }>;
+  [key: string]: unknown;
+}
+
+export interface ServerSettings {
+  config: AgentConfig;
+  remote_changes: boolean;
+  path: string;
+  error: string | null;
+  defaults: Record<string, RuleSettings>;
+  at: number | null;
+}
+
+export interface Change {
+  id: number;
+  server: string;
+  kind: "config" | "scan" | "add";
+  summary: string;
+  requested_by: string;
+  requested_at: number;
+  status: "waiting" | "applying" | "done" | "failed";
+  error: string | null;
+  done_at: number | null;
+  result: Record<string, any> | null;
+}
+
+export interface PullerStatus {
+  running: boolean;
+  last_round: number | null;
+}
+
+/** A change to one server's agent config: see holmes_fleet/settings.py. */
+export type Patch =
+  | { op: "rule"; rule: string; app?: string | null; values?: Record<string, number | string | boolean | null>; reset?: boolean }
+  | { op: "ignore"; app: string; value: boolean }
+  | { op: "log_add" | "log_remove"; app: string; path: string }
+  | { op: "log_disable"; app: string; ref: string; value: boolean };
 
 export interface ServerDetail extends ServerSummary {
   host: Record<string, unknown>;
@@ -183,6 +241,10 @@ export interface ServerDetail extends ServerSummary {
   inventory_at: number | null;
   app_list: App[];
   incidents: IncidentSummary[];
+  settings: ServerSettings | null;
+  changes: Change[];
+  mutes: Mute[];
+  puller: PullerStatus;
 }
 
 export interface EvidenceContent {
@@ -249,11 +311,19 @@ export const api = {
       "/api/incidents?" + new URLSearchParams(q).toString(),
     ),
   incident: (id: number) => request<IncidentDetail>("GET", `/api/incidents/${id}`),
-  action: (id: number, action: "acknowledge" | "resolve" | "investigate" | "delete") =>
+  action: (id: number, action: "acknowledge" | "resolve" | "investigate" | "delete" | "noise" | "unmute") =>
     request<{ result: string }>("POST", `/api/incidents/${id}/${action}`, {}),
   ask: (id: number, text: string) => request<{ result: string }>("POST", `/api/incidents/${id}/chat`, { text }),
   evidence: (id: number, signal: string, file: string) =>
     request<EvidenceContent>("GET", `/api/incidents/${id}/evidence/${enc(signal)}/${enc(file)}`),
-  servers: () => request<{ servers: ServerSummary[]; add_hint: string }>("GET", "/api/servers"),
+  servers: () => request<{ servers: ServerSummary[]; add_hint: string; puller: PullerStatus }>("GET", "/api/servers"),
   server: (name: string) => request<ServerDetail>("GET", `/api/servers/${enc(name)}`),
+  change: (id: number) => request<Change>("GET", `/api/changes/${id}`),
+  addServer: (step: "scan" | "add", name: string, address: string, fingerprint?: string) =>
+    request<{ change: number }>("POST", "/api/servers/add", { step, name, address, fingerprint }),
+  setting: (server: string, patch: Patch) =>
+    request<{ change: number }>("POST", `/api/servers/${enc(server)}/settings`, { patch }),
+  unmuteOne: (server: string, fingerprint: string) =>
+    request<{ result: string }>("POST", `/api/servers/${enc(server)}/unmute`, { fingerprint }),
+  removeServer: (server: string) => request<{ result: string }>("POST", `/api/servers/${enc(server)}/remove`, {}),
 };

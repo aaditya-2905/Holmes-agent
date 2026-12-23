@@ -68,7 +68,7 @@ export function statusLabel(inc: Pick<IncidentSummary, "status" | "investigation
     case "acknowledged":
       return "Acknowledged";
     case "resolved":
-      return inc.resolved_by === "auto" ? "Resolved (auto)" : "Resolved";
+      return inc.resolved_by === "auto" ? "Resolved (auto)" : inc.resolved_by === "noise" ? "Noise" : "Resolved";
   }
 }
 

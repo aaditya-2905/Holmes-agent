@@ -1,6 +1,7 @@
 """Everything the control plane keeps, in one portable folder.
 
-    <data>/fleet.db                SQLite: servers, signals, incidents, investigations, chat, UI users
+    <data>/fleet.db                SQLite: servers, signals, incidents, investigations, chat, UI users,
+                                   changes waiting for a server, muted alerts
     <data>/ssh/id_ed25519(.pub)    the control plane key
     <data>/ssh/known_hosts         pinned host keys (one alias per server)
     <data>/evidence/<server>/<signal id>/<file>
@@ -29,13 +30,15 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from holmes_fleet.client import Address, command_name
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SIGNAL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
 STATUSES = ("firing", "resolved", "event")
 SEVERITIES = ("low", "medium", "high", "critical")
 MAX_SIGNAL_JSON = 64 * 1024
+USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}\$?$")  # also domain logins: jo@corp.example
+HOST = re.compile(r"^(?:\[(?P<v6>[0-9a-fA-F:.]+)\]|(?P<host>[A-Za-z0-9][A-Za-z0-9.-]{0,252}))(?::(?P<port>\d{1,5}))?$")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -58,7 +61,9 @@ CREATE TABLE IF NOT EXISTS servers (
     watcher TEXT,
     inventory TEXT,
     inventory_at REAL,
-    missed_signals INTEGER NOT NULL DEFAULT 0
+    missed_signals INTEGER NOT NULL DEFAULT 0,
+    config TEXT,                     -- the agent's config.get answer (rules, log sources), refreshed with the inventory
+    config_at REAL
 );
 CREATE TABLE IF NOT EXISTS signals (
     server TEXT NOT NULL,
@@ -95,7 +100,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     last_activity_at REAL NOT NULL,  -- control plane time of the newest signal (for auto-resolve)
     last_event_at REAL,              -- control plane time of the newest one-off event (OOM kill, crash)
     resolved_at REAL,
-    resolved_by TEXT,                -- auto | user
+    resolved_by TEXT,                -- auto | user | noise (its alerts are muted)
     acknowledged_at REAL,
     reopen_count INTEGER NOT NULL DEFAULT 0,
     signal_count INTEGER NOT NULL DEFAULT 0,
@@ -153,6 +158,31 @@ CREATE TABLE IF NOT EXISTS users (
     created_at REAL NOT NULL,
     last_login_at REAL
 );
+CREATE TABLE IF NOT EXISTS changes (  -- asked for in the UI, carried out by the puller (it holds the SSH key)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server TEXT NOT NULL,
+    kind TEXT NOT NULL,              -- config (a rule or log source) | scan (read a new server's host key) | add
+    payload TEXT NOT NULL,           -- JSON
+    summary TEXT NOT NULL,           -- for people: "host memory: fires above 85%"
+    requested_by TEXT NOT NULL,
+    requested_at REAL NOT NULL,
+    status TEXT NOT NULL,            -- waiting | applying | done | failed
+    result TEXT,                     -- JSON
+    error TEXT,
+    done_at REAL
+);
+CREATE INDEX IF NOT EXISTS changes_by_status ON changes (status, id);
+CREATE INDEX IF NOT EXISTS changes_by_server ON changes (server, id);
+CREATE TABLE IF NOT EXISTS mutes (     -- "noise": these alerts are recorded but open no incident
+    server TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,       -- rule:kind:id
+    incident_id INTEGER NOT NULL,    -- the incident marked as noise; muted signals are filed with it
+    created_by TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    last_hit_at REAL,
+    PRIMARY KEY (server, fingerprint)
+);
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,          -- SHA-256 of the cookie; the cookie itself is never stored
     user TEXT NOT NULL,
@@ -164,6 +194,18 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 class StoreError(ValueError):
     pass
+
+
+def parse_address(text: str) -> Address:
+    """USER@HOST[:PORT]; nothing that ssh could take for an option."""
+    user, at, rest = text.strip().rpartition("@")
+    m = HOST.match(rest)
+    if not at or not USER.match(user) or not m:
+        raise StoreError(f"{text!r} is not USER@HOST or USER@HOST:PORT (e.g. holmes@10.0.0.5)")
+    port = int(m.group("port") or 22)
+    if not 0 < port < 65536:
+        raise StoreError(f"port {port} is out of range")
+    return Address(user, m.group("v6") or m.group("host"), port)
 
 
 def default_home() -> str:
@@ -193,6 +235,8 @@ class Server:
     inventory: Optional[Dict[str, Any]] = None
     inventory_at: Optional[float] = None
     missed_signals: int = 0
+    config: Optional[Dict[str, Any]] = None
+    config_at: Optional[float] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Server":
@@ -205,6 +249,7 @@ class Server:
             watcher=json.loads(row["watcher"]) if row["watcher"] else None,
             inventory=json.loads(row["inventory"]) if row["inventory"] else None,
             inventory_at=row["inventory_at"], missed_signals=row["missed_signals"],
+            config=json.loads(row["config"]) if row["config"] else None, config_at=row["config_at"],
         )
 
 
@@ -295,6 +340,8 @@ class Store:
             self._add_column("signals", "incident_id", "INTEGER")  # 1 -> 2; NULL = not in an incident yet
             self._add_column("investigations", "requested_by", "TEXT")  # 3 -> 4
             self._add_column("investigations", "progress", "TEXT")
+            self._add_column("servers", "config", "TEXT")  # 4 -> 5
+            self._add_column("servers", "config_at", "REAL")
             self._db.execute("CREATE INDEX IF NOT EXISTS signals_unplaced ON signals (incident_id)")
             self._db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
@@ -357,6 +404,11 @@ class Store:
     def remove_server(self, name: str, delete_data: bool) -> None:
         with self._lock, self._db:
             self._db.execute("DELETE FROM servers WHERE name=?", (name,))
+            # a server added again later under this name starts with nothing muted and nothing pending
+            self._db.execute("DELETE FROM mutes WHERE server=?", (name,))
+            self._db.execute("UPDATE changes SET status='failed', error='the server was removed', done_at=? "
+                             "WHERE server=? AND kind='config' AND status IN ('waiting','applying')",
+                             (time.time(), name))
             if delete_data:
                 self._db.execute("DELETE FROM signals WHERE server=?", (name,))
             self._write_known_hosts()
@@ -384,11 +436,12 @@ class Store:
 
     def update_server(self, name: str, **fields: Any) -> None:
         allowed = {"cursor", "last_attempt_at", "last_ok_at", "last_error", "error_kind", "unreachable_since",
-                   "agent_version", "hostname", "watcher", "inventory", "inventory_at", "missed_signals"}
+                   "agent_version", "hostname", "watcher", "inventory", "inventory_at", "missed_signals",
+                   "config", "config_at"}
         bad = set(fields) - allowed
         if bad:
             raise StoreError(f"cannot update {sorted(bad)}")
-        values = [json.dumps(v) if k in ("watcher", "inventory") and v is not None else v for k, v in fields.items()]
+        values = [json.dumps(v) if k in ("watcher", "inventory", "config") and v is not None else v for k, v in fields.items()]
         with self._lock, self._db:
             self._db.execute(f"UPDATE servers SET {', '.join(k + '=?' for k in fields)} WHERE name=?",
                              values + [name])

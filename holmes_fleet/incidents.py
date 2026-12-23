@@ -16,6 +16,10 @@ event (OOM kill, crash) with nothing new. A server that can't be pulled for 2
 minutes becomes a "server unreachable" incident, closed when it answers again.
 High and critical incidents are marked for automatic investigation, except
 "server unreachable": the AI could only repeat that the server can't be reached.
+
+An incident marked as noise is resolved and its alerts are muted: they are
+still pulled and recorded, filed with that incident, but they open nothing and
+reopen nothing until someone unmutes them.
 """
 
 from __future__ import annotations
@@ -117,6 +121,15 @@ class IncidentEngine:
     # --------------------------------------------------------- placement
 
     def _place(self, db, sig, result: EngineResult) -> None:
+        mute = db.execute("SELECT incident_id FROM mutes WHERE server=? AND fingerprint=?",
+                          (sig["server"], sig["fingerprint"])).fetchone()
+        if mute is not None:  # noise: recorded with the incident that was marked, nothing opens
+            if sig["status"] != "resolved":
+                db.execute("UPDATE mutes SET hits=hits+1, last_hit_at=MAX(COALESCE(last_hit_at, 0), ?) "
+                           "WHERE server=? AND fingerprint=?", (sig["ts"], sig["server"], sig["fingerprint"]))
+            exists = db.execute("SELECT 1 FROM incidents WHERE id=?", (mute["incident_id"],)).fetchone()
+            self._link(db, sig, mute["incident_id"] if exists else 0)
+            return
         subject = [sig["subject_kind"], sig["subject_id"], sig["subject_name"]]
         cat = category(sig["rule"])
         active = db.execute(
@@ -151,7 +164,8 @@ class IncidentEngine:
         if inc is None:
             since = sig["ts"] - REOPEN_WINDOW
             for i in db.execute("SELECT * FROM incidents WHERE server=? AND status='resolved' AND last_signal_at>=? "
-                                "ORDER BY last_signal_at DESC", (sig["server"], since)).fetchall():
+                                "AND resolved_by IS NOT 'noise' ORDER BY last_signal_at DESC",
+                                (sig["server"], since)).fetchall():
                 if _has(json.loads(i["subjects"]), subject) and cat in json.loads(i["categories"]):
                     db.execute("UPDATE incidents SET status='open', resolved_at=NULL, resolved_by=NULL, "
                                "acknowledged_at=NULL, reopen_count=reopen_count+1 WHERE id=?", (i["id"],))
@@ -309,6 +323,91 @@ def resolve(store: Store, incident_id: int, now: Optional[float] = None, by: Opt
     return "resolved"
 
 
+def _fingerprints(db, incident_id: int) -> List[str]:
+    rows = db.execute("SELECT DISTINCT fingerprint FROM signals WHERE incident_id=? AND rule != 'server_unreachable' "
+                      "ORDER BY fingerprint", (incident_id,)).fetchall()
+    return [r["fingerprint"] for r in rows]
+
+
+def _alert_names(fingerprints: Sequence[str]) -> str:
+    names = []
+    for fp in fingerprints:
+        rule, kind, ident = (fp.split(":", 2) + ["", ""])[:3]
+        names.append(rule.replace("_", " ") + ("" if kind in ("host", "server") else f" on {ident}"))
+    return ", ".join(names)
+
+
+def mark_noise(store: Store, incident_id: int, by: str, now: Optional[float] = None) -> str:
+    """Resolve it and mute its alerts. Returns noise | missing | connectivity | already."""
+    now = now or time.time()
+    with store.tx() as db:
+        inc = db.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        if inc is None:
+            return "missing"
+        if inc["resolved_by"] == "noise":
+            return "already"
+        fingerprints = _fingerprints(db, incident_id)
+        if not fingerprints:  # only "server unreachable": that is never noise
+            return "connectivity"
+        for fp in fingerprints:
+            db.execute("INSERT OR REPLACE INTO mutes (server, fingerprint, incident_id, created_by, created_at) "
+                       "VALUES (?,?,?,?,?)", (inc["server"], fp, incident_id, by, now))
+        # an engineer's request that hasn't started yet is dropped: nobody needs a report on noise
+        db.execute("DELETE FROM investigations WHERE incident_id=? AND status='queued'", (incident_id,))
+        db.execute("UPDATE incidents SET status='resolved', resolved_at=COALESCE(resolved_at, ?), resolved_by='noise', "
+                   "firing='[]', investigation=CASE WHEN investigation IN ('wanted','queued') THEN 'none' "
+                   "ELSE investigation END WHERE id=?", (now, incident_id))
+        db.execute("INSERT INTO incident_events VALUES (?,?,?,?)", (
+            incident_id, now, "noise",
+            f"marked as noise by {by}: {_alert_names(fingerprints)} no longer open incidents"))
+    return "noise"
+
+
+def unmute(store: Store, incident_id: int, by: str, now: Optional[float] = None) -> str:
+    """Undo mark_noise: the alerts open incidents again. Returns unmuted | missing | not noise."""
+    now = now or time.time()
+    with store.tx() as db:
+        inc = db.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
+        if inc is None:
+            return "missing"
+        removed = db.execute("DELETE FROM mutes WHERE incident_id=?", (incident_id,)).rowcount
+        if inc["resolved_by"] != "noise" and not removed:
+            return "not noise"
+        if inc["resolved_by"] == "noise":
+            db.execute("UPDATE incidents SET resolved_by='user' WHERE id=?", (incident_id,))
+        db.execute("INSERT INTO incident_events VALUES (?,?,?,?)", (
+            incident_id, now, "unmuted", f"unmuted by {by}: these alerts open incidents again"))
+    return "unmuted"
+
+
+def unmute_one(store: Store, server: str, fingerprint: str, by: str, now: Optional[float] = None) -> bool:
+    """Unmute a single alert (from the server page)."""
+    now = now or time.time()
+    with store.tx() as db:
+        row = db.execute("SELECT incident_id FROM mutes WHERE server=? AND fingerprint=?",
+                         (server, fingerprint)).fetchone()
+        if row is None:
+            return False
+        db.execute("DELETE FROM mutes WHERE server=? AND fingerprint=?", (server, fingerprint))
+        if db.execute("SELECT 1 FROM incidents WHERE id=?", (row["incident_id"],)).fetchone():
+            db.execute("INSERT INTO incident_events VALUES (?,?,?,?)", (
+                row["incident_id"], now, "unmuted",
+                f"unmuted by {by}: {_alert_names([fingerprint])} opens incidents again"))
+    return True
+
+
+def mutes(store: Store, server: Optional[str] = None, incident_id: Optional[int] = None) -> List[Any]:
+    where, params = [], []  # type: List[str], List[Any]
+    if server:
+        where.append("server=?")
+        params.append(server)
+    if incident_id is not None:
+        where.append("incident_id=?")
+        params.append(incident_id)
+    return store.query("SELECT * FROM mutes" + (" WHERE " + " AND ".join(where) if where else "")
+                       + " ORDER BY created_at DESC", tuple(params))
+
+
 def delete(store: Store, incident_ids: Sequence[int]) -> int:
     """Delete incidents with their signals and evidence. Returns how many were deleted."""
     removed = 0
@@ -321,6 +420,7 @@ def delete(store: Store, incident_ids: Sequence[int]) -> int:
             db.execute("DELETE FROM incident_events WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM investigations WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM chat WHERE incident_id=?", (incident_id,))
+            db.execute("DELETE FROM mutes WHERE incident_id=?", (incident_id,))  # its alerts open incidents again
             db.execute("DELETE FROM incidents WHERE id=?", (incident_id,))
         for sig in signals:
             try:

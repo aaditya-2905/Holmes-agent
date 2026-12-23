@@ -115,15 +115,23 @@ A Podman container started by a systemd unit is merged into that unit's app.
 
 ### The UI
 
-- **Part of the control plane, nothing on the servers.** `holmes-fleet ui` is a small web server using only the Python standard library. It serves the page (Preact, built from `local-sre/fleet-ui`) and a JSON API over the same store as the command line. It never connects to a server and never sees the LLM key: "Investigate" and chat questions are rows the investigator picks up. In the container setup it is the third service.
+- **Part of the control plane, nothing on the servers.** `holmes-fleet ui` is a small web server using only the Python standard library. It serves the page (Preact, built from `local-sre/fleet-ui`) and a JSON API over the same store as the command line. It never connects to a server and never sees the LLM key: "Investigate" and chat questions are rows the investigator picks up, and rule changes and new servers are rows the puller carries out (it holds the SSH key). In the container setup it is the third service.
 - **Reachable from this machine only.** The port is published on the host's `127.0.0.1`. From elsewhere, use an SSH tunnel. Only loopback host names are answered (against DNS rebinding); more can be allowed with `FLEET_UI_HOSTS`, for example behind your own HTTPS reverse proxy.
 - **Logins.** Users are added on the control plane (`./fleet user add NAME`); there is no sign-up page. Passwords are PBKDF2-SHA256 hashes. A session is a random token in an `HttpOnly`, `SameSite=Strict` cookie, of which only the SHA-256 is stored. Sessions end after 12 h unused or 7 days, and on a password change or removal. Failed logins are throttled: 5 per user and 20 per address in 15 minutes.
 - **Requests from other sites are refused.** Changes are POSTs that need an `X-Requested-With` header and a matching `Origin`. The page has a strict Content-Security-Policy (no inline scripts), and the AI's Markdown is sanitized before it is shown.
-- **Who did what.** Acknowledge, resolve and investigate are recorded in the incident's timeline with the user's name; every change is also logged by the UI service.
+- **Who did what.** Acknowledge, resolve, investigate and mark as noise are recorded in the incident's timeline with the user's name; rule and log-source changes are listed on the server's page with who asked for them, and every `config.set` is also in the server's own `audit.log`.
 - **Pages:**
   - **Incidents:** open, resolved or all; severity, server, app and text filters (kept in the address, so links and Back work).
   - **Incident:** the AI report or what the AI is doing now, chat, evidence (metrics as charts with the trigger time and the rule's threshold, logs with errors highlighted and a filter), timeline, signals; acknowledge, resolve, investigate again, delete.
-  - **Servers:** state, apps, open incidents, what each agent can't see and how to grant it; each app's log sources.
+  - **Servers:** state, apps, open incidents, what each agent can't see and how to grant it; add a server (its host key fingerprint is shown to compare before it is trusted); remove one (its incidents are kept).
+  - **Server:** alert rules for the whole server; per app: rules for that app only, stop watching it, its log sources (turn one off, add a file or pattern); muted alerts; the changes made from here.
+
+### Changing a server from the UI (3b)
+
+- **The puller does it, the server decides.** The UI writes a change to the store; the puller carries it out within a second: `config.get`, apply the change, `config.set`, then reads the config and inventory back so the page shows the result. The agent checks the file again against its own policy (log paths must look like logs, under allowed folders, never credentials), and a server can refuse every change with `"remote_changes": false`.
+- **A change is a small patch, not the whole file** ("host memory: fires above 85"), so two engineers changing different rules don't overwrite each other, and hand edits on the server are kept. The control plane checks it before queueing (with the agent's own validation, plus: an alert must clear at or below where it fires), so a mistake is shown at once.
+- **Adding a server** is two steps: the puller reads the server's host key and the page shows its fingerprint to compare (`ssh-keygen -lf …` on the server); only after "It's the same" is the key pinned, checked again against the server, and the first pull made. If the agent isn't installed yet, the page shows the exact `install.sh` command with the control plane's key.
+- **Mark as noise** (control plane only): the incident is resolved and its alerts are muted. They are still pulled and filed with that incident, with a count, but they open and reopen nothing. Undo on the incident or on the server's page. "Server unreachable" is never noise. To make an alert fire less instead, change its rule.
 - Banners say when the puller or the investigator isn't running or the AI isn't set up, with the command that fixes it. The page follows the system's light or dark setting and works on a phone.
 
 ## Phases
@@ -138,5 +146,5 @@ A Podman container started by a systemd unit is merged into that unit's app.
 | **2b** | Incident engine: fingerprinting, dedupe, correlation window, lifecycle (open → investigating → investigated → acknowledged → resolved, reopen), "server unreachable" incidents; control plane as a container (`./fleet`) | **done**: `./fleet incidents`, `incident N`, `ack`, `resolve`, `delete`, `backup`, `restore` |
 | **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | **done**: second container (`investigator`), `./fleet investigate N`, report in `./fleet incident N` |
 | **3a** | UI: logins, Incidents (list, filters, detail with report/evidence/timeline), Servers (apps, log sources, capabilities), actions, chat about an incident | **done**: `./fleet user add NAME`, http://127.0.0.1:8090 (third container, `ui`) |
-| **3b** | From the UI: edit rules and log sources per app (through holmes-node's policy-checked `config.set`), mark as noise, add a server | |
+| **3b** | From the UI: edit rules and log sources per app (through holmes-node's policy-checked `config.set`), mark as noise, add a server | **done**: carried out by the puller (`holmes_fleet/changes.py`), schema 5 |
 | **4** | Notifications (Slack/email), mTLS transport, Kubernetes clusters | |

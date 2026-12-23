@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
-import { api, type App, type ServerSummary } from "../api";
+import { api, type App, type Change, type Patch, type ServerDetail, type ServerSummary } from "../api";
 import { Ago, Command, IncidentRow, Notice, Spinner } from "../components/bits";
+import { RuleRow, ServerRules, appRule, orderedRules, ruleLabel } from "../components/Rules";
 import { SERVER_STATE, href, size, usePoll, useTick, when } from "../util";
 
 function StateBadge({ s }: { s: Pick<ServerSummary, "state"> }) {
@@ -8,9 +9,169 @@ function StateBadge({ s }: { s: Pick<ServerSummary, "state"> }) {
   return <span class={`badge state-${kind}`}>{SERVER_STATE[s.state] ?? s.state}</span>;
 }
 
-export function ServersPage({ cmd }: { cmd: string }) {
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const pending = (c: Change) => c.status === "waiting" || c.status === "applying";
+
+/** Wait for the puller to carry out a change (it looks for new ones every second). */
+async function settle(id: number): Promise<Change> {
+  for (;;) {
+    const change = await api.change(id);
+    if (!pending(change)) return change;
+    await new Promise((r) => window.setTimeout(r, 1000));
+  }
+}
+
+// ---------------------------------------------------------------- add a server
+
+type AddStep =
+  | { step: "form"; error?: string }
+  | { step: "scanning" }
+  | { step: "confirm"; fingerprint: string; label: string; compare: string }
+  | { step: "adding" }
+  | { step: "done"; result: Record<string, any> };
+
+function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
+  first: boolean;
+  cmd: string;
+  pullerRunning: boolean;
+  startHint: string;
+  onAdded: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [address, setAddress] = useState("");
+  const [state, setState] = useState<AddStep>({ step: "form" });
+
+  const scan = async (e: Event) => {
+    e.preventDefault();
+    setState({ step: "scanning" });
+    try {
+      const { change } = await api.addServer("scan", name.trim(), address.trim());
+      const done = await settle(change);
+      if (done.status === "failed") return setState({ step: "form", error: done.error ?? "failed" });
+      const key = (done.result?.keys ?? [])[0];
+      setState({ step: "confirm", fingerprint: done.result?.fingerprint, label: key?.label ?? "", compare: done.result?.compare });
+    } catch (err) {
+      setState({ step: "form", error: message(err) });
+    }
+  };
+
+  const add = async (fingerprint: string) => {
+    setState({ step: "adding" });
+    try {
+      const { change } = await api.addServer("add", name.trim(), address.trim(), fingerprint);
+      const done = await settle(change);
+      if (done.status === "failed") return setState({ step: "form", error: done.error ?? "failed" });
+      setState({ step: "done", result: done.result ?? {} });
+      onAdded();
+    } catch (err) {
+      setState({ step: "form", error: message(err) });
+    }
+  };
+
+  const again = () => {
+    setName("");
+    setAddress("");
+    setState({ step: "form" });
+  };
+  const n = name.trim().toLowerCase();
+  const addr = address.trim();
+  const user = addr.split("@").slice(0, -1).join("@") || "the agent's user";
+  const host = (addr.split("@").pop() ?? "").replace(/:\d+$/, "");
+
+  return (
+    <section class="card">
+      <h2>{first ? "Add your first server" : "Add a server"}</h2>
+      {!pullerRunning && (
+        <Notice kind="warn">
+          The puller is not running, so this would wait. Start it on the control plane: <Command text={startHint} />
+        </Notice>
+      )}
+      {(state.step === "form" || state.step === "scanning") && (
+        <form class="add-form" onSubmit={scan}>
+          <label class="field">
+            <span>Name</span>
+            <input value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} placeholder="web-01"
+              required autocomplete="off" spellcheck={false} disabled={state.step === "scanning"} />
+          </label>
+          <label class="field wide">
+            <span>User and address</span>
+            <input value={address} onInput={(e) => setAddress((e.target as HTMLInputElement).value)}
+              placeholder="holmes@10.0.0.5" required autocomplete="off" spellcheck={false}
+              disabled={state.step === "scanning"} />
+          </label>
+          <button type="submit" class="btn primary" disabled={state.step === "scanning" || !n || !addr}>
+            {state.step === "scanning" ? <><Spinner /> Reading its host key…</> : "Next: check its host key"}
+          </button>
+          {state.step === "form" && state.error && <div class="err small form-wide">{state.error}</div>}
+          <p class="muted small form-wide">
+            The user is the one that runs the agent on that server (no root needed). Another SSH port: <code>holmes@10.0.0.5:2222</code>.
+            The same from the control plane: <code>{cmd} add web-01 holmes@10.0.0.5</code>
+          </p>
+        </form>
+      )}
+      {state.step === "confirm" && (
+        <div>
+          <p>
+            <b>{n}</b> ({addr}) presents this host key:
+          </p>
+          <p class="fingerprint">
+            <span class="badge plain">{state.label}</span> <code>{state.fingerprint}</code>
+          </p>
+          <p class="muted">
+            Compare it on the server (any admin login): <Command text={state.compare} />
+          </p>
+          <p class="muted small">If it is different, don't add it: something may be between you and the server.</p>
+          <div class="actions">
+            <button type="button" class="btn primary" onClick={() => add(state.fingerprint)}>
+              It's the same: add {n}
+            </button>
+            <button type="button" class="btn ghost" onClick={() => setState({ step: "form" })}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {state.step === "adding" && (
+        <p class="muted">
+          <Spinner /> Adding {n} and connecting…
+        </p>
+      )}
+      {state.step === "done" && (
+        <div>
+          {state.result.connected ? (
+            <Notice kind="ok">
+              Connected: holmes-node {state.result.agent_version} on {state.result.hostname}, {state.result.apps} app(s)
+              found, {state.result.signals} signal(s) pulled. <a href={href.server(n)}>Open {n}</a>
+            </Notice>
+          ) : state.result.install ? (
+            <>
+              <Notice kind="warn">{n} is added, but it doesn't accept the control plane yet: install the agent there.</Notice>
+              <p>
+                Copy the <code>holmes_node</code> folder to {host} and, as the user {user}, run:
+              </p>
+              <Command text={state.result.install} />
+              <p class="muted small">
+                The puller tries again every 30 s; <a href={href.server(n)}>{n}'s page</a> shows when it connects.
+              </p>
+            </>
+          ) : (
+            <Notice kind="warn">
+              {n} is added, but not connected yet: {state.result.error}. The puller tries again every 30 s;{" "}
+              <a href={href.server(n)}>{n}'s page</a> shows why it can't connect.
+            </Notice>
+          )}
+          <button type="button" class="btn ghost" onClick={again}>
+            Add another server
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function ServersPage({ cmd, startHint }: { cmd: string; startHint: string }) {
   const now = useTick();
-  const { data, error } = usePoll(() => api.servers(), 15000, []);
+  const { data, error, reload } = usePoll(() => api.servers(), 15000, []);
   return (
     <div class="page">
       {error && <Notice kind="bad">{error}</Notice>}
@@ -74,34 +235,188 @@ export function ServersPage({ cmd }: { cmd: string }) {
           </table>
         </div>
       )}
-      {data && (
-        <section class="card">
-          <h2>{data.servers.length ? "Add another server" : "Add your first server"}</h2>
-          <p class="muted">
-            On the control plane, give it a name and the user that runs the agent there. It checks the server's host key
-            and tells you how to install the agent (no root needed).
-          </p>
-          <Command text={`${cmd} add web-01 holmes@10.0.0.5`} />
-        </section>
-      )}
+      {data && <AddServer first={!data.servers.length} cmd={cmd} pullerRunning={data.puller.running} startHint={startHint} onAdded={reload} />}
     </div>
   );
 }
+
+// ------------------------------------------------------------------ one server
 
 function appMemory(a: App): string {
   if (a.memory_bytes == null) return "-";
   return a.memory_limit_bytes ? `${size(a.memory_bytes)} of ${size(a.memory_limit_bytes)}` : size(a.memory_bytes);
 }
 
-function AppRow({ a, server }: { a: App; server: string }) {
+/** Why the settings can't be changed from here, or null. */
+function lockReason(s: ServerDetail): string | null {
+  const st = s.settings;
+  if (!st) return `${s.name}'s alert rules show up here after its next pull.`;
+  if (st.error) return `The config file on ${s.name} is not valid, so it can't be changed from here: ${st.error}. Fix ${st.path} on the server.`;
+  if (!st.remote_changes) return `${s.name} doesn't allow changes from the control plane ("remote_changes": false in ${st.path}). Change that file on the server.`;
+  if (!Object.keys(st.defaults).length) return `The agent on ${s.name} is too old to report its rules; update it to change them here.`;
+  return null;
+}
+
+function LinkButton({ onClick, children, disabled }: { onClick: () => void; children: string; disabled?: boolean }) {
+  return (
+    <button type="button" class="link" onClick={onClick} disabled={disabled}>
+      {children}
+    </button>
+  );
+}
+
+type Send = (patch: Patch) => Promise<void>;
+
+function AppAlerts({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
+  const [adding, setAdding] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const st = s.settings;
+  if (!st || !Object.keys(st.defaults).length) return null;
+  const rules = orderedRules(st.defaults, "app");
+  const changed = rules.filter((r) => Object.keys(appRule(st, a.id, r).override).length);
+  const others = rules.filter((r) => !changed.includes(r));
+  const shown = adding && !changed.includes(adding) ? [...changed, adding] : changed;
+  const ignore = async (value: boolean) => {
+    setError(null);
+    try {
+      await send({ op: "ignore", app: a.id, value });
+    } catch (err) {
+      setError(message(err));
+    }
+  };
+  return (
+    <>
+      <h3>Alerts for {a.name}</h3>
+      <label class="check">
+        <input type="checkbox" checked={!a.ignored} disabled={locked} onChange={(e) => ignore(!(e.target as HTMLInputElement).checked)} />
+        Watch {a.name} and open incidents for it
+      </label>
+      {error && <div class="err small">{error}</div>}
+      {a.ignored ? (
+        <p class="muted small">Off: the agent doesn't watch {a.name}, so nothing about it opens an incident. The AI can still read its logs.</p>
+      ) : (
+        <>
+          {shown.length === 0 ? (
+            <p class="muted small">Uses {s.name}'s alert rules.</p>
+          ) : (
+            <div class="table-wrap">
+              <table class="table rules">
+                <tbody>
+                  {shown.map((rule) => (
+                    <RuleRow key={rule} rule={rule} {...appRule(st, a.id, rule)} locked={locked} app={a.id} send={send}
+                      what={`${s.name}'s rule`} startOpen={rule === adding} onClose={() => setAdding(null)} />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {!locked && !adding && others.length > 0 && (
+            <select class="add-rule" value="" aria-label={`Change a rule for ${a.name} only`}
+              onChange={(e) => setAdding((e.target as HTMLSelectElement).value || null)}>
+              <option value="">Change a rule for {a.name} only…</option>
+              {others.map((r) => (
+                <option key={r} value={r}>
+                  {ruleLabel(r)}
+                </option>
+              ))}
+            </select>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
+function LogSources({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
+  const [path, setPath] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const off = s.settings?.config.logs?.[a.id]?.disable ?? [];
+  const run = async (patch: Patch, done?: () => void) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await send(patch);
+      done?.();
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const add = (e: Event) => {
+    e.preventDefault();
+    if (path.trim()) void run({ op: "log_add", app: a.id, path: path.trim() }, () => setPath(""));
+  };
+  const canEdit = !locked && !busy;
+  return (
+    <>
+      <h3>Log sources</h3>
+      {a.log_sources.length === 0 && off.length === 0 ? (
+        <p class="muted small">None found.</p>
+      ) : (
+        <ul class="sources">
+          {a.log_sources.map((src, i) => (
+            <li key={i}>
+              <span class="badge plain">{src.kind}</span> <code>{src.ref}</code>{" "}
+              <span class="muted small">{src.via === "override" ? "added here" : `found via ${src.via.replace(/_/g, " ")}`}</span>
+              {canEdit && (
+                <>
+                  {" · "}
+                  {src.via === "override" ? (
+                    <LinkButton onClick={() => run({ op: "log_remove", app: a.id, path: src.ref })}>Remove</LinkButton>
+                  ) : (
+                    <LinkButton onClick={() => run({ op: "log_disable", app: a.id, ref: src.ref, value: true })}>Turn off</LinkButton>
+                  )}
+                </>
+              )}
+              {!src.readable && <div class="warn-text small">not readable{src.note ? `: ${src.note}` : ""}</div>}
+            </li>
+          ))}
+          {off.map((ref) => (
+            <li key={`off-${ref}`} class="is-off">
+              <span class="badge plain">off</span> <code>{ref}</code> <span class="muted small">turned off here</span>
+              {canEdit && (
+                <>
+                  {" · "}
+                  <LinkButton onClick={() => run({ op: "log_disable", app: a.id, ref, value: false })}>Turn back on</LinkButton>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!locked && (
+        <>
+          <form class="inline-form" onSubmit={add}>
+            <input value={path} onInput={(e) => setPath((e.target as HTMLInputElement).value)} placeholder="/srv/billing/logs/*.log"
+              spellcheck={false} aria-label={`Another log file or pattern for ${a.name}`} />
+            <button type="submit" class="btn" disabled={busy || !path.trim()}>
+              Add a log
+            </button>
+          </form>
+          <p class="muted small">
+            A log file (<code>.log</code>, <code>.out</code>, <code>.err</code>) or a pattern of them, or anything in a{" "}
+            <code>log/</code> or <code>logs/</code> folder, under /var/log, /opt, /srv, /home, /var/lib, /var/www or
+            /usr/local. The server checks it again and refuses anything else.
+          </p>
+        </>
+      )}
+      {error && <div class="err small">{error}</div>}
+    </>
+  );
+}
+
+function AppRow({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
   const [open, setOpen] = useState(false);
-  const unreadable = a.log_sources.filter((s) => !s.readable).length;
+  const unreadable = a.log_sources.filter((src) => !src.readable).length;
   return (
     <>
       <tr class="clickable" onClick={() => setOpen(!open)} aria-expanded={open}>
         <td>
           <span class="caret">{open ? "▾" : "▸"}</span> <b>{a.name}</b>
           {a.role !== "app" && <span class="muted small"> (system)</span>}
+          {a.ignored && <span class="badge plain tag">not watched</span>}
           <div class="muted small">
             {a.runtime} {a.kind}
             {a.owner ? ` · user ${a.owner}` : ""}
@@ -120,7 +435,7 @@ function AppRow({ a, server }: { a: App; server: string }) {
         </td>
         <td class="num">
           {a.open_incidents ? (
-            <a href={href.incidents({ server, app: a.id })} onClick={(e) => e.stopPropagation()}>
+            <a href={href.incidents({ server: s.name, app: a.id })} onClick={(e) => e.stopPropagation()}>
               {a.open_incidents}
             </a>
           ) : (
@@ -167,20 +482,8 @@ function AppRow({ a, server }: { a: App; server: string }) {
                 </>
               ) : null}
             </dl>
-            <h3>Log sources (found automatically)</h3>
-            {a.log_sources.length === 0 ? (
-              <p class="muted small">None found.</p>
-            ) : (
-              <ul class="sources">
-                {a.log_sources.map((s, i) => (
-                  <li key={i}>
-                    <span class="badge plain">{s.kind}</span> <code>{s.ref}</code>{" "}
-                    <span class="muted small">found via {s.via.replace(/_/g, " ")}</span>
-                    {!s.readable && <div class="warn-text small">not readable{s.note ? `: ${s.note}` : ""}</div>}
-                  </li>
-                ))}
-              </ul>
-            )}
+            <AppAlerts a={a} s={s} locked={locked} send={send} />
+            <LogSources a={a} s={s} locked={locked} send={send} />
           </td>
         </tr>
       )}
@@ -188,10 +491,74 @@ function AppRow({ a, server }: { a: App; server: string }) {
   );
 }
 
-export function ServerPage({ name }: { name: string }) {
+const CHANGE_STATE: Record<Change["status"], string> = { waiting: "waiting", applying: "saving", done: "saved", failed: "not saved" };
+
+function Changes({ changes, now }: { changes: Change[]; now: number }) {
+  return (
+    <ul class="changes">
+      {changes.map((c) => (
+        <li key={c.id}>
+          <span class={`badge ${c.status === "done" ? "state-ok" : c.status === "failed" ? "state-bad" : "plain"}`}>
+            {CHANGE_STATE[c.status]}
+          </span>{" "}
+          {c.summary}
+          <span class="muted small">
+            {" "}
+            · {c.requested_by}, <Ago ts={c.requested_at} now={now} />
+          </span>
+          {c.error && <div class="err small">{c.error}</div>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function RemoveServer({ name }: { name: string }) {
+  const [confirm, setConfirm] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const remove = async () => {
+    try {
+      await api.removeServer(name);
+      location.hash = href.servers();
+    } catch (err) {
+      setError(message(err));
+    }
+  };
+  return (
+    <details class="card">
+      <summary>Remove {name}</summary>
+      <p class="muted">
+        Stops watching {name}. Its incidents, reports and evidence are kept. The agent stays installed on the server until
+        you uninstall it there; to watch it again, add it again.
+      </p>
+      {!confirm ? (
+        <button type="button" class="btn ghost danger" onClick={() => setConfirm(true)}>
+          Remove {name}
+        </button>
+      ) : (
+        <span class="confirm">
+          Stop watching {name}?
+          <button type="button" class="btn danger" onClick={remove}>
+            Remove
+          </button>
+          <button type="button" class="btn ghost" onClick={() => setConfirm(false)}>
+            Cancel
+          </button>
+        </span>
+      )}
+      {error && <div class="err small">{error}</div>}
+    </details>
+  );
+}
+
+export function ServerPage({ name, startHint }: { name: string; startHint: string }) {
   const now = useTick();
   const [system, setSystem] = useState(false);
-  const { data: s, error } = usePoll(() => api.server(name), 15000, [name]);
+  const { data: s, error, reload } = usePoll(
+    () => api.server(name),
+    (d) => (d && d.changes.some(pending) ? 1500 : 15000),
+    [name],
+  );
   if (!s) {
     return (
       <div class="page">
@@ -205,6 +572,23 @@ export function ServerPage({ name }: { name: string }) {
   const missing = s.capabilities.filter((c) => !c.available);
   const apps = s.app_list.filter((a) => system || a.role === "app");
   const hiddenSystem = s.app_list.filter((a) => a.role !== "app").length;
+  const locked = lockReason(s);
+  const saving = s.changes.filter(pending);
+  const newest = s.changes[0];
+  const lastFailed = newest?.status === "failed" && now - (newest.done_at ?? 0) < 600 ? newest : null;
+  // one change at a time: the next one starts from what the server has after the last one
+  const editLocked = !!locked || saving.length > 0;
+  const changedRules = Object.keys(s.settings?.config.rules ?? {}).length;
+  const changedApps = Object.values(s.settings?.config.apps ?? {}).filter((a) => a.ignore || Object.keys(a.rules ?? {}).length).length;
+  const send: Send = async (patch) => {
+    await api.setting(name, patch);
+    await reload();
+  };
+  const unmute = async (fingerprint: string) => {
+    await api.unmuteOne(s.name, fingerprint);
+    await reload();
+  };
+
   return (
     <div class="page">
       <a class="back" href={href.servers()}>
@@ -246,6 +630,23 @@ export function ServerPage({ name }: { name: string }) {
         <Notice kind="warn">{s.missed_signals} signal(s) were lost on the server before they could be pulled.</Notice>
       )}
 
+      {saving.length > 0 && (
+        <Notice kind="info">
+          <Spinner /> Saving to {s.name}: {saving[saving.length - 1].summary}
+          {!s.puller.running && (
+            <>
+              {" "}
+              · it waits until the puller runs: <Command text={startHint} />
+            </>
+          )}
+        </Notice>
+      )}
+      {lastFailed && (
+        <Notice kind="bad">
+          Not saved: {lastFailed.summary}. {lastFailed.error}
+        </Notice>
+      )}
+
       {missing.length > 0 && (
         <section class="card">
           <h2>What the agent can't see ({missing.length})</h2>
@@ -272,7 +673,7 @@ export function ServerPage({ name }: { name: string }) {
             </label>
           )}
         </div>
-        {s.inventory_at && <p class="muted small">As found {when(s.inventory_at)}. Select an app for its log sources.</p>}
+        {s.inventory_at && <p class="muted small">As found {when(s.inventory_at)}. Select an app for its alerts and log sources.</p>}
         {apps.length === 0 ? (
           <p class="muted">{s.inventory_at ? "No apps found." : "Not pulled yet."}</p>
         ) : (
@@ -290,13 +691,63 @@ export function ServerPage({ name }: { name: string }) {
               </thead>
               <tbody>
                 {apps.map((a) => (
-                  <AppRow key={a.id} a={a} server={s.name} />
+                  <AppRow key={a.id} a={a} s={s} locked={editLocked} send={send} />
                 ))}
               </tbody>
             </table>
           </div>
         )}
       </section>
+
+      {s.mutes.length > 0 && (
+        <section class="card">
+          <div class="card-head">
+            <h2>Muted alerts ({s.mutes.length})</h2>
+          </div>
+          <p class="muted small">Marked as noise: still recorded with the incident they came from, but they open no incident.</p>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Alert</th>
+                  <th>Muted</th>
+                  <th class="num">Since then</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {s.mutes.map((m) => (
+                  <tr key={m.fingerprint}>
+                    <td>
+                      <b>{ruleLabel(m.rule)}</b>
+                      <div class="muted small">{m.subject.kind === "host" ? "the server" : `${m.subject.kind} ${m.subject.id}`}</div>
+                    </td>
+                    <td>
+                      by {m.created_by}, <Ago ts={m.created_at} now={now} />
+                      <div class="small">
+                        from <a href={href.incident(m.incident_id)}>#{m.incident_id}</a>
+                      </div>
+                    </td>
+                    <td class="num">
+                      {m.hits}
+                      {m.last_hit_at ? (
+                        <div class="muted small">
+                          last <Ago ts={m.last_hit_at} now={now} />
+                        </div>
+                      ) : null}
+                    </td>
+                    <td class="num">
+                      <button type="button" class="btn ghost small-btn" onClick={() => unmute(m.fingerprint)}>
+                        Unmute
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       <section class="card">
         <div class="card-head">
@@ -314,6 +765,33 @@ export function ServerPage({ name }: { name: string }) {
         )}
       </section>
 
+      <details class="card rules-card">
+        <summary>
+          Alert rules
+          <span class="muted small">
+            {" · "}
+            {changedRules ? `${changedRules} changed on ${s.name}` : "the defaults"}
+            {changedApps ? `, ${changedApps} app(s) with their own` : ""}
+          </span>
+        </summary>
+        {locked && <Notice kind="warn">{locked}</Notice>}
+        {s.settings && Object.keys(s.settings.defaults).length > 0 && (
+          <ServerRules st={s.settings} locked={editLocked} send={send} />
+        )}
+        <p class="muted small">
+          {s.settings?.at && <>As {s.name} reported them {when(s.settings.at)}. </>}
+          {!locked &&
+            `Changes go to ${s.name}, which checks them again; its agent uses them within one check (10 s). To change a rule for one app only, or to stop watching an app, select the app under Apps.`}
+        </p>
+      </details>
+
+      {s.changes.length > 0 && (
+        <details class="card">
+          <summary>Changes made from here ({s.changes.length})</summary>
+          <Changes changes={s.changes} now={now} />
+        </details>
+      )}
+
       {s.capabilities.some((c) => c.available) && (
         <details class="card">
           <summary>What the agent can see</summary>
@@ -330,6 +808,8 @@ export function ServerPage({ name }: { name: string }) {
           <p class="muted small">Host key fingerprint (pinned): {s.fingerprint}</p>
         </details>
       )}
+
+      <RemoveServer name={s.name} />
     </div>
   );
 }

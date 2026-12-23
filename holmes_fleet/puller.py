@@ -2,7 +2,7 @@
 
 One SSH session per server per pull (every 30 s by default):
   1. hello: agent version, hostname, watcher state
-  2. inventory, at most every 5 minutes
+  2. inventory and the agent's settings (rules, log sources), at most every 5 minutes
   3. signals since the cursor, in pages, stored with the new cursor in one transaction
   4. evidence for signals that have it, re-synced until the "after" logs are in
 A failure records why (unreachable, key refused, host key changed, ...) and
@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
+from holmes_fleet import settings
 from holmes_fleet.client import PROTOCOL, Connection, FleetError, RpcError, ssh_argv
 from holmes_fleet.sshkeys import alias
 from holmes_fleet.store import FILE_NAME, Server, Store, clean_signal
@@ -55,6 +56,10 @@ class Puller:
         self.clock = clock
         self._connect = connect or self.ssh_connection
 
+    def connect(self, server: Server) -> Connection:
+        """A session to the server's agent (what pulls use; tests pass their own)."""
+        return self._connect(server)
+
     def ssh_connection(self, server: Server) -> Connection:
         argv = ssh_argv(server.address, self.store.key_path, self.store.known_hosts, alias(server.name))
         return Connection(argv, server.name)
@@ -74,6 +79,12 @@ class Puller:
                     inventory = conn.call("inventory")
                     if isinstance(inventory, dict):
                         self.store.update_server(name, inventory=inventory, inventory_at=now)
+                    try:
+                        state = conn.call("config.get")
+                    except RpcError as e:  # an agent that can't say: no editing from the UI, pulls still work
+                        result.notes.append(f"settings not read: {e}")
+                    else:
+                        self.store.update_server(name, config=settings.clean_state(state), config_at=now)
                 self._signals(server, conn, result)
                 self._evidence(server, conn, result)
         except FleetError as e:

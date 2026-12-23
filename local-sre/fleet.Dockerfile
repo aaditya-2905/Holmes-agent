@@ -41,6 +41,8 @@ COPY --from=builder /venv /venv
 WORKDIR /app
 COPY holmes ./holmes
 COPY holmes_fleet ./holmes_fleet
+# the agent's own config checks, so a rule change made in the UI is checked before it is sent
+COPY holmes_node ./holmes_node
 COPY --from=page /ui/dist ./ui
 # The filesystem is read-only at run time: compile now, or every start compiles everything again.
 RUN /venv/bin/python -m compileall -q -j 0 /venv /app >/dev/null
