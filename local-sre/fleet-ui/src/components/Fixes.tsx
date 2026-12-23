@@ -1,5 +1,5 @@
 import { useState } from "preact/hooks";
-import { api, type Fix, type FixInput, type FixOption, type IncidentDetail } from "../api";
+import { api, type Fix, type FixInput, type FixOption, type IncidentDetail, type Plan } from "../api";
 import { Markdown } from "./Markdown";
 import { Spinner } from "./bits";
 import { fullTime, when } from "../util";
@@ -17,7 +17,8 @@ export function fixState(fix: Fix, now: number, watch: number): { tone: "info" |
 
 const minutes = (seconds: number) => `${Math.round(seconds / 60)} min`;
 
-const fixName = (f: Fix) => (f.option ? `Option ${f.option}: ${f.title}` : f.title);
+const fixName = (f: Fix) =>
+  (f.option ? `Option ${f.option}: ${f.title}` : f.title) + (f.how === "ai" ? " (by the AI)" : "");
 
 function CopyCommands({ commands }: { commands: string[] }) {
   const [copied, setCopied] = useState(false);
@@ -70,16 +71,136 @@ function DidThis({ onSave, busy }: { onSave: (note: string) => void; busy: boole
   );
 }
 
-function OptionCard({ option, picked, fix, now, watch, busy, onDone }: {
+const PLAN_BUSY: Plan["status"][] = ["queued", "planning", "approved", "applying"];
+
+/** What the AI will do for this option, waiting for approval; then how it went. */
+function PlanBox({ plan, inc, now, busy, decide, again }: {
+  plan: Plan;
+  inc: IncidentDetail;
+  now: number;
+  busy: boolean;
+  decide: (decision: "approve" | "cancel") => void;
+  again: () => void;
+}) {
+  const waitingFor = inc.approvers.length ? inc.approvers.join(" or ") : "an approver";
+  if (plan.status === "queued" || plan.status === "planning") {
+    return (
+      <div class="plan">
+        <div class="plan-line">
+          <Spinner /> The AI is checking {inc.server} and preparing the steps…
+          <button type="button" class="link small" disabled={busy} onClick={() => decide("cancel")}>
+            Cancel
+          </button>
+        </div>
+        {plan.progress && <div class="muted small mono">now: {plan.progress}</div>}
+      </div>
+    );
+  }
+  const steps = plan.steps.length > 0 && (
+    <ol class="plan-steps">
+      {plan.steps.map((s, i) => (
+        <li key={i} class={s.error ? "tone-bad" : s.result ? "tone-ok" : ""}>
+          <b>{s.summary}</b>
+          {s.result && <div class="small">✓ {s.result}</div>}
+          {s.error && <div class="small">✗ {s.error}</div>}
+          {!s.result && !s.error && s.why && <div class="small muted">{s.why}</div>}
+        </li>
+      ))}
+    </ol>
+  );
+  if (plan.status === "ready") {
+    const left = plan.expires_at ? Math.max(1, Math.round((plan.expires_at - now) / 60)) : null;
+    return (
+      <div class="plan ready">
+        <div class="plan-title">Once approved, the AI will:</div>
+        {steps}
+        {plan.explanation && <Markdown src={plan.explanation} class="plan-note" />}
+        <div class="actions">
+          {inc.can_approve ? (
+            <button type="button" class="btn primary" disabled={busy} onClick={() => decide("approve")}>
+              Approve and run
+            </button>
+          ) : (
+            <span class="muted small">Waiting for {waitingFor} to approve.</span>
+          )}
+          <button type="button" class="btn" disabled={busy} onClick={() => decide("cancel")}>
+            Cancel
+          </button>
+          {left !== null && <span class="muted small">Approve within {left} min, or it is prepared again.</span>}
+        </div>
+      </div>
+    );
+  }
+  if (plan.status === "expired") {
+    return (
+      <div class="plan">
+        <div class="plan-line muted">
+          These steps were prepared over an hour ago, and {inc.server} may have changed.{" "}
+          <button type="button" class="link" disabled={busy} onClick={again}>
+            Prepare them again
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (plan.status === "cannot") {
+    return (
+      <div class="plan">
+        <div class="plan-title">The AI can't do this one itself: do it yourself.</div>
+        {plan.explanation && <Markdown src={plan.explanation} class="plan-note" />}
+      </div>
+    );
+  }
+  if (plan.status === "approved" || plan.status === "applying") {
+    return (
+      <div class="plan">
+        <div class="plan-line">
+          <Spinner /> Approved by {plan.decided_by}. Running{plan.progress ? `: ${plan.progress}` : "…"}
+        </div>
+        {steps}
+      </div>
+    );
+  }
+  if (plan.status === "done") {
+    return (
+      <div class="plan">
+        <div class="plan-title tone-ok">The AI did it (approved by {plan.decided_by} {when(plan.decided_at)}).</div>
+        {steps}
+      </div>
+    );
+  }
+  if (plan.status === "failed") {
+    return (
+      <div class="plan">
+        <div class="plan-title tone-bad">It didn't work: {plan.error}</div>
+        {steps}
+        <button type="button" class="link small" disabled={busy} onClick={again}>
+          Ask the AI again
+        </button>
+      </div>
+    );
+  }
+  return null; // cancelled
+}
+
+function OptionCard({ option, picked, fix, plan, inc, now, watch, busy, onDone, onPlan, decide }: {
   option: FixOption;
   picked: boolean;
   fix: Fix | undefined;
+  plan: Plan | undefined;
+  inc: IncidentDetail;
   now: number;
   watch: number;
   busy: boolean;
   onDone: (input: FixInput) => void;
+  onPlan: (option: string) => void;
+  decide: (plan: number, decision: "approve" | "cancel") => void;
 }) {
   const state = fix ? fixState(fix, now, watch) : null;
+  // one fix at a time per incident: while the AI works on any option, no other can be asked for
+  const aiBusy = inc.plans.some((p) => PLAN_BUSY.includes(p.status) || (p.status === "ready" && p.option !== option.id));
+  const shownPlan = plan && plan.status !== "cancelled" ? plan : undefined;
+  const canAsk = !fix && !aiBusy && (!shownPlan || ["failed", "cannot", "expired"].includes(shownPlan.status));
   return (
     <section class={`fix-card ${picked ? "picked" : ""}`} aria-label={`Option ${option.id}`}>
       <header class="fix-head">
@@ -91,16 +212,26 @@ function OptionCard({ option, picked, fix, now, watch, busy, onDone }: {
         </span>
       </header>
       <Markdown src={option.body} class="fix-body" />
+      {shownPlan && (
+        <PlanBox plan={shownPlan} inc={inc} now={now} busy={busy} decide={(d) => decide(shownPlan.id, d)} again={() => onPlan(option.id)} />
+      )}
       <footer class="fix-foot">
         {state && (
           <span class={`fix-state tone-${state.tone}`}>
             {fix!.status === "watching" && <Spinner />}
-            {fix!.by} did this {when(fix!.applied_at)} · {state.text}
+            {fix!.how === "ai" ? `The AI did this (approved by ${fix!.by})` : `${fix!.by} did this`} {when(fix!.applied_at)} · {state.text}
           </span>
         )}
         <span class="fix-buttons">
           <CopyCommands commands={option.commands} />
-          {!fix && <DidThis busy={busy} onSave={(note) => onDone({ option: option.id, note })} />}
+          {canAsk && shownPlan?.status !== "cannot" && (
+            <button type="button" class="btn" disabled={busy} onClick={() => onPlan(option.id)} title="The AI prepares the steps; nothing runs until it is approved">
+              {shownPlan ? "Ask the AI again" : "Let the AI do it"}
+            </button>
+          )}
+          {!fix && shownPlan?.status !== "ready" && !(shownPlan && PLAN_BUSY.includes(shownPlan.status)) && (
+            <DidThis busy={busy} onSave={(note) => onDone({ option: option.id, note })} />
+          )}
         </span>
       </footer>
     </section>
@@ -189,12 +320,14 @@ export function FixOptions({ inc, reload, now }: { inc: IncidentDetail; reload: 
   // the fixes done from this report, by option: the newest one shows on its card
   const byOption = new Map<string, Fix>();
   for (const f of inc.fixes) if (f.option && f.investigation_id === inc.report?.id) byOption.set(f.option, f);
+  const planFor = new Map<string, Plan>();
+  for (const p of inc.plans) if (p.investigation_id === inc.report?.id) planFor.set(p.option, p);
 
-  const save = async (input: FixInput) => {
+  const run = async (call: () => Promise<unknown>) => {
     setBusy(true);
     setError(null);
     try {
-      await api.fix(inc.id, input);
+      await call();
       await reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -202,6 +335,9 @@ export function FixOptions({ inc, reload, now }: { inc: IncidentDetail; reload: 
       setBusy(false);
     }
   };
+  const save = (input: FixInput) => run(() => api.fix(inc.id, input));
+  const ask = (option: string) => run(() => api.plan(inc.id, option));
+  const decide = (plan: number, decision: "approve" | "cancel") => run(() => api.decide(plan, decision));
 
   if (!options.length && !inc.fixes.length) return null;
   return (
@@ -210,11 +346,26 @@ export function FixOptions({ inc, reload, now }: { inc: IncidentDetail; reload: 
         <>
           <div class="fixes-head">
             <h2>How to fix it</h2>
-            <span class="muted small">Two ways: you choose, and do it yourself. Say which one you did, and it is watched for {minutes(watch)} to see if it holds.</span>
+            <span class="muted small">
+              Two ways: choose one, then do it yourself or let the AI do it (nothing runs until {inc.approvers.length ? inc.approvers.join(" or ") : "an approver"} approves). Either way it is watched for {minutes(watch)} to see if it holds.
+            </span>
           </div>
           {parts?.recommended && <Markdown src={parts.recommended} class="fix-pick" />}
           {options.map((o) => (
-            <OptionCard key={o.id} option={o} picked={parts?.pick === o.id} fix={byOption.get(o.id)} now={now} watch={watch} busy={busy} onDone={save} />
+            <OptionCard
+              key={o.id}
+              option={o}
+              picked={parts?.pick === o.id}
+              fix={byOption.get(o.id)}
+              plan={planFor.get(o.id)}
+              inc={inc}
+              now={now}
+              watch={watch}
+              busy={busy}
+              onDone={save}
+              onPlan={ask}
+              decide={decide}
+            />
           ))}
         </>
       )}

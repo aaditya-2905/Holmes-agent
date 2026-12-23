@@ -6,4 +6,4 @@ server and where they log, watches them, captures evidence, and answers
 read-only requests from the control plane. See local-sre/FLEET_PLAN.md.
 """
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"

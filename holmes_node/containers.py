@@ -1,7 +1,8 @@
-"""Read-only client for Docker-compatible APIs (Docker, rootless Docker, Podman).
+"""Client for Docker-compatible APIs (Docker, rootless Docker, Podman).
 
-Only GET requests are ever sent. Environment variables of containers are
-never read or returned.
+Reads only (GET), except post(), which holmes_node/actions.py uses for one thing: restarting a
+container that root allowed in /etc/holmes-node/actions.json. Environment variables of containers
+are never read or returned.
 """
 
 from __future__ import annotations
@@ -91,6 +92,21 @@ class ContainerApi:
                 f"GET {path} on {self.socket}: HTTP {resp.status} {body[:300].decode('utf-8', 'replace')}"
             )
         return body
+
+    def post(self, path: str, timeout: float = _TIMEOUT) -> None:
+        """POST ``path`` with no body (a restart); raise ApiError unless it succeeded."""
+        conn = _UnixHTTPConnection(self.socket, timeout=timeout)
+        try:
+            conn.request("POST", path, headers={"Host": "localhost", "Content-Length": "0"})
+            resp = conn.getresponse()
+            body = resp.read(64 * 1024)
+        except (OSError, http.client.HTTPException) as e:
+            raise ApiError(f"POST {path} on {self.socket}: {e}") from e
+        finally:
+            conn.close()
+        if resp.status not in (200, 204):
+            raise ApiError(f"POST {path} on {self.socket}: HTTP {resp.status} "
+                           f"{body[:300].decode('utf-8', 'replace')}")
 
     def get(self, path: str, max_bytes: int = 8 * 1024 * 1024) -> Any:
         body = self.get_raw(path, max_bytes)

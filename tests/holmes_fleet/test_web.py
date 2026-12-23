@@ -10,7 +10,7 @@ import time
 import pytest
 
 import holmes_node
-from holmes_fleet import chat, cli, fixes, incidents, investigations, users, web
+from holmes_fleet import chat, cli, fixes, incidents, investigations, plans, users, web
 from holmes_fleet.client import Address
 from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.investigations import Limits
@@ -200,7 +200,7 @@ def test_login_logout_and_cookie(ui):
     assert res.status == 200
     cookie = res.getheader("Set-Cookie")
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie and "Path=/" in cookie
-    assert c.json("GET", "/api/me") == (200, {"user": "alice"})
+    assert c.json("GET", "/api/me") == (200, {"user": "alice", "approver": False})
     # on the same kept-alive connection: a body the route doesn't need must not leak into the next request
     assert c.json("POST", "/api/logout", {})[0] == 200
     assert c.cookie is None
@@ -562,7 +562,7 @@ def test_schema_3_database_is_upgraded(tmp_path):
     assert {"requested_by", "progress"} <= columns
     assert {"config", "config_at"} <= {r["name"] for r in store.query("PRAGMA table_info(servers)")}
     assert store.query("SELECT COUNT(*) AS n FROM mutes")[0]["n"] == 0
-    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "7"
+    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "8"
     users.add(store, "alice", "correct horse")
     store.close()
 
@@ -594,3 +594,37 @@ def test_fix_options_and_saying_what_was_done(ui, fleet):
     first, second = c.json("GET", "/api/incidents/1")[1]["fixes"]
     assert first["status"] == "replaced" and (second["title"], second["option"]) == ("raised the limit", None)
     assert incidents.get(store, 1)["status"] == "resolved"
+
+
+def test_letting_the_ai_do_it_needs_an_approver(ui, fleet):
+    store, _ = fleet
+    _, c = ui
+    c.login()
+    job = investigations.next_job(store, Limits(), time.time() + 600)
+    investigations.finish(store, job, FIX_REPORT, "m")
+    assert c.json("POST", "/api/incidents/1/plan", {"option": "Z"})[0] == 400
+    assert c.json("POST", "/api/incidents/9/plan", {"option": "A"})[0] == 404
+    status, body = c.json("POST", "/api/incidents/1/plan", {"option": "A"})
+    assert status == 200
+    assert c.json("POST", "/api/incidents/1/plan", {"option": "B"})[0] == 409  # one at a time
+
+    store.update_server("web-01", config={"config": {}, "remote_changes": True, "defaults": {}, "error": None,
+                                          "actions": {"restart_containers": ["api"], "restart_units": []}})
+    plan = plans.next_plan(store)
+    plans.planned(store, plan, [plans.restart_step(store.server("web-01"), "docker:api", "frees memory")],
+                  "**What I will do:** restart api.", "m")
+    detail = c.json("GET", "/api/incidents/1")[1]
+    [shown] = detail["plans"]
+    assert (shown["id"], shown["status"], shown["option"]) == (body["plan"], "ready", "A")
+    assert shown["steps"] == [{"kind": "restart", "summary": "Restart the container api on web-01",
+                               "why": "frees memory", "result": None, "error": None}]
+    assert detail["can_approve"] is False and detail["approvers"] == []
+
+    status, refused = c.json("POST", f"/api/plans/{plan['id']}/approve", {})
+    assert status == 403 and "only approvers" in refused["error"]
+    users.set_approver(store, "alice")
+    assert c.json("GET", "/api/me")[1] == {"user": "alice", "approver": True}
+    assert c.json("POST", f"/api/plans/{plan['id']}/approve", {}) == (200, {"result": "approved"})
+    assert c.json("POST", f"/api/plans/{plan['id']}/cancel", {}) == (200, {"result": "approved"})  # too late
+    assert store.query("SELECT kind FROM changes")[0]["kind"] == "plan"
+    assert c.json("POST", "/api/plans/99/cancel", {})[0] == 404

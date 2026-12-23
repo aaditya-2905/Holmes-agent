@@ -65,8 +65,9 @@ def record(store: Store, incident_id: int, by: str, title: str, option: Optional
             "VALUES (?,?,?,?,?,?,?, 'watching', ?)",
             (incident_id, investigation_id, option, title, how, by, note, now)).lastrowid
         what = f"option {option}: {title}" if option else title
-        _event(db, incident_id, now, f"{by} fixed it with {what}. Watching for {WATCH_FOR / 60:.0f} min whether "
-                                     "it holds" + (" (the earlier fix is no longer judged)" if replaced else ""))
+        who = f"The AI carried out {what} (approved by {by})" if how == "ai" else f"{by} fixed it with {what}"
+        _event(db, incident_id, now, f"{who}. Watching for {WATCH_FOR / 60:.0f} min whether it holds"
+               + (" (the earlier fix is no longer judged)" if replaced else ""))
     assert fix_id is not None
     return fix_id
 
@@ -145,7 +146,8 @@ def delete_for(db, incident_ids: Sequence[int]) -> None:
 
 def _line(fix: Any, when) -> str:
     what = f"option {fix['option']} of the AI report: {fix['title']}" if fix["option"] else fix["title"]
-    line = f"- {when(fix['applied_at'])} {fix['by']} did {what}: {STATUS_WORDS.get(fix['status'], fix['status'])}"
+    who = f"the AI (approved by {fix['by']})" if fix["how"] == "ai" else fix["by"]
+    line = f"- {when(fix['applied_at'])} {who} did {what}: {STATUS_WORDS.get(fix['status'], fix['status'])}"
     if fix["detail"] and fix["status"] != "watching":
         line += f" ({fix['detail']})"
     if fix["note"]:

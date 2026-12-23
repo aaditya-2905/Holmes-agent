@@ -101,12 +101,14 @@ def request(store: Store, incident_id: int, now: Optional[float] = None, by: Opt
 
 
 def spent(store: Store, now: Optional[float] = None) -> Tuple[int, float]:
-    """Investigations started in the last 24 h, and what they and the chat cost."""
+    """Investigations started in the last 24 h, and what they, the chat and the fixes the AI prepared cost."""
     now = now or time.time()
     row = store.query("SELECT COUNT(*) AS n, COALESCE(SUM(cost), 0) AS cost FROM investigations "
                       "WHERE started_at >= ?", (now - 86400,))[0]
     chat = store.query("SELECT COALESCE(SUM(cost), 0) AS cost FROM chat WHERE ts >= ?", (now - 86400,))[0]
-    return row["n"], row["cost"] + chat["cost"]
+    fixing = store.query("SELECT COALESCE(SUM(cost), 0) AS cost FROM plans WHERE requested_at >= ?",
+                         (now - 86400,))[0]
+    return row["n"], row["cost"] + chat["cost"] + fixing["cost"]
 
 
 def auto_paused(store: Store, limits: Limits, now: Optional[float] = None) -> Optional[str]:

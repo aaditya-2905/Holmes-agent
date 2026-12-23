@@ -11,8 +11,14 @@ the docker group, nothing else) and offers the agent a socket of its own on whic
     GET /events?since&until&filters                   how given containers stopped (die, oom), over a past
                                                       window of at most an hour: type, time and exit code only
 
-Anything else (starting, stopping, exec, images, volumes, following events) is refused. Environment variables, which
-often hold passwords, and labels other than the Compose project and service, are removed from every answer.
+And one change, only where root allowed it:
+
+    POST /containers/ID/restart?t=N                   restart a container that /etc/holmes-node/actions.json
+                                                      (root-owned) lists, at most once per 5 minutes
+
+Without that file nothing is restarted. Anything else (starting, stopping, exec, images, volumes, following events)
+is refused. Environment variables, which often hold passwords, and labels other than the Compose project and
+service, are removed from every answer.
 
 It is one self-contained file (standard library only, Python 3.7+), installed root-owned outside the agent's
 home so the agent's user can't change what the gateway runs. systemd starts it on the first connection
@@ -51,6 +57,9 @@ MAX_EVENTS = 1024 * 1024  # one events answer, before it is cut down to type, ti
 EVENTS_WINDOW = 3600  # an events question covers at most this many seconds
 EVENTS_AHEAD = 5  # and ends at most this far in the future (Docker holds the answer open until then)
 EVENT_KINDS = ("die", "oom")
+ALLOW_FILE = "/etc/holmes-node/actions.json"  # the same file holmes_node/actions.py reads
+RESTART_COOLDOWN = 300.0
+RESTART_TIMEOUT = 60.0
 
 # The same labels the agent keeps (holmes_node.containers): the rest can carry secrets.
 LABEL_KEEP_PREFIXES = (
@@ -81,8 +90,45 @@ ROUTES: List[Tuple["re.Pattern[str]", str, Dict[str, "re.Pattern[str]"]]] = [
 ]
 REFUSED = ("holmes-docker-gateway allows only reading containers: GET /containers/json, "
            "/containers/ID/json, /containers/ID/logs (no follow) and /events (die and oom of given containers, "
-           "over a past window)")
+           "over a past window); and POST /containers/ID/restart of the containers root allowed")
 _CONTAINER_ID = re.compile("^" + _ID + "$")
+_RESTART = re.compile(r"^/containers/(" + _ID + r")/restart$")
+_STOP_SECONDS = re.compile(r"^[0-9]{1,2}$")
+
+
+def allowed_containers(path: str = ALLOW_FILE, require_root: bool = True) -> Any:
+    """"all", or the names of the containers root allows restarting; [] when nothing is (or the file is unsafe)."""
+    try:
+        if require_root:
+            for p in (path, os.path.dirname(path)):
+                st = os.stat(p)
+                if st.st_uid != 0 or st.st_mode & 0o022:
+                    log.warning("%s is not root's alone: no restarts", p)
+                    return []
+        with open(path, "rb") as f:
+            data = json.loads(f.read(65536))
+    except (OSError, ValueError):
+        return []
+    restart = data.get("restart") if isinstance(data, dict) else None
+    names = restart.get("containers", []) if isinstance(restart, dict) else []
+    if names == "all":
+        return "all"
+    return [n for n in names if isinstance(n, str) and _CONTAINER_ID.match(n)] if isinstance(names, list) else []
+
+
+def restart_target(target: str) -> Tuple[str, str]:
+    """(container id, upstream path) of a restart request, or Refused."""
+    if len(target) > 2048:
+        raise Refused(414, "request target too long")
+    parts = urlsplit(target)
+    found = _RESTART.match(_API_VERSION.sub("", parts.path, count=1))
+    if found is None:
+        raise Refused(403, REFUSED)
+    args = parse_qsl(parts.query, keep_blank_values=True)
+    if any(k != "t" or not _STOP_SECONDS.match(v) for k, v in args):
+        raise Refused(403, f"{REFUSED}; a restart takes only t (seconds to stop, 0-99)")
+    stop = dict(args).get("t", "10")
+    return found.group(1), f"/containers/{found.group(1)}/restart?t={stop}"
 
 
 class Refused(Exception):
@@ -301,18 +347,81 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException) as e:  # the answer has begun: closing is all that's left
             log.warning("logs cut short after %d bytes: %s", sent, e)
 
+    def do_POST(self) -> None:
+        if not self.server.slots.acquire(blocking=False):
+            self._send(503, json.dumps({"message": "holmes-docker-gateway is busy, try again"}).encode())
+            return
+        try:
+            self._restart()
+        finally:
+            self.server.slots.release()
+
+    def _upstream(self, method: str, path: str, timeout: float = UPSTREAM_TIMEOUT) -> Tuple[int, bytes]:
+        conn = _UnixConnection(self.server.upstream)
+        conn.timeout = timeout
+        try:
+            conn.request(method, path, headers={"Host": "docker", "Content-Length": "0"} if method == "POST"
+                         else {"Host": "docker"})
+            resp = conn.getresponse()
+            return resp.status, resp.read(MAX_JSON)
+        finally:
+            conn.close()
+
+    def _restart(self) -> None:
+        if self.headers.get("Content-Length", "0") not in ("", "0") or self.headers.get("Transfer-Encoding"):
+            self._refuse(400, "a restart has no body")
+            return
+        try:
+            cid, path = restart_target(self.path)
+        except Refused as e:
+            self._refuse(e.status, str(e))
+            return
+        allowed = self.server.allowed()
+        try:
+            status, body = self._upstream("GET", f"/containers/{cid}/json")
+            if status != 200:
+                self._send(status, body[:MAX_ERROR])
+                return
+            info = json.loads(body)
+            name = str(info.get("Name") or "").lstrip("/")
+            full_id = str(info.get("Id") or "")
+            if allowed != "all" and name not in allowed:
+                self._refuse(403, f"restarting {name or cid} is not allowed ({ALLOW_FILE} does not list it)")
+                return
+            now = time.monotonic()
+            with self.server.lock:
+                last = self.server.restarted.get(full_id)
+                if last is not None and now - last < RESTART_COOLDOWN:
+                    self._refuse(429, f"{name} was restarted {now - last:.0f} s ago; once per "
+                                      f"{RESTART_COOLDOWN / 60:.0f} min")
+                    return
+                self.server.restarted[full_id] = now
+            log.warning("restarting %s (%s) for the agent", name, full_id[:12])
+            status, body = self._upstream("POST", path, timeout=RESTART_TIMEOUT)
+            self._send(status, body[:MAX_ERROR] if status >= 300 else b"")
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            log.warning("restart of %s failed: %s", cid, e)
+            try:
+                self._send(502, json.dumps({"message": f"restart {cid} on {self.server.upstream}: {e}"}).encode())
+            except OSError:
+                pass
+
     def _not_allowed(self) -> None:
         self._refuse(405, REFUSED)
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _not_allowed
+    do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _not_allowed
 
 
 class Gateway(ThreadingMixIn, UnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, listen: Any, upstream: str) -> None:
-        """listen: a path to create, or a socket systemd already opened."""
+    def __init__(self, listen: Any, upstream: str, allowed: Any = allowed_containers) -> None:
+        """listen: a path to create, or a socket systemd already opened. allowed: what may be restarted, read
+        again for each restart (so a change to the file needs no restart of the gateway)."""
         self.upstream = upstream
+        self.allowed = allowed
+        self.restarted: Dict[str, float] = {}
+        self.lock = threading.Lock()
         self.slots = threading.BoundedSemaphore(MAX_CONCURRENT)
         if isinstance(listen, socket.socket):
             UnixStreamServer.__init__(self, "", Handler, bind_and_activate=False)
@@ -351,7 +460,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         log.error("not started by systemd and no --listen PATH given")
         return 2
     server = Gateway(listen, upstream)
-    log.info("read-only access to %s for the agent (only container listing, state and logs)", upstream)
+    allowed = allowed_containers()
+    log.info("read-only access to %s for the agent (container listing, state and logs); restarts: %s", upstream,
+             "every container" if allowed == "all" else ", ".join(allowed) or "none")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

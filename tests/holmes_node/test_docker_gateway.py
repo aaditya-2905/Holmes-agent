@@ -77,6 +77,10 @@ def _upstream_handler(seen):
 
         def _reply(self):
             seen.append((self.command, self.path))
+            if self.command == "POST" and self.path == f"/containers/{CID}/restart?t=10":
+                self.send_response(204)
+                self.end_headers()
+                return
             body, ctype = UPSTREAM.get(self.path, (None, None))
             if self.command != "GET" or body is None:
                 self.send_response(404)

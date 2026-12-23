@@ -33,7 +33,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from holmes_fleet import fixes
+from holmes_fleet import fixes, plans
 from holmes_fleet.store import Server, Store
 
 CORRELATION_WINDOW = 600.0
@@ -471,6 +471,7 @@ def delete(store: Store, incident_ids: Sequence[int]) -> int:
             db.execute("DELETE FROM chat WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM mutes WHERE incident_id=?", (incident_id,))  # its alerts open incidents again
             fixes.delete_for(db, [incident_id])
+            plans.delete_for(db, [incident_id])
             db.execute("DELETE FROM incidents WHERE id=?", (incident_id,))
         for sig in signals:
             try:

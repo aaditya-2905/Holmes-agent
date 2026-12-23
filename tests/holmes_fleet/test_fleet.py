@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from holmes_fleet import cli
+from holmes_fleet import cli, users
 from holmes_fleet.client import Address, Connection, FleetError, explain, ssh_argv
 from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.puller import Puller
@@ -391,3 +391,18 @@ def test_remove_needs_confirmation(tmp_path, monkeypatch, capsys):
     assert cli.main(["--home", store.home, "remove", "web-01"]) == 1
     assert cli.main(["--home", store.home, "remove", "web-01", "--yes", "--delete-data"]) == 0
     assert Store(store.home).servers() == []
+
+
+def test_user_approver(tmp_path, capsys):
+    store = Store(str(tmp_path / "home"))
+    users.add(store, "alice", "a long enough password")
+    args = lambda action, off=False: type("A", (), {"action": action, "name": "alice", "off": off})()  # noqa: E731
+    assert not users.is_approver(store, "alice")
+    assert cli.cmd_user(store, args("approver")) == 0
+    assert users.is_approver(store, "alice") and users.approvers(store) == ["alice"]
+    cli.cmd_user(store, args("list"))
+    assert "APPROVES AI FIXES" in capsys.readouterr().out
+    assert cli.cmd_user(store, args("approver", off=True)) == 0
+    assert not users.is_approver(store, "alice")
+    with pytest.raises(StoreError):
+        cli.cmd_user(store, type("A", (), {"action": "approver", "name": "bob", "off": False})())

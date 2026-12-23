@@ -9,7 +9,9 @@ line in each direction:
 
 The control plane is not trusted. It names apps, log sources, evidence files
 and tools by id; it never sends a path to read or a command to run. Everything
-that leaves is masked, and every call is written to <state>/audit.log.
+that leaves is masked, and every call is written to <state>/audit.log. The one
+thing it can change is restarting an app that root listed in
+/etc/holmes-node/actions.json (``action.run``, see actions.py).
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from holmes_node import __version__
+from holmes_node.actions import ActionError, Restarter
 from holmes_node.config import (
     DEFAULT_RULES,
     Config,
@@ -107,8 +110,10 @@ class Session(Context):
         discovery: Optional[Discovery] = None,
         clock: Callable[[], float] = time.time,
         peer: Optional[str] = None,
+        restarter: Optional[Restarter] = None,
     ) -> None:
         self.state_dir = state_dir
+        self.restarter = restarter or Restarter(state_dir, clock=clock)
         self.config_path = config_path or default_path()
         self.discovery = discovery or Discovery()
         self.clock = clock
@@ -126,6 +131,7 @@ class Session(Context):
             "tool.run": self.tool_run,
             "config.get": self.config_get,
             "config.set": self.config_set,
+            "action.run": self.action_run,
         }
 
     # ------------------------------------------------------------ helpers
@@ -290,7 +296,20 @@ class Session(Context):
         except ConfigError as e:
             raw, error = {}, str(e)
         return {"path": self.config_path, "config": raw, "remote_changes": raw.get("remote_changes", True) is not False,
-                "error": error, "defaults": DEFAULT_RULES}
+                "error": error, "defaults": DEFAULT_RULES, "actions": self.restarter.allowed().to_dict()}
+
+    def action_run(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Restart one app, if this server's root-owned allow file lists it (see actions.py)."""
+        if set(params) - {"action", "app"} or params.get("action") != "restart":
+            raise RpcError(INVALID_PARAMS, 'the only action is {"action": "restart", "app": ID}')
+        self._inventory = None  # the app as it is now, not as it was 15 s ago
+        app = self.app(_str_param(params, "app"))
+        try:
+            return self.restarter.restart(app)
+        except ActionError as e:
+            raise RpcError(REFUSED, str(e)) from e
+        finally:
+            self._inventory = None
 
     def config_set(self, params: Dict[str, Any]) -> Dict[str, Any]:
         new = params.get("config")

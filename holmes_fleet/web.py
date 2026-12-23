@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from holmes_fleet import __version__, changes, chat, fixes, incidents, investigations, users
+from holmes_fleet import __version__, changes, chat, fixes, incidents, investigations, plans, users
 from holmes_fleet.incidents import ACTIVE
 from holmes_fleet.settings import ChangeError
 from holmes_fleet.store import NAME, SIGNAL_ID, Server, Store, StoreError
@@ -276,6 +276,8 @@ def incident_detail(store: Store, incident_id: int) -> Dict[str, Any]:
         out["report"]["parts"] = investigations.split_report(report["report"] or "")
     out["fixes"] = [fixes.fix_json(f) for f in fixes.of_incident(store, incident_id)]
     out["fix_watch_seconds"] = fixes.WATCH_FOR
+    out["plans"] = [plans.plan_json(p) for p in plans.of_incident(store, incident_id)]
+    out["approvers"] = users.approvers(store)
     out["chat"] = [{k: m[k] for k in ("id", "role", "author", "text", "ts", "status", "progress", "error", "cost")}
                    for m in chat.conversation(store, incident_id)]
     out["mutes"] = [mute_json(m) for m in incidents.mutes(store, incident_id=incident_id)]
@@ -519,6 +521,8 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
     ("POST", re.compile(r"^/api/incidents/(\d+)/(acknowledge|resolve|investigate|delete|noise|unmute)$"), "action"),
     ("POST", re.compile(r"^/api/incidents/(\d+)/chat$"), "ask"),
     ("POST", re.compile(r"^/api/incidents/(\d+)/fix$"), "fix"),
+    ("POST", re.compile(r"^/api/incidents/(\d+)/plan$"), "plan"),
+    ("POST", re.compile(r"^/api/plans/(\d+)/(approve|cancel)$"), "plan_decision"),
     ("GET", re.compile(r"^/api/incidents/(\d+)/evidence/([^/]+)/([^/]+)$"), "evidence"),
     ("GET", re.compile(r"^/api/servers$"), "servers"),
     ("POST", re.compile(r"^/api/servers/add$"), "add_server"),
@@ -680,13 +684,15 @@ class Handler(BaseHTTPRequestHandler):
         args = tuple(unquote(a) for a in match.groups())  # the page encodes names (encodeURIComponent)
         query = {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query).items()}
         if name == "me":
-            self._json(200, {"user": user})
+            self._json(200, {"user": user, "approver": users.is_approver(store, user)})
         elif name == "overview":
             self._json(200, overview(store, user))
         elif name == "incidents":
             self._json(200, list_incidents(store, query))
         elif name == "incident":
-            self._json(200, incident_detail(store, int(args[0])))
+            detail = incident_detail(store, int(args[0]))
+            detail["can_approve"] = users.is_approver(store, user)
+            self._json(200, detail)
         elif name == "evidence":
             self._json(200, evidence(store, int(args[0]), args[1], args[2]))
         elif name == "servers":
@@ -700,6 +706,17 @@ class Handler(BaseHTTPRequestHandler):
         elif name == "fix":
             self._fix(user, int(args[0]), self._body())
             self._json(200, {"result": "recorded"})
+        elif name == "plan":
+            if incidents.get(store, int(args[0])) is None:
+                raise HttpError(404, f"there is no incident #{args[0]} (it may have been deleted)")
+            try:
+                plan_id = plans.request(store, int(args[0]), str(self._body().get("option") or ""), user)
+            except plans.PlanError as e:
+                raise HttpError(409 if "already" in str(e) else 400, str(e)) from None
+            log.info("%s asked the AI to carry out a fix for #%s (plan #%d)", user, args[0], plan_id)
+            self._json(200, {"plan": plan_id})
+        elif name == "plan_decision":
+            self._plan_decision(user, int(args[0]), args[1])
         elif name == "change":
             change = changes.get(store, int(args[0]))
             if change is None:
@@ -789,6 +806,21 @@ class Handler(BaseHTTPRequestHandler):
             store.remove_server(server, delete_data=False)
             log.info("%s removed the server %s (its incidents and evidence are kept)", user, server)
             self._json(200, {"result": "removed"})
+
+    def _plan_decision(self, user: str, plan_id: int, decision: str) -> None:
+        store = self.server.store
+        if decision == "cancel":
+            result = plans.cancel(store, plan_id, user)
+            if result == "missing":
+                raise HttpError(404, "no such plan")
+            self._json(200, {"result": result})
+            return
+        try:
+            steps = plans.approve(store, plan_id, user)
+        except plans.PlanError as e:
+            raise HttpError(403 if "only approvers" in str(e) else 409, str(e)) from None
+        log.warning("%s approved plan #%d: %s", user, plan_id, "; ".join(s["summary"] for s in steps))
+        self._json(200, {"result": "approved"})
 
     def _fix(self, user: str, incident_id: int, body: Dict[str, Any]) -> None:
         """An engineer says what they did: one of the AI report's options, or something else."""

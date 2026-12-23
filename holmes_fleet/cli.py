@@ -672,8 +672,9 @@ def cmd_user(store: Store, args: argparse.Namespace, out=None) -> int:
         if not rows:
             out.write(f"No users yet. Add one:  {C()} user add NAME\n")
             return 0
-        _table([["USER", "ADDED", "LAST LOGIN", "LOGGED IN"]] + [
-            [r["name"], _ago(r["created_at"]), _ago(r["last_login_at"]), "yes" if r["sessions"] else "no"]
+        _table([["USER", "ADDED", "LAST LOGIN", "LOGGED IN", "APPROVES AI FIXES"]] + [
+            [r["name"], _ago(r["created_at"]), _ago(r["last_login_at"]), "yes" if r["sessions"] else "no",
+             "yes" if r["approver"] else "no"]
             for r in rows], out)
         return 0
     if not args.name:
@@ -696,6 +697,10 @@ def cmd_user(store: Store, args: argparse.Namespace, out=None) -> int:
     elif args.action == "remove":
         users.remove(store, name)
         out.write(f"Removed {name}; their sessions were logged out.\n")
+    elif args.action == "approver":
+        users.set_approver(store, name, not args.off)
+        out.write(f"{name} can now approve the AI's fixes (restarts and alert settings on a server).\n" if not args.off
+                  else f"{name} can no longer approve the AI's fixes.\n")
     return 0
 
 
@@ -788,9 +793,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ui = sub.add_parser("ui", help="the web UI")
     ui.add_argument("--listen", default="127.0.0.1:8090", help="HOST:PORT (default 127.0.0.1:8090)")
-    user = sub.add_parser("user", help="UI logins: user add NAME, user password NAME, user remove NAME, user list")
-    user.add_argument("action", choices=("add", "password", "remove", "list"))
+    user = sub.add_parser("user", help="UI logins: user add NAME, user password NAME, user remove NAME, user list, "
+                                       "user approver NAME [--off] (may approve the AI's fixes)")
+    user.add_argument("action", choices=("add", "password", "remove", "list", "approver"))
     user.add_argument("name", nargs="?")
+    user.add_argument("--off", action="store_true", help="with approver: no longer an approver")
 
     call = sub.add_parser("call", help=argparse.SUPPRESS)  # for debugging: holmes-fleet call web-01 tool.run '{"tool":"disk"}'
     call.add_argument("name")

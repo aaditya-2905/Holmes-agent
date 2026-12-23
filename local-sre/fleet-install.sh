@@ -15,6 +15,12 @@
 #   --from ADDRS    accept the control plane's key only from these addresses (e.g. 203.0.113.7)
 #   --no-groups     don't add the agent's user to systemd-journal and adm
 #   --no-docker-gateway   don't set up the read-only Docker gateway (see below)
+#   --allow-restarts WHAT  let the AI restart these apps when you approve a fix in the UI (nothing else
+#                   changes on the server). WHAT is a comma list: containers (every container), container
+#                   names (lawflow-queue-1), systemd services (nginx.service). Written with sudo to
+#                   /etc/holmes-node/actions.json, which the agent's user can't change; services also get a
+#                   polkit rule that lets that user restart just them (needs polkit 0.106+). Replaces the list
+#   --no-restarts   nothing may be restarted any more (without either option, the current list is kept)
 #
 # What it does:
 #   1. copies holmes_node to the server and runs its install.sh as that user (never as root)
@@ -33,7 +39,7 @@ say() { printf '%s\n' "$*"; }
 fail() { printf 'fleet install: %s\n' "$*" >&2; exit 1; }
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 
-NAME=""; LOGIN=""; TARGET="holmes"; ADDRESS=""; FROM=""; GROUPS_TOO=1; DOCKER_GW=1
+NAME=""; LOGIN=""; TARGET="holmes"; ADDRESS=""; FROM=""; GROUPS_TOO=1; DOCKER_GW=1; RESTARTS=""; NO_RESTARTS=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --user) TARGET="${2:?--user needs a value}"; shift 2 ;;
@@ -41,6 +47,8 @@ while [ $# -gt 0 ]; do
         --from) FROM="${2:?--from needs a value}"; shift 2 ;;
         --no-groups) GROUPS_TOO=""; shift ;;
         --no-docker-gateway) DOCKER_GW=""; shift ;;
+        --allow-restarts) RESTARTS="${2:?--allow-restarts needs a value, e.g. containers or nginx.service}"; shift 2 ;;
+        --no-restarts) NO_RESTARTS=1; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) fail "unknown option $1 (see ./fleet install --help)" ;;
         *)
@@ -58,6 +66,14 @@ printf '%s' "$NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' \
 printf '%s' "$TARGET" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$' || fail "--user: not a valid user name: $TARGET"
 [ -z "$FROM" ] || printf '%s' "$FROM" | grep -Eq '^[0-9A-Fa-f.:/,*!?-]+$' \
     || fail "--from: addresses or patterns like 203.0.113.7,10.0.0.0/8"
+[ -z "$RESTARTS" ] || [ -z "$NO_RESTARTS" ] || fail "--allow-restarts or --no-restarts, not both"
+if [ -n "$RESTARTS" ]; then
+    for t in $(printf '%s' "$RESTARTS" | tr ',' ' '); do
+        printf '%s' "$t" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9@._:-]{0,199}$' \
+            || fail "--allow-restarts: not a container or service name: $t"
+    done
+    printf '%s' "$RESTARTS" | grep -Eq '^[A-Za-z0-9@._:,-]+$' || fail "--allow-restarts: names separated by commas"
+fi
 
 # LOGIN: user@host, user@host:port, or an alias from ~/.ssh/config
 DEST="$LOGIN"; PORT=""
@@ -99,8 +115,8 @@ ssh $SSH_OPTS -o ControlMaster=yes -o ControlPersist=300 -fN "$DEST" || fail "co
 mkdir "$CM/pkg" "$CM/pkg/holmes_node"
 cp holmes_node/*.py holmes_node/install.sh "$CM/pkg/holmes_node/"   # the agent only: no caches, no tests
 {
-    printf "TARGET='%s'; KEY='%s'; FROM='%s'; GROUPS_TOO='%s'; DOCKER_GW='%s'\n" \
-        "$TARGET" "$KEY" "$FROM" "$GROUPS_TOO" "$DOCKER_GW"
+    printf "TARGET='%s'; KEY='%s'; FROM='%s'; GROUPS_TOO='%s'; DOCKER_GW='%s'; RESTARTS='%s'; NO_RESTARTS='%s'\n" \
+        "$TARGET" "$KEY" "$FROM" "$GROUPS_TOO" "$DOCKER_GW" "$RESTARTS" "$NO_RESTARTS"
     cat <<'EOS'
 set -eu
 D=$(cd "$(dirname "$0")" && pwd)
@@ -152,7 +168,7 @@ WantedBy=sockets.target
 UNIT
     sudo tee /etc/systemd/system/holmes-docker-gateway.service >/dev/null <<UNIT
 [Unit]
-Description=Read-only Docker access for holmes-node: lists containers, reads their state and logs
+Description=Docker access for holmes-node: reads containers; restarts only what /etc/holmes-node/actions.json allows
 Requires=holmes-docker-gateway.socket
 After=docker.service podman.service
 
@@ -196,10 +212,65 @@ UNIT
         say "Took $TARGET out of the group $SG, which is as powerful as root: the gateway gives it what it needs."
     fi
 }
+# What the AI may restart when an engineer approves (holmes_node/actions.py): root's file, the agent can't change it
+restarts() {
+    RULE=/etc/polkit-1/rules.d/50-holmes-node.rules
+    if [ -n "$NO_RESTARTS" ]; then
+        sudo rm -f /etc/holmes-node/actions.json "$RULE"
+        say "Restarts: nothing may be restarted on this server any more."
+        return 0
+    fi
+    [ -n "$RESTARTS" ] || return 0
+    C=""; U=""; ALL=""; H=""
+    for t in $(printf '%s' "$RESTARTS" | tr ',' ' '); do
+        case "$t" in
+            containers) ALL=1; H="$H${H:+, }every container" ;;
+            *.service) U="$U${U:+, }\"$t\""; H="$H${H:+, }$t" ;;
+            *) C="$C${C:+, }\"$t\""; H="$H${H:+, }$t" ;;
+        esac
+    done
+    if [ -n "$ALL" ]; then CJ='"all"'; else CJ="[$C]"; fi
+    sudo install -d -m 0755 -o root -g root /etc/holmes-node
+    printf '{"restart": {"containers": %s, "units": [%s]}}\n' "$CJ" "$U" \
+        | sudo tee /etc/holmes-node/actions.json.new >/dev/null
+    sudo chown root:root /etc/holmes-node/actions.json.new
+    sudo chmod 0644 /etc/holmes-node/actions.json.new
+    sudo mv -f /etc/holmes-node/actions.json.new /etc/holmes-node/actions.json
+    say "Restarts: when you approve a fix, the AI may restart: $H."
+    if [ -z "$U" ]; then
+        sudo rm -f "$RULE"
+        return 0
+    fi
+    V=$(pkaction --version 2>/dev/null | awk '{print $NF}')
+    case "$V" in
+        0.*) N=${V#0.}; N=${N%%.*} ;;
+        "") N=0 ;;
+        *) N=${V%%.*} ;;
+    esac
+    if [ "${N:-0}" -lt 106 ] 2>/dev/null || [ ! -d /etc/polkit-1/rules.d ]; then
+        say "Restarts: polkit ${V:-is missing} here, and rules for single services need 0.106 or later: services can't be restarted (containers can)."
+        return 0
+    fi
+    sudo tee "$RULE" >/dev/null <<RULE
+// Written by ./fleet install --allow-restarts: holmes-node ($TARGET) may restart these services, nothing else.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "$TARGET") {
+        var units = [$U];
+        if (action.lookup("verb") == "restart" && units.indexOf(action.lookup("unit")) >= 0) {
+            return polkit.Result.YES;
+        }
+    }
+});
+RULE
+    sudo chmod 0644 "$RULE"
+}
 if [ "$(id -un)" = "$TARGET" ]; then
     sh "$D/holmes_node/install.sh" "$@"
     if [ -n "$(docker_socket)" ] && [ -n "$DOCKER_GW" ]; then
         say "Containers: the read-only Docker gateway needs sudo; install with a login that has it to add the gateway."
+    fi
+    if [ -n "$RESTARTS$NO_RESTARTS" ]; then
+        say "Restarts: allowing them needs sudo (root's file); install with a login that has it."
     fi
 else
     command -v sudo >/dev/null 2>&1 || { say "The agent runs as $TARGET, not you: that needs sudo here (or log in as $TARGET)."; exit 1; }
@@ -222,6 +293,7 @@ else
         [ -z "$changed" ] || say "Added $TARGET to:$changed (read-only: the journal and /var/log)."
     fi
     [ -z "$DOCKER_GW" ] || docker_gateway
+    restarts
     sudo loginctl enable-linger "$TARGET" 2>/dev/null || true
     if [ -n "$changed" ]; then  # services get their groups from the user's service manager: restart it
         sudo systemctl try-restart "user@$(id -u "$TARGET").service" 2>/dev/null || true

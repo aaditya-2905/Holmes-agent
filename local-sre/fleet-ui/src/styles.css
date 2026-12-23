@@ -2531,3 +2531,46 @@ a.row-title:hover {
 .fix-other {
   margin-top: 2px;
 }
+.plan {
+  margin: 4px 14px 2px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 13.5px;
+}
+.plan.ready {
+  border-color: var(--info-line);
+  background: var(--info-bg);
+}
+.plan-title {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.plan-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.plan-steps {
+  margin: 4px 0 8px;
+  padding-left: 20px;
+}
+.plan-steps li {
+  margin: 3px 0;
+}
+.plan-steps li.tone-ok b,
+.plan-steps li.tone-bad b {
+  color: var(--text);
+}
+.plan-note {
+  font-size: 13px;
+  margin: 6px 0;
+}
+.plan-note p {
+  margin: 3px 0;
+}
+.plan .actions {
+  margin-top: 8px;
+}

@@ -247,7 +247,8 @@ export function IncidentPage({ id }: { id: number }) {
     (d) =>
       d && (d.investigation === "running" || d.investigation === "queued" ||
         (d.investigation === "wanted" && d.status !== "resolved") ||
-        d.chat.some((m) => m.status === "waiting" || m.status === "answering"))
+        d.chat.some((m) => m.status === "waiting" || m.status === "answering") ||
+        d.plans.some((p) => ["queued", "planning", "approved", "applying"].includes(p.status)))
         ? 2500
         : 10000,
     [id],
