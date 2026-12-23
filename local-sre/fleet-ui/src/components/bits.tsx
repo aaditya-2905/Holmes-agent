@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { IncidentSummary, Severity } from "../api";
 import { ago, fullTime, href, statusLabel } from "../util";
 
@@ -9,13 +9,21 @@ const SEVERITY_ICON: Record<Severity, string> = { critical: "▲", high: "▲", 
 export function SeverityBadge({ severity }: { severity: Severity }) {
   return (
     <span class={`badge sev sev-${severity}`}>
-      <span aria-hidden="true">{SEVERITY_ICON[severity]}</span> {severity}
+      <span aria-hidden="true" class="sev-icon">{SEVERITY_ICON[severity]}</span>
+      {severity}
     </span>
   );
 }
 
 export function StatusBadge({ inc }: { inc: Pick<IncidentSummary, "status" | "investigation" | "resolved_by"> }) {
-  return <span class={`badge st st-${inc.status}`}>{statusLabel(inc)}</span>;
+  return <span class={`badge st st-${inc.status} ${inc.investigation === "failed" && inc.status === "open" ? "st-failed" : ""}`}>{statusLabel(inc)}</span>;
+}
+
+export type Tone = "ok" | "warn" | "bad" | "idle" | "info";
+
+/** A small status dot, always next to a word. */
+export function Dot({ tone }: { tone: Tone }) {
+  return <span class={`dot tone-${tone}`} aria-hidden="true" />;
 }
 
 export function Ago({ ts, now }: { ts: number | null | undefined; now?: number }) {
@@ -45,45 +53,210 @@ export function Command({ text }: { text: string }) {
   return (
     <span class="cmd">
       <code>{text}</code>
-      <button type="button" class="link" onClick={copy} title="Copy">
-        {copied ? "copied" : "copy"}
+      <button type="button" class="cmd-copy" onClick={copy} title="Copy">
+        {copied ? "Copied" : "Copy"}
       </button>
     </span>
+  );
+}
+
+/** The top of every page: where you are, what it is, its state, and what you can do. */
+export function PageHeader({ crumbs, title, badges, sub, actions }: {
+  crumbs?: [string, string?][];
+  title: ComponentChildren;
+  badges?: ComponentChildren;
+  sub?: ComponentChildren;
+  actions?: ComponentChildren;
+}) {
+  return (
+    <header class="page-head">
+      {crumbs && crumbs.length > 0 && (
+        <nav class="crumbs" aria-label="Breadcrumb">
+          {crumbs.map(([label, link], i) => (
+            <span key={i}>
+              {i > 0 && <span class="crumb-sep">/</span>}
+              {link ? <a href={link}>{label}</a> : <span>{label}</span>}
+            </span>
+          ))}
+        </nav>
+      )}
+      <div class="page-head-row">
+        <div class="page-head-text">
+          <h1>{title}</h1>
+          {badges && <div class="page-badges">{badges}</div>}
+          {sub && <div class="page-sub">{sub}</div>}
+        </div>
+        {actions && <div class="page-actions">{actions}</div>}
+      </div>
+    </header>
+  );
+}
+
+export interface TabDef<T extends string> {
+  id: T;
+  label: string;
+  count?: number | null;
+  alert?: boolean;
+}
+
+export function Tabs<T extends string>({ tabs, value, onChange }: { tabs: TabDef<T>[]; value: T; onChange: (t: T) => void }) {
+  return (
+    <div class="tabs" role="tablist">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          type="button"
+          role="tab"
+          aria-selected={value === t.id}
+          class={`tab ${value === t.id ? "on" : ""}`}
+          onClick={() => onChange(t.id)}
+        >
+          {t.label}
+          {t.count != null && <span class="tab-count">{t.count}</span>}
+          {t.alert && <span class="dot tone-warn" aria-label="needs attention" />}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** A "More" button with a small menu of actions. */
+export function Menu({ label = "More", children }: { label?: string; children: ComponentChildren }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: Event) => {
+      if (box.current && !box.current.contains(e.target as Node)) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  return (
+    <div class="menu" ref={box}>
+      <button type="button" class="btn" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {label} <span class="chev" aria-hidden="true">▾</span>
+      </button>
+      {open && (
+        <div class="menu-pop" role="menu" onClick={() => setOpen(false)}>
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function MenuItem({ onClick, danger, children, hint }: { onClick: () => void; danger?: boolean; children: ComponentChildren; hint?: string }) {
+  return (
+    <button type="button" role="menuitem" class={`menu-item ${danger ? "danger" : ""}`} onClick={onClick}>
+      <span>{children}</span>
+      {hint && <span class="menu-hint">{hint}</span>}
+    </button>
+  );
+}
+
+/** One figure in a row of figures. */
+export function Stat({ label, value, note, tone }: { label: string; value: ComponentChildren; note?: ComponentChildren; tone?: Tone }) {
+  return (
+    <div class="stat">
+      <div class="stat-label">
+        {tone && <Dot tone={tone} />}
+        {label}
+      </div>
+      <div class="stat-value">{value}</div>
+      {note && <div class="stat-note">{note}</div>}
+    </div>
+  );
+}
+
+/** Label and value pairs, as in a details panel. */
+export function Facts({ items }: { items: [string, ComponentChildren][] }) {
+  return (
+    <dl class="facts-list">
+      {items.filter(([, v]) => v != null && v !== false && v !== "").map(([k, v]) => (
+        <div class="fact" key={k}>
+          <dt>{k}</dt>
+          <dd>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function Card({ title, actions, children, flush, class: cls }: {
+  title?: ComponentChildren;
+  actions?: ComponentChildren;
+  children: ComponentChildren;
+  flush?: boolean;
+  class?: string;
+}) {
+  return (
+    <section class={`card ${flush ? "flush" : ""} ${cls ?? ""}`}>
+      {(title || actions) && (
+        <div class="card-head">
+          {title && <h2>{title}</h2>}
+          {actions && <div class="card-actions">{actions}</div>}
+        </div>
+      )}
+      {children}
+    </section>
+  );
+}
+
+/** The incident's title without the server's name in front (it has its own column or field). */
+export function shortTitle(inc: Pick<IncidentSummary, "title" | "server">): string {
+  const prefix = `${inc.server}: `;
+  return inc.title.startsWith(prefix) ? inc.title.slice(prefix.length) : inc.title;
+}
+
+export function IncidentListHead({ showServer = true }: { showServer?: boolean }) {
+  return (
+    <div class={`inc-row inc-head ${showServer ? "" : "no-server"}`} aria-hidden="true">
+      <span>Severity</span>
+      <span>Incident</span>
+      {showServer && <span>Server</span>}
+      <span>Status</span>
+      <span class="inc-when">Opened</span>
+    </div>
   );
 }
 
 export function IncidentRow({ inc, now, showServer = true }: { inc: IncidentSummary; now: number; showServer?: boolean }) {
   const apps = inc.subjects.filter((s) => s.kind === "app").map((s) => s.name);
   return (
-    <a class={`inc-row sev-edge-${inc.severity} ${inc.status === "resolved" ? "is-resolved" : ""}`} href={href.incident(inc.id)}>
-      <div class="inc-main">
-        <div class="inc-title">
-          <span class="inc-id">#{inc.id}</span> {inc.title}
-        </div>
-        {inc.summary && <div class="inc-summary">AI: {inc.summary}</div>}
-        <div class="inc-meta">
-          {showServer && <span>{inc.server}</span>}
-          {apps.length > 0 && <span>{apps.slice(0, 3).join(", ")}{apps.length > 3 ? ` +${apps.length - 3}` : ""}</span>}
-          <span>
-            opened <Ago ts={inc.opened_at} now={now} />
-          </span>
-          {inc.status === "resolved" && inc.resolved_at ? (
-            <span>
-              resolved <Ago ts={inc.resolved_at} now={now} />
-            </span>
-          ) : (
-            <span>
-              last signal <Ago ts={inc.last_signal_at} now={now} />
-            </span>
-          )}
-          <span>{inc.signal_count} signal{inc.signal_count === 1 ? "" : "s"}</span>
-          {inc.reopen_count > 0 && <span>reopened {inc.reopen_count}×</span>}
-        </div>
-      </div>
-      <div class="inc-side">
+    <a class={`inc-row ${showServer ? "" : "no-server"} ${inc.status === "resolved" ? "is-resolved" : ""}`} href={href.incident(inc.id)}>
+      <span class="inc-sev">
         <SeverityBadge severity={inc.severity} />
+      </span>
+      <span class="inc-main">
+        <span class="inc-title">
+          <span class="inc-id">#{inc.id}</span>
+          {shortTitle(inc)}
+        </span>
+        {inc.summary ? (
+          <span class="inc-summary" title={inc.summary}>
+            {inc.summary}
+          </span>
+        ) : (
+          <span class="inc-summary is-meta">
+            {apps.length > 0 && `${apps.slice(0, 3).join(", ")}${apps.length > 3 ? ` +${apps.length - 3}` : ""} · `}
+            {inc.signal_count} signal{inc.signal_count === 1 ? "" : "s"}
+            {inc.reopen_count > 0 ? ` · reopened ${inc.reopen_count}×` : ""}
+          </span>
+        )}
+      </span>
+      {showServer && <span class="inc-server">{inc.server}</span>}
+      <span class="inc-status">
         <StatusBadge inc={inc} />
-      </div>
+      </span>
+      <span class="inc-when">
+        <Ago ts={inc.opened_at} now={now} />
+      </span>
     </a>
   );
 }

@@ -10,7 +10,7 @@ import pytest
 from holmes_node.cgroups import CgroupReader
 from holmes_node.cli import main
 from holmes_node.containers import ApiError, ContainerApi
-from holmes_node.discovery import Discovery, container_label
+from holmes_node.discovery import Discovery, _role, container_label
 from holmes_node.logs import LogDiscoverer, dedupe, looks_like_log_file, name_candidates
 from holmes_node.models import LogSource, ProcessInfo
 from holmes_node.policy import is_glob_allowed, is_log_override_allowed, is_path_allowed
@@ -520,3 +520,16 @@ def test_cli_inventory_on_this_host(capsys):
     assert data["host"]["hostname"] == socket.gethostname()
     assert all(a["role"] == "app" for a in data["apps"])
     assert any(c["name"] == "cgroup_v2" and c["available"] for c in data["capabilities"])
+
+
+@pytest.mark.parametrize(
+    "unit, user_unit, role",
+    [
+        ("holmes-docker-gateway.service", False, "system"),  # our own read-only Docker gateway
+        ("holmes-node.service", True, "system"),
+        ("dbus.service", False, "system"),
+        ("billing.service", False, "app"),
+    ],
+)
+def test_own_and_os_services_are_not_apps(unit, user_unit, role):
+    assert _role(unit, user_unit) == role
