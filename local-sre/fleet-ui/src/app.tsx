@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, whenLoggedOut, type Overview } from "./api";
-import { Command, Notice, Spinner } from "./components/bits";
+import { Command, Dot, Notice, Spinner } from "./components/bits";
 import { IncidentPage } from "./pages/Incident";
 import { IncidentsPage } from "./pages/Incidents";
 import { ServerPage, ServersPage } from "./pages/Servers";
@@ -27,16 +27,22 @@ function Login({ onDone }: { onDone: (user: string) => void }) {
   };
   return (
     <main class="login">
-      <form class="card login-card" onSubmit={submit}>
-        <div class="brand big">
-          <Logo /> Holmes Fleet
+      <form class="login-card" onSubmit={submit}>
+        <div class="login-brand">
+          <span class="brand-mark">
+            <Logo />
+          </span>
+          <div>
+            <div class="login-title">Holmes Fleet</div>
+            <div class="muted small">Sign in to the control plane</div>
+          </div>
         </div>
-        <label>
-          User
+        <label class="field-stack">
+          <span>User</span>
           <input autoFocus autoComplete="username" value={user} onInput={(e) => setUser((e.target as HTMLInputElement).value)} />
         </label>
-        <label>
-          Password
+        <label class="field-stack">
+          <span>Password</span>
           <input
             type="password"
             autoComplete="current-password"
@@ -45,10 +51,10 @@ function Login({ onDone }: { onDone: (user: string) => void }) {
           />
         </label>
         {error && <div class="err small" role="alert">{error}</div>}
-        <button type="submit" class="btn primary" disabled={busy || !user || !password}>
-          {busy ? "Logging in…" : "Log in"}
+        <button type="submit" class="btn primary block" disabled={busy || !user || !password}>
+          {busy ? "Signing in…" : "Sign in"}
         </button>
-        <p class="muted small">
+        <p class="muted small login-foot">
           No user yet? On the control plane: <code>./fleet user add NAME</code>
         </p>
       </form>
@@ -65,15 +71,28 @@ function Logo() {
   );
 }
 
-function AiPill({ o }: { o: Overview }) {
+function SystemStatus({ o }: { o: Overview | null }) {
+  if (!o) return null;
   const ai = o.ai;
-  if (ai.state === "not_running") return <span class="pill bad" title={`Start it: ${ai.start_hint}`}>AI not running</span>;
-  if (ai.state === "not_set_up") return <span class="pill warn" title={ai.problem ?? ""}>AI not set up</span>;
-  const busy = ai.busy ? ` · on #${ai.busy}` : "";
+  const aiTone = ai.state === "ready" ? (ai.paused ? "warn" : "ok") : ai.state === "not_running" ? "bad" : "warn";
+  const aiText =
+    ai.state === "not_running" ? "not running" : ai.state === "not_set_up" ? "not set up"
+      : ai.busy ? `investigating #${ai.busy}` : ai.paused ? "paused" : (ai.model ?? "ready").split("/").pop();
+  const pullerTone = o.servers.total === 0 ? "idle" : o.puller.running ? "ok" : "bad";
   return (
-    <span class="pill ok" title={`${ai.investigations_24h} investigation(s) in the last 24 h, ${money(ai.cost_24h)}`}>
-      AI ready{busy}
-    </span>
+    <div class="side-status">
+      <div class="side-status-title">System</div>
+      <div class="side-status-row" title={o.puller.last_round ? `last round ${ago(o.puller.last_round)}` : ""}>
+        <Dot tone={pullerTone} />
+        <span>Puller</span>
+        <span class="side-status-val">{o.puller.running ? "running" : "stopped"}</span>
+      </div>
+      <div class="side-status-row" title={ai.state === "ready" ? `${ai.investigations_24h} investigation(s) in the last 24 h, ${money(ai.cost_24h)}` : ai.problem ?? ""}>
+        <Dot tone={aiTone} />
+        <span>AI</span>
+        <span class="side-status-val">{aiText}</span>
+      </div>
+    </div>
   );
 }
 
@@ -138,40 +157,72 @@ function Shell({ user, route, onLogout }: { user: string; route: ReturnType<type
     }
   };
   const onIncidents = route.page === "incidents" || route.page === "incident";
+  const hot = o ? o.incidents.critical + o.incidents.high > 0 : false;
   return (
-    <>
-      <header class="topbar">
+    <div class="shell">
+      <aside class="sidebar">
         <a class="brand" href={href.incidents()}>
-          <Logo /> <span class="brand-name">Holmes Fleet</span>
+          <span class="brand-mark">
+            <Logo />
+          </span>
+          <span class="brand-name">Holmes Fleet</span>
         </a>
-        <nav>
-          <a class={onIncidents ? "on" : ""} href={href.incidents()}>
-            Incidents
-            {o && o.incidents.open > 0 && (
-              <span class={`count ${o.incidents.critical + o.incidents.high > 0 ? "hot" : ""}`}>{o.incidents.open}</span>
-            )}
+        <nav class="side-nav" aria-label="Main">
+          <a class={onIncidents ? "on" : ""} href={href.incidents()} aria-current={onIncidents ? "page" : undefined}>
+            <IconAlert />
+            <span>Incidents</span>
+            {o && o.incidents.open > 0 && <span class={`nav-count ${hot ? "hot" : ""}`}>{o.incidents.open}</span>}
           </a>
-          <a class={!onIncidents ? "on" : ""} href={href.servers()}>
-            Servers
-            {o && o.servers.problems > 0 && <span class="count hot">{o.servers.problems}</span>}
+          <a class={!onIncidents ? "on" : ""} href={href.servers()} aria-current={!onIncidents ? "page" : undefined}>
+            <IconServer />
+            <span>Servers</span>
+            {o && o.servers.problems > 0 ? (
+              <span class="nav-count hot" title="servers with a problem">{o.servers.problems}</span>
+            ) : o && o.servers.total > 0 ? (
+              <span class="nav-count">{o.servers.total}</span>
+            ) : null}
           </a>
         </nav>
-        <div class="topbar-right">
-          {o && <AiPill o={o} />}
-          <span class="muted user">{user}</span>
-          <button type="button" class="link" onClick={logout}>
-            Log out
-          </button>
+        <div class="side-foot">
+          <SystemStatus o={o} />
+          <div class="side-user">
+            <span class="avatar" aria-hidden="true">{user.slice(0, 1).toUpperCase()}</span>
+            <span class="side-user-name" title={user}>{user}</span>
+            <button type="button" class="link" onClick={logout}>
+              Sign out
+            </button>
+          </div>
         </div>
-      </header>
+      </aside>
       <main class="main">
-        {error && <Notice kind="bad">{error}</Notice>}
-        {o && <Banners o={o} />}
-        {route.page === "incidents" && <IncidentsPage query={route.query} overview={o} servers={serverNames} />}
-        {route.page === "incident" && <IncidentPage key={route.id} id={Number(route.id)} />}
-        {route.page === "servers" && <ServersPage cmd={o?.cmd ?? "./fleet"} startHint={o?.puller.start_hint ?? "./fleet start"} />}
-        {route.page === "server" && <ServerPage key={route.id} name={route.id!} startHint={o?.puller.start_hint ?? "./fleet start"} />}
+        <div class="content">
+          {error && <Notice kind="bad">{error}</Notice>}
+          {o && <Banners o={o} />}
+          {route.page === "incidents" && <IncidentsPage query={route.query} overview={o} servers={serverNames} />}
+          {route.page === "incident" && <IncidentPage key={route.id} id={Number(route.id)} />}
+          {route.page === "servers" && <ServersPage cmd={o?.cmd ?? "./fleet"} startHint={o?.puller.start_hint ?? "./fleet start"} />}
+          {route.page === "server" && <ServerPage key={route.id} name={route.id!} cmd={o?.cmd ?? "./fleet"} startHint={o?.puller.start_hint ?? "./fleet start"} />}
+        </div>
       </main>
-    </>
+    </div>
+  );
+}
+
+function IconAlert() {
+  return (
+    <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M10 3 2.5 16h15L10 3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+      <path d="M10 8v3.5M10 13.6v.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+    </svg>
+  );
+}
+
+function IconServer() {
+  return (
+    <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="3" y="3.5" width="14" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6" />
+      <rect x="3" y="11" width="14" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6" />
+      <path d="M6 6.25h.1M6 13.75h.1" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+    </svg>
   );
 }

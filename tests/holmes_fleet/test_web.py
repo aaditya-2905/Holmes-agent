@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+import holmes_node
 from holmes_fleet import chat, cli, incidents, investigations, users, web
 from holmes_fleet.client import Address
 from holmes_fleet.incidents import IncidentEngine
@@ -414,6 +415,43 @@ def test_servers(ui, fleet):
     assert [cap["name"] for cap in detail["capabilities"] if not cap["available"]] == ["system_journal"]
     assert [i["id"] for i in detail["incidents"]] == [1]
     assert c.json("GET", "/api/servers/nope")[0] == 404
+    assert web01["usage"] is None and apps["docker:api"]["project"] is None  # an older agent: no usage
+    assert detail["agent_latest"] == holmes_node.__version__ != "0.1.0"
+
+
+def test_server_usage_and_projects(ui, fleet):
+    store, _ = fleet
+    _, c = ui
+    c.login()
+    inventory = store.server("web-01").inventory
+    inventory["host"]["uptime_seconds"] = 3600
+    inventory["apps"][0]["labels"] = {"com.docker.compose.project": "shop", "com.docker.compose.service": "api"}
+    usage = {"ts": 5.0, "host": {"cpu_pct": 37.25, "mem_used_pct": 81.0, "mem_total_bytes": 8 << 30,
+                                 "mem_available_bytes": 1 << 30, "swap_used_pct": None, "load1": 1.5,
+                                 "psi_cpu": 2.0, "psi_memory": "x", "psi_io": float("nan")},
+             "disks": [{"mount": "/", "device": "/dev/sda1", "fstype": "ext4", "used_pct": 40.0,
+                        "inodes_used_pct": 3.0, "free_bytes": 50 << 30},
+                       {"mount": "/var", "device": "/dev/sdb1", "fstype": "xfs", "used_pct": 93.0,
+                        "inodes_used_pct": None, "free_bytes": 1 << 30}, "junk"],
+             "apps": {"docker:api": {"cpu_pct": 4.0, "memory_bytes": 200 << 20, "mem_limit_pct": 20.0}},
+             "trend": {"step": 60, "cpu_pct": [None, 30.0, 37.0], "mem_used_pct": [80.0, 81.0, 150.0]}}
+    store.update_server("web-01", inventory=inventory, watcher={"state": "running", "usage": usage})
+    web01 = {s["name"]: s for s in c.json("GET", "/api/servers")[1]["servers"]}["web-01"]
+    u = web01["usage"]
+    assert (u["cpu_pct"], u["mem_used_pct"], u["load1"], u["stale"]) == (37.2, 81.0, 1.5, False)
+    assert u["disk"]["mount"] == "/var" and "trend" not in u and "disks" not in u  # the list gets the busiest disk
+    assert web01["booted_at"] and web01["booted_at"] < time.time() - 3000
+    detail = c.json("GET", "/api/servers/web-01")[1]
+    u = detail["usage"]
+    assert [d["mount"] for d in u["disks"]] == ["/var", "/"]
+    assert u["psi_memory"] is None and u["psi_io"] is None and u["psi_cpu"] == 2.0
+    assert u["trend"]["cpu_pct"] == [None, 30.0, 37.0] and u["trend"]["mem_used_pct"][-1] == 100.0
+    api = {a["id"]: a for a in detail["app_list"]}["docker:api"]
+    assert (api["project"], api["service"], api["cpu_pct"], api["memory_bytes"]) == ("shop", "api", 4.0, 200 << 20)
+    cron = {a["id"]: a for a in detail["app_list"]}["systemd:system:cron.service"]
+    assert cron["project"] is None and cron["cpu_pct"] is None
+    store.update_server("web-01", last_ok_at=time.time() - 3600)
+    assert c.json("GET", "/api/servers/web-01")[1]["usage"]["stale"] is True
 
 
 def test_settings_changes_are_queued_for_the_puller(ui, fleet):

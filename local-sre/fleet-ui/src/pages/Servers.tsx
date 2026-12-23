@@ -1,12 +1,26 @@
 import { useState } from "preact/hooks";
-import { api, type App, type Change, type Patch, type ServerDetail, type ServerSummary } from "../api";
-import { Ago, Command, IncidentRow, Notice, Spinner } from "../components/bits";
-import { RuleRow, ServerRules, appRule, orderedRules, ruleLabel } from "../components/Rules";
+import { api, type Change, type ServerDetail, type ServerSummary } from "../api";
+import { AppsTab, type Send } from "../components/Apps";
+import { Ago, Card, Command, Dot, Facts, IncidentListHead, IncidentRow, Menu, MenuItem, Notice, PageHeader, Spinner, Stat, Tabs, type Tone } from "../components/bits";
+import { Overview } from "../components/Overview";
+import { ServerRules, ruleLabel } from "../components/Rules";
+import { Meter, limit, olderAgent, serverIssues } from "../components/Usage";
 import { SERVER_STATE, href, size, usePoll, useTick, when } from "../util";
 
-function StateBadge({ s }: { s: Pick<ServerSummary, "state"> }) {
-  const kind = s.state === "ok" ? "ok" : s.state === "new" ? "plain" : "bad";
-  return <span class={`badge state-${kind}`}>{SERVER_STATE[s.state] ?? s.state}</span>;
+function serverTone(s: Pick<ServerSummary, "state" | "watcher">): Tone {
+  if (s.state === "new") return "idle";
+  if (s.state !== "ok") return "bad";
+  return s.watcher && s.watcher !== "running" ? "warn" : "ok";
+}
+
+function StateBadge({ s }: { s: Pick<ServerSummary, "state" | "watcher"> }) {
+  const tone = serverTone(s);
+  return (
+    <span class={`badge state state-${tone}`}>
+      <Dot tone={tone} />
+      {SERVER_STATE[s.state] ?? s.state}
+    </span>
+  );
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -80,7 +94,9 @@ function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
 
   return (
     <section class="card">
-      <h2>{first ? "Add your first server" : "Add a server"}</h2>
+      <div class="card-head">
+        <h2>{first ? "Add your first server" : "Add a server"}</h2>
+      </div>
       {!pullerRunning && (
         <Notice kind="warn">
           The puller is not running, so this would wait. Start it on the control plane: <Command text={startHint} />
@@ -180,83 +196,156 @@ function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
   );
 }
 
+function ServerRow({ s, now, latest }: { s: ServerSummary; now: number; latest: string }) {
+  const u = s.usage;
+  const issues = serverIssues(s).filter((i) => i !== SERVER_STATE[s.state]);
+  const old = olderAgent(s.agent_version, latest);
+  return (
+    <tr class="clickable" onClick={() => (location.hash = href.server(s.name))}>
+      <td>
+        <a class="row-title" href={href.server(s.name)}>
+          {s.name}
+        </a>
+        <div class="muted small nowrap">{s.address}</div>
+        {s.os && <div class="muted small nowrap">{s.os}</div>}
+      </td>
+      <td>
+        <StateBadge s={s} />
+        {s.state !== "ok" && s.since && (
+          <div class="muted small">
+            since <Ago ts={s.since} now={now} />
+          </div>
+        )}
+        {issues.map((i) => (
+          <div key={i} class="warn-text small">
+            {i}
+          </div>
+        ))}
+      </td>
+      {u ? (
+        <>
+          <td class="meter-cell">
+            <Meter value={u.cpu_pct} at={limit("host_cpu")} stale={u.stale}
+              note={s.cpus ? `${s.cpus} CPUs${u.load1 != null ? ` · load ${u.load1.toFixed(1)}` : ""}` : undefined} />
+          </td>
+          <td class="meter-cell">
+            <Meter value={u.mem_used_pct} at={limit("host_memory")} stale={u.stale}
+              note={u.mem_total_bytes ? `of ${size(u.mem_total_bytes)}` : undefined} />
+          </td>
+          <td class="meter-cell">
+            {u.disk ? (
+              <Meter value={u.disk.used_pct} at={limit("disk_space")} stale={u.stale}
+                note={`${u.disk.mount} · ${size(u.disk.free_bytes)} free`} />
+            ) : (
+              <span class="muted">–</span>
+            )}
+          </td>
+        </>
+      ) : (
+        <td colSpan={3} class="muted small">
+          {s.state === "new" ? "Not pulled yet" : s.agent_version ? `Update the agent (${s.agent_version}) to see usage` : "–"}
+        </td>
+      )}
+      <td class="num">{s.apps}</td>
+      <td class="num">
+        {s.open_incidents ? (
+          <a class="num-link hot" href={href.incidents({ server: s.name })} onClick={(e) => e.stopPropagation()}>
+            {s.open_incidents}
+          </a>
+        ) : (
+          <span class="muted">0</span>
+        )}
+      </td>
+      <td class="nowrap">
+        <Ago ts={s.last_ok_at} now={now} />
+        <div class="muted small">
+          agent {s.agent_version ?? "–"}
+          {old && <span class="warn-text"> · update</span>}
+        </div>
+      </td>
+    </tr>
+  );
+}
+
 export function ServersPage({ cmd, startHint }: { cmd: string; startHint: string }) {
   const now = useTick();
+  const [adding, setAdding] = useState(false);
   const { data, error, reload } = usePoll(() => api.servers(), 15000, []);
+  const servers = data?.servers ?? [];
+  const total = servers.length;
+  const connected = servers.filter((s) => s.state === "ok").length;
+  const needLook = servers.filter((s) => serverIssues(s).length > 0 || s.open_incidents > 0);
+  const openIncidents = servers.reduce((n, s) => n + s.open_incidents, 0);
+  const apps = servers.reduce((n, s) => n + s.apps, 0);
+  const outdated = servers.filter((s) => olderAgent(s.agent_version, data?.agent_latest));
+  const showAdd = adding || (data != null && total === 0);
   return (
     <div class="page">
+      <PageHeader
+        title="Servers"
+        sub={data ? (total ? `${total} watched · ${connected} connected` : "None yet") : undefined}
+        actions={
+          total > 0 ? (
+            <button type="button" class={`btn ${adding ? "" : "primary"}`} onClick={() => setAdding(!adding)}>
+              {adding ? "Close" : "Add server"}
+            </button>
+          ) : null
+        }
+      />
       {error && <Notice kind="bad">{error}</Notice>}
       {!data && !error && (
         <p class="muted">
           <Spinner /> Loading…
         </p>
       )}
-      {data && data.servers.length > 0 && (
-        <div class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>Server</th>
-                <th>Status</th>
-                <th class="num">Open incidents</th>
-                <th class="num">Apps</th>
-                <th>Agent</th>
-                <th>Last pull</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.servers.map((s) => (
-                <tr key={s.name} class="clickable" onClick={() => (location.hash = href.server(s.name))}>
-                  <td>
-                    <a href={href.server(s.name)}>
-                      <b>{s.name}</b>
-                    </a>
-                    <div class="muted small">
-                      {s.address}
-                      {s.os ? ` · ${s.os}` : ""}
-                    </div>
-                  </td>
-                  <td>
-                    <StateBadge s={s} />
-                    {s.state !== "ok" && s.since && (
-                      <div class="muted small">
-                        since <Ago ts={s.since} now={now} />
-                      </div>
-                    )}
-                    {s.watcher && s.watcher !== "running" && <div class="err small">watcher {s.watcher}</div>}
-                    {s.missing > 0 && <div class="warn-text small">{s.missing} thing(s) it can't see</div>}
-                  </td>
-                  <td class="num">
-                    {s.open_incidents ? (
-                      <a href={href.incidents({ server: s.name })} onClick={(e) => e.stopPropagation()}>
-                        {s.open_incidents}
-                      </a>
-                    ) : (
-                      <span class="muted">0</span>
-                    )}
-                  </td>
-                  <td class="num">{s.apps}</td>
-                  <td>{s.agent_version ?? "-"}</td>
-                  <td>
-                    <Ago ts={s.last_ok_at} now={now} />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+      {data && showAdd && (
+        <AddServer first={!total} cmd={cmd} pullerRunning={data.puller.running} startHint={startHint} onAdded={reload} />
       )}
-      {data && <AddServer first={!data.servers.length} cmd={cmd} pullerRunning={data.puller.running} startHint={startHint} onAdded={reload} />}
+      {data && total > 0 && (
+        <>
+          <div class="stats">
+            <Stat label="Connected" value={<>{connected}<span class="stat-of"> / {total}</span></>}
+              tone={connected === total ? "ok" : "bad"} note={connected === total ? "all pulled in the last minute" : `${total - connected} can't be reached`} />
+            <Stat label="Need a look" value={needLook.length} tone={needLook.length ? "warn" : "ok"}
+              note={needLook.length ? needLook.map((s) => s.name).join(", ") : "nothing high, nothing open"} />
+            <Stat label="Open incidents" value={openIncidents} tone={openIncidents ? "warn" : "ok"}
+              note={openIncidents ? <a href={href.incidents()}>see them →</a> : "none"} />
+            <Stat label="Apps watched" value={apps}
+              note={outdated.length ? `${outdated.length} agent${outdated.length === 1 ? "" : "s"} to update to ${data.agent_latest}` : `agents up to date (${data.agent_latest})`} />
+          </div>
+          <Card flush>
+            <div class="table-wrap">
+              <table class="table servers">
+                <thead>
+                  <tr>
+                    <th>Server</th>
+                    <th>Status</th>
+                    <th>CPU</th>
+                    <th>Memory</th>
+                    <th>Fullest disk</th>
+                    <th class="num">Apps</th>
+                    <th class="num">Incidents</th>
+                    <th>Last pull</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {servers.map((s) => (
+                    <ServerRow key={s.name} s={s} now={now} latest={data.agent_latest} />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p class="muted small card-foot">
+              Usage as of each server's last pull (every 30 s). Amber within 10 points of an alert rule, red at it.
+            </p>
+          </Card>
+        </>
+      )}
     </div>
   );
 }
 
 // ------------------------------------------------------------------ one server
-
-function appMemory(a: App): string {
-  if (a.memory_bytes == null) return "-";
-  return a.memory_limit_bytes ? `${size(a.memory_bytes)} of ${size(a.memory_limit_bytes)}` : size(a.memory_bytes);
-}
 
 /** Why the settings can't be changed from here, or null. */
 function lockReason(s: ServerDetail): string | null {
@@ -266,246 +355,6 @@ function lockReason(s: ServerDetail): string | null {
   if (!st.remote_changes) return `${s.name} doesn't allow changes from the control plane ("remote_changes": false in ${st.path}). Change that file on the server.`;
   if (!Object.keys(st.defaults).length) return `The agent on ${s.name} is too old to report its rules; update it to change them here.`;
   return null;
-}
-
-function LinkButton({ onClick, children, disabled }: { onClick: () => void; children: string; disabled?: boolean }) {
-  return (
-    <button type="button" class="link" onClick={onClick} disabled={disabled}>
-      {children}
-    </button>
-  );
-}
-
-type Send = (patch: Patch) => Promise<void>;
-
-function AppAlerts({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
-  const [adding, setAdding] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const st = s.settings;
-  if (!st || !Object.keys(st.defaults).length) return null;
-  const rules = orderedRules(st.defaults, "app");
-  const changed = rules.filter((r) => Object.keys(appRule(st, a.id, r).override).length);
-  const others = rules.filter((r) => !changed.includes(r));
-  const shown = adding && !changed.includes(adding) ? [...changed, adding] : changed;
-  const ignore = async (value: boolean) => {
-    setError(null);
-    try {
-      await send({ op: "ignore", app: a.id, value });
-    } catch (err) {
-      setError(message(err));
-    }
-  };
-  return (
-    <>
-      <h3>Alerts for {a.name}</h3>
-      <label class="check">
-        <input type="checkbox" checked={!a.ignored} disabled={locked} onChange={(e) => ignore(!(e.target as HTMLInputElement).checked)} />
-        Watch {a.name} and open incidents for it
-      </label>
-      {error && <div class="err small">{error}</div>}
-      {a.ignored ? (
-        <p class="muted small">Off: the agent doesn't watch {a.name}, so nothing about it opens an incident. The AI can still read its logs.</p>
-      ) : (
-        <>
-          {shown.length === 0 ? (
-            <p class="muted small">Uses {s.name}'s alert rules.</p>
-          ) : (
-            <div class="table-wrap">
-              <table class="table rules">
-                <tbody>
-                  {shown.map((rule) => (
-                    <RuleRow key={rule} rule={rule} {...appRule(st, a.id, rule)} locked={locked} app={a.id} send={send}
-                      what={`${s.name}'s rule`} startOpen={rule === adding} onClose={() => setAdding(null)} />
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {!locked && !adding && others.length > 0 && (
-            <select class="add-rule" value="" aria-label={`Change a rule for ${a.name} only`}
-              onChange={(e) => setAdding((e.target as HTMLSelectElement).value || null)}>
-              <option value="">Change a rule for {a.name} only…</option>
-              {others.map((r) => (
-                <option key={r} value={r}>
-                  {ruleLabel(r)}
-                </option>
-              ))}
-            </select>
-          )}
-        </>
-      )}
-    </>
-  );
-}
-
-function LogSources({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
-  const [path, setPath] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const off = s.settings?.config.logs?.[a.id]?.disable ?? [];
-  const run = async (patch: Patch, done?: () => void) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await send(patch);
-      done?.();
-    } catch (err) {
-      setError(message(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const add = (e: Event) => {
-    e.preventDefault();
-    if (path.trim()) void run({ op: "log_add", app: a.id, path: path.trim() }, () => setPath(""));
-  };
-  const canEdit = !locked && !busy;
-  return (
-    <>
-      <h3>Log sources</h3>
-      {a.log_sources.length === 0 && off.length === 0 ? (
-        <p class="muted small">None found.</p>
-      ) : (
-        <ul class="sources">
-          {a.log_sources.map((src, i) => (
-            <li key={i}>
-              <span class="badge plain">{src.kind}</span> <code>{src.ref}</code>{" "}
-              <span class="muted small">{src.via === "override" ? "added here" : `found via ${src.via.replace(/_/g, " ")}`}</span>
-              {canEdit && (
-                <>
-                  {" · "}
-                  {src.via === "override" ? (
-                    <LinkButton onClick={() => run({ op: "log_remove", app: a.id, path: src.ref })}>Remove</LinkButton>
-                  ) : (
-                    <LinkButton onClick={() => run({ op: "log_disable", app: a.id, ref: src.ref, value: true })}>Turn off</LinkButton>
-                  )}
-                </>
-              )}
-              {!src.readable && <div class="warn-text small">not readable{src.note ? `: ${src.note}` : ""}</div>}
-            </li>
-          ))}
-          {off.map((ref) => (
-            <li key={`off-${ref}`} class="is-off">
-              <span class="badge plain">off</span> <code>{ref}</code> <span class="muted small">turned off here</span>
-              {canEdit && (
-                <>
-                  {" · "}
-                  <LinkButton onClick={() => run({ op: "log_disable", app: a.id, ref, value: false })}>Turn back on</LinkButton>
-                </>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-      {!locked && (
-        <>
-          <form class="inline-form" onSubmit={add}>
-            <input value={path} onInput={(e) => setPath((e.target as HTMLInputElement).value)} placeholder="/srv/billing/logs/*.log"
-              spellcheck={false} aria-label={`Another log file or pattern for ${a.name}`} />
-            <button type="submit" class="btn" disabled={busy || !path.trim()}>
-              Add a log
-            </button>
-          </form>
-          <p class="muted small">
-            A log file (<code>.log</code>, <code>.out</code>, <code>.err</code>) or a pattern of them, or anything in a{" "}
-            <code>log/</code> or <code>logs/</code> folder, under /var/log, /opt, /srv, /home, /var/lib, /var/www or
-            /usr/local. The server checks it again and refuses anything else.
-          </p>
-        </>
-      )}
-      {error && <div class="err small">{error}</div>}
-    </>
-  );
-}
-
-function AppRow({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
-  const [open, setOpen] = useState(false);
-  const unreadable = a.log_sources.filter((src) => !src.readable).length;
-  return (
-    <>
-      <tr class="clickable" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <td>
-          <span class="caret">{open ? "▾" : "▸"}</span> <b>{a.name}</b>
-          {a.role !== "app" && <span class="muted small"> (system)</span>}
-          {a.ignored && <span class="badge plain tag">not watched</span>}
-          <div class="muted small">
-            {a.runtime} {a.kind}
-            {a.owner ? ` · user ${a.owner}` : ""}
-          </div>
-        </td>
-        <td>
-          <span class={`badge ${a.state === "running" || a.state === "active" ? "state-ok" : a.state === "failed" || a.state === "exited" ? "state-bad" : "plain"}`}>
-            {a.state}
-          </span>
-        </td>
-        <td>{appMemory(a)}</td>
-        <td class="num">{a.restart_count ?? "-"}</td>
-        <td>
-          {a.log_sources.length}
-          {unreadable > 0 && <span class="warn-text small"> ({unreadable} unreadable)</span>}
-        </td>
-        <td class="num">
-          {a.open_incidents ? (
-            <a href={href.incidents({ server: s.name, app: a.id })} onClick={(e) => e.stopPropagation()}>
-              {a.open_incidents}
-            </a>
-          ) : (
-            <span class="muted">0</span>
-          )}
-        </td>
-      </tr>
-      {open && (
-        <tr class="detail-row">
-          <td colSpan={6}>
-            <dl class="kv">
-              <dt>App id</dt>
-              <dd>
-                <code>{a.id}</code>
-              </dd>
-              {a.description && (
-                <>
-                  <dt>About</dt>
-                  <dd>{a.description}</dd>
-                </>
-              )}
-              {a.image && (
-                <>
-                  <dt>Image</dt>
-                  <dd>{a.image}</dd>
-                </>
-              )}
-              {a.unit && (
-                <>
-                  <dt>Unit</dt>
-                  <dd>{a.unit}</dd>
-                </>
-              )}
-              {a.started_at && (
-                <>
-                  <dt>Started</dt>
-                  <dd>{a.started_at}</dd>
-                </>
-              )}
-              {a.exit_code != null && (
-                <>
-                  <dt>Exit code</dt>
-                  <dd>{a.exit_code}</dd>
-                </>
-              )}
-              {a.oom_kills ? (
-                <>
-                  <dt>OOM kills</dt>
-                  <dd>{a.oom_kills}</dd>
-                </>
-              ) : null}
-            </dl>
-            <AppAlerts a={a} s={s} locked={locked} send={send} />
-            <LogSources a={a} s={s} locked={locked} send={send} />
-          </td>
-        </tr>
-      )}
-    </>
-  );
 }
 
 const CHANGE_STATE: Record<Change["status"], string> = { waiting: "waiting", applying: "saving", done: "saved", failed: "not saved" };
@@ -530,8 +379,7 @@ function Changes({ changes, now }: { changes: Change[]; now: number }) {
   );
 }
 
-function RemoveServer({ name }: { name: string }) {
-  const [confirm, setConfirm] = useState(false);
+function RemoveServer({ name, onCancel }: { name: string; onCancel: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const remove = async () => {
     try {
@@ -542,35 +390,30 @@ function RemoveServer({ name }: { name: string }) {
     }
   };
   return (
-    <details class="card">
-      <summary>Remove {name}</summary>
-      <p class="muted">
-        Stops watching {name}. Its incidents, reports and evidence are kept. The agent stays installed on the server until
-        you uninstall it there; to watch it again, add it again.
+    <div class="confirm-box danger">
+      <p>
+        <b>Stop watching {name}?</b> Its incidents, reports and evidence are kept. The agent stays installed on the server
+        until you uninstall it there; to watch it again, add it again.
       </p>
-      {!confirm ? (
-        <button type="button" class="btn ghost danger" onClick={() => setConfirm(true)}>
+      <div class="actions">
+        <button type="button" class="btn danger-solid" onClick={remove}>
           Remove {name}
         </button>
-      ) : (
-        <span class="confirm">
-          Stop watching {name}?
-          <button type="button" class="btn danger" onClick={remove}>
-            Remove
-          </button>
-          <button type="button" class="btn ghost" onClick={() => setConfirm(false)}>
-            Cancel
-          </button>
-        </span>
-      )}
+        <button type="button" class="btn" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
       {error && <div class="err small">{error}</div>}
-    </details>
+    </div>
   );
 }
 
-export function ServerPage({ name, startHint }: { name: string; startHint: string }) {
+type ServerTab = "overview" | "apps" | "incidents" | "rules" | "agent";
+
+export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string; startHint: string }) {
   const now = useTick();
-  const [system, setSystem] = useState(false);
+  const [tab, setTab] = useState<ServerTab>("overview");
+  const [removing, setRemoving] = useState(false);
   const { data: s, error, reload } = usePoll(
     () => api.server(name),
     (d) => (d && d.changes.some(pending) ? 1500 : 15000),
@@ -579,16 +422,13 @@ export function ServerPage({ name, startHint }: { name: string; startHint: strin
   if (!s) {
     return (
       <div class="page">
-        <a class="back" href={href.servers()}>
-          ← Servers
-        </a>
+        <PageHeader crumbs={[["Servers", href.servers()], [name]]} title={name} />
         {error ? <Notice kind="bad">{error}</Notice> : <p class="muted"><Spinner /> Loading…</p>}
       </div>
     );
   }
   const missing = s.capabilities.filter((c) => !c.available);
-  const apps = s.app_list.filter((a) => system || a.role === "app");
-  const hiddenSystem = s.app_list.filter((a) => a.role !== "app").length;
+  const ownApps = s.app_list.filter((a) => a.role === "app").length;
   const locked = lockReason(s);
   const saving = s.changes.filter(pending);
   const newest = s.changes[0];
@@ -597,6 +437,8 @@ export function ServerPage({ name, startHint }: { name: string; startHint: strin
   const editLocked = !!locked || saving.length > 0;
   const changedRules = Object.keys(s.settings?.config.rules ?? {}).length;
   const changedApps = Object.values(s.settings?.config.apps ?? {}).filter((a) => a.ignore || Object.keys(a.rules ?? {}).length).length;
+  const openIncidents = s.incidents.filter((i) => i.status !== "resolved").length;
+  const issues = serverIssues(s, s.settings);
   const send: Send = async (patch) => {
     await api.setting(name, patch);
     await reload();
@@ -608,27 +450,39 @@ export function ServerPage({ name, startHint }: { name: string; startHint: strin
 
   return (
     <div class="page">
-      <a class="back" href={href.servers()}>
-        ← Servers
-      </a>
-      <header class="inc-header">
-        <div class="inc-badges">
-          <StateBadge s={s} />
-        </div>
-        <h1>{s.name}</h1>
-        <div class="facts">
-          <span>{s.address}</span>
-          {s.hostname && <span>host name {s.hostname}</span>}
-          {s.os && <span>{s.os}</span>}
-          {s.kernel && <span>kernel {s.kernel}</span>}
-          {s.cpus != null && <span>{s.cpus} CPUs</span>}
-          {s.memory_bytes != null && <span>{size(s.memory_bytes)} RAM</span>}
-          {s.agent_version && <span>holmes-node {s.agent_version}</span>}
-          <span>
-            last pull <Ago ts={s.last_ok_at} now={now} />
-          </span>
-        </div>
-      </header>
+      <PageHeader
+        crumbs={[["Servers", href.servers()], [s.name]]}
+        title={s.name}
+        badges={
+          <>
+            <StateBadge s={s} />
+            {s.watcher && s.watcher !== "running" && <span class="badge sev-high">watcher {s.watcher}</span>}
+          </>
+        }
+        sub={
+          <>
+            <span class="mono-text">{s.address}</span>
+            {s.os && <span>{s.os}</span>}
+            {s.hostname && <span>{s.hostname}</span>}
+            {s.last_ok_at ? (
+              <span>
+                pulled <Ago ts={s.last_ok_at} now={now} />
+              </span>
+            ) : null}
+          </>
+        }
+        actions={
+          <Menu>
+            <MenuItem onClick={() => setTab("agent")} hint="what it can see, the pinned host key">
+              Agent and connection
+            </MenuItem>
+            <MenuItem danger onClick={() => setRemoving(true)} hint="incidents and evidence are kept">
+              Remove server
+            </MenuItem>
+          </Menu>
+        }
+      />
+      {removing && <RemoveServer name={s.name} onCancel={() => setRemoving(false)} />}
       {s.error && (
         <Notice kind="bad">
           {SERVER_STATE[s.state] ?? "Problem"}
@@ -646,7 +500,6 @@ export function ServerPage({ name, startHint }: { name: string; startHint: strin
       {s.missed_signals > 0 && (
         <Notice kind="warn">{s.missed_signals} signal(s) were lost on the server before they could be pulled.</Notice>
       )}
-
       {saving.length > 0 && (
         <Notice kind="info">
           <Spinner /> Saving to {s.name}: {saving[saving.length - 1].summary}
@@ -664,169 +517,178 @@ export function ServerPage({ name, startHint }: { name: string; startHint: strin
         </Notice>
       )}
 
-      {missing.length > 0 && (
-        <section class="card">
-          <h2>What the agent can't see ({missing.length})</h2>
-          <p class="muted small">Grant these on the server to get fuller evidence. Nothing here needs root at run time.</p>
-          <ul class="caps">
-            {missing.map((c) => (
-              <li key={c.name}>
-                <b>{c.name.replace(/_/g, " ")}</b>
-                {c.detail && <span class="muted"> · {c.detail}</span>}
-                {c.hint && <div class="small">To fix: {c.hint}</div>}
-              </li>
-            ))}
-          </ul>
-        </section>
+      <Tabs<ServerTab>
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { id: "overview", label: "Overview", alert: issues.length > 0 },
+          { id: "apps", label: "Apps", count: ownApps },
+          { id: "incidents", label: "Incidents", count: openIncidents || null, alert: openIncidents > 0 },
+          { id: "rules", label: "Alert rules", count: (changedRules + changedApps + s.mutes.length) || null },
+          { id: "agent", label: "Agent", alert: missing.length > 0 },
+        ]}
+      />
+
+      {tab === "overview" && (
+        <Overview s={s} now={now} cmd={cmd} onApps={() => setTab("apps")} onIncidents={() => setTab("incidents")} />
       )}
 
-      <section class="card">
-        <div class="card-head">
-          <h2>Apps ({apps.length})</h2>
-          {hiddenSystem > 0 && (
-            <label class="check">
-              <input type="checkbox" checked={system} onChange={(e) => setSystem((e.target as HTMLInputElement).checked)} />
-              Show {hiddenSystem} OS service(s)
-            </label>
-          )}
-        </div>
-        {s.inventory_at && <p class="muted small">As found {when(s.inventory_at)}. Select an app for its alerts and log sources.</p>}
-        {apps.length === 0 ? (
-          <p class="muted">{s.inventory_at ? "No apps found." : "Not pulled yet."}</p>
-        ) : (
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>App</th>
-                  <th>State</th>
-                  <th>Memory</th>
-                  <th class="num">Restarts</th>
-                  <th>Logs</th>
-                  <th class="num">Open incidents</th>
-                </tr>
-              </thead>
-              <tbody>
-                {apps.map((a) => (
-                  <AppRow key={a.id} a={a} s={s} locked={editLocked} send={send} />
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      {tab === "apps" && <AppsTab s={s} locked={editLocked} send={send} />}
 
-      {s.mutes.length > 0 && (
-        <section class="card">
-          <div class="card-head">
-            <h2>Muted alerts ({s.mutes.length})</h2>
-          </div>
-          <p class="muted small">Marked as noise: still recorded with the incident they came from, but they open no incident.</p>
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>Alert</th>
-                  <th>Muted</th>
-                  <th class="num">Since then</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {s.mutes.map((m) => (
-                  <tr key={m.fingerprint}>
-                    <td>
-                      <b>{ruleLabel(m.rule)}</b>
-                      <div class="muted small">{m.subject.kind === "host" ? "the server" : `${m.subject.kind} ${m.subject.id}`}</div>
-                    </td>
-                    <td>
-                      by {m.created_by}, <Ago ts={m.created_at} now={now} />
-                      <div class="small">
-                        from <a href={href.incident(m.incident_id)}>#{m.incident_id}</a>
-                      </div>
-                    </td>
-                    <td class="num">
-                      {m.hits}
-                      {m.last_hit_at ? (
-                        <div class="muted small">
-                          last <Ago ts={m.last_hit_at} now={now} />
-                        </div>
-                      ) : null}
-                    </td>
-                    <td class="num">
-                      <button type="button" class="btn ghost small-btn" onClick={() => unmute(m.fingerprint)}>
-                        Unmute
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
-
-      <section class="card">
-        <div class="card-head">
-          <h2>Recent incidents</h2>
-          <a href={href.incidents({ server: s.name, view: "all" })}>All of {s.name}'s incidents</a>
-        </div>
-        {s.incidents.length === 0 ? (
-          <p class="muted">None.</p>
-        ) : (
-          <div class="inc-list">
-            {s.incidents.map((inc) => (
-              <IncidentRow key={inc.id} inc={inc} now={now} showServer={false} />
-            ))}
-          </div>
-        )}
-      </section>
-
-      <details class="card rules-card">
-        <summary>
-          Alert rules
-          <span class="muted small">
-            {" · "}
-            {changedRules ? `${changedRules} changed on ${s.name}` : "the defaults"}
-            {changedApps ? `, ${changedApps} app(s) with their own` : ""}
-          </span>
-        </summary>
-        {locked && <Notice kind="warn">{locked}</Notice>}
-        {s.settings && Object.keys(s.settings.defaults).length > 0 && (
-          <ServerRules st={s.settings} locked={editLocked} send={send} />
-        )}
-        <p class="muted small">
-          {s.settings?.at && <>As {s.name} reported them {when(s.settings.at)}. </>}
-          {!locked &&
-            `Changes go to ${s.name}, which checks them again; its agent uses them within one check (10 s). To change a rule for one app only, or to stop watching an app, select the app under Apps.`}
-        </p>
-      </details>
-
-      {s.changes.length > 0 && (
-        <details class="card">
-          <summary>Changes made from here ({s.changes.length})</summary>
-          <Changes changes={s.changes} now={now} />
-        </details>
-      )}
-
-      {s.capabilities.some((c) => c.available) && (
-        <details class="card">
-          <summary>What the agent can see</summary>
-          <ul class="caps">
-            {s.capabilities
-              .filter((c) => c.available)
-              .map((c) => (
-                <li key={c.name}>
-                  <b>{c.name.replace(/_/g, " ")}</b>
-                  {c.detail && <span class="muted"> · {c.detail}</span>}
-                </li>
+      {tab === "incidents" && (
+        <Card
+          flush
+          title="Recent incidents"
+          actions={<a href={href.incidents({ server: s.name, view: "all" })}>All of {s.name}'s incidents →</a>}
+        >
+          {s.incidents.length === 0 ? (
+            <p class="muted card-pad">None.</p>
+          ) : (
+            <div class="inc-list bare">
+              <IncidentListHead showServer={false} />
+              {s.incidents.map((inc) => (
+                <IncidentRow key={inc.id} inc={inc} now={now} showServer={false} />
               ))}
-          </ul>
-          <p class="muted small">Host key fingerprint (pinned): {s.fingerprint}</p>
-        </details>
+            </div>
+          )}
+        </Card>
       )}
 
-      <RemoveServer name={s.name} />
+      {tab === "rules" && (
+        <>
+          {locked && <Notice kind="warn">{locked}</Notice>}
+          <Card
+            flush
+            title="Alert rules"
+            actions={
+              <span class="muted small">
+                {changedRules ? `${changedRules} changed on ${s.name}` : "the defaults"}
+                {changedApps ? `, ${changedApps} app(s) with their own` : ""}
+              </span>
+            }
+          >
+            {s.settings && Object.keys(s.settings.defaults).length > 0 && (
+              <ServerRules st={s.settings} locked={editLocked} send={send} />
+            )}
+            <p class="muted small card-foot">
+              {s.settings?.at && <>As {s.name} reported them {when(s.settings.at)}. </>}
+              {!locked &&
+                `Changes go to ${s.name}, which checks them again; its agent uses them within one check (10 s). To change a rule for one app only, or to stop watching an app, select the app under Apps.`}
+            </p>
+          </Card>
+          {s.mutes.length > 0 && (
+            <Card flush title={`Muted alerts (${s.mutes.length})`} actions={<span class="muted small">marked as noise: recorded, but they open no incident</span>}>
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Alert</th>
+                    <th>Muted</th>
+                    <th class="num">Since then</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {s.mutes.map((m) => (
+                    <tr key={m.fingerprint}>
+                      <td>
+                        <b>{ruleLabel(m.rule)}</b>
+                        <div class="muted small">{m.subject.kind === "host" ? "the server" : `${m.subject.kind} ${m.subject.id}`}</div>
+                      </td>
+                      <td>
+                        by {m.created_by}, <Ago ts={m.created_at} now={now} />
+                        <div class="small">
+                          from <a href={href.incident(m.incident_id)}>#{m.incident_id}</a>
+                        </div>
+                      </td>
+                      <td class="num">
+                        {m.hits}
+                        {m.last_hit_at ? (
+                          <div class="muted small">
+                            last <Ago ts={m.last_hit_at} now={now} />
+                          </div>
+                        ) : null}
+                      </td>
+                      <td class="num">
+                        <button type="button" class="btn small-btn" onClick={() => unmute(m.fingerprint)}>
+                          Unmute
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </Card>
+          )}
+          {s.changes.length > 0 && (
+            <Card title={`Changes made from here (${s.changes.length})`}>
+              <Changes changes={s.changes} now={now} />
+            </Card>
+          )}
+        </>
+      )}
+
+      {tab === "agent" && (
+        <>
+          {missing.length > 0 && (
+            <Card title={`What the agent can't see (${missing.length})`} class="card-warn">
+              <p class="muted small">Grant these on the server to get fuller evidence. Nothing here needs root at run time.</p>
+              <ul class="caps">
+                {missing.map((c) => (
+                  <li key={c.name}>
+                    <div>
+                      <Dot tone="warn" /> <b>{capName(c.name)}</b>
+                    </div>
+                    {c.detail && <div class="muted small">{c.detail}</div>}
+                    {c.hint && <div class="small cap-fix">To fix: {c.hint}</div>}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
+          <div class="grid-2">
+            <Card title="What the agent can see">
+              <ul class="caps">
+                {s.capabilities
+                  .filter((c) => c.available)
+                  .map((c) => (
+                    <li key={c.name}>
+                      <div>
+                        <Dot tone="ok" /> <b>{capName(c.name)}</b>
+                      </div>
+                      {c.detail && <div class="muted small">{c.detail}</div>}
+                    </li>
+                  ))}
+              </ul>
+            </Card>
+            <Card title="Connection">
+              <Facts
+                items={[
+                  ["Address", <span class="mono-text">{s.address}</span>],
+                  ["Agent", s.agent_version ? `holmes-node ${s.agent_version}` : null],
+                  ["Newest agent", olderAgent(s.agent_version, s.agent_latest) ? s.agent_latest : null],
+                  ["Watcher", s.watcher],
+                  ["Added", when(s.added_at)],
+                  ["Last pull", <Ago ts={s.last_ok_at} now={now} />],
+                  ["Host key", <span class="mono-text break">{s.fingerprint}</span>],
+                ]}
+              />
+            </Card>
+          </div>
+        </>
+      )}
     </div>
   );
+}
+
+function capName(name: string): string {
+  if (name.startsWith("container_api:")) return `Containers (${name.slice("container_api:".length)})`;
+  const known: Record<string, string> = {
+    cgroup_v2: "Resources of every app (cgroup v2)",
+    systemd: "Services (systemd)",
+    system_journal: "System journal",
+    other_users_services: "Other users' services",
+    app_logs: "App log files",
+    podman_api: "Rootless Podman containers",
+  };
+  return known[name] ?? name.replace(/_/g, " ");
 }

@@ -42,6 +42,7 @@ SYSTEM_UNIT_PREFIXES = (
     "gnome-", "user@", "user-runtime-dir@", "anacron", "acpid", "preload", "apport",
     "whoopsie", "kmod", "plymouth", "cloud-", "waagent", "walinuxagent", "kdump",
     "bolt", "nvidia-persistenced", "ubuntu-advantage", "ua-", "update-notifier",
+    "holmes-docker-gateway",
 )
 USER_UNIT_SYSTEM_PREFIXES = (
     "dbus", "pipewire", "wireplumber", "filter-chain", "gnome-", "org.gnome.",

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, type AiStatus, type IncidentDetail, type Run } from "../api";
-import { Ago, Notice, SeverityBadge, Spinner, StatusBadge } from "../components/bits";
+import { Ago, Card, Facts, Menu, MenuItem, Notice, PageHeader, SeverityBadge, Spinner, StatusBadge, Tabs, shortTitle } from "../components/bits";
 import { Evidence } from "../components/Evidence";
 import { ruleLabel } from "../components/Rules";
 import { Markdown } from "../components/Markdown";
@@ -25,7 +25,7 @@ function RunFacts({ run }: { run: Run }) {
   return <div class="muted small">{facts.join(" · ")}</div>;
 }
 
-function AiSection({ inc, act, busy }: { inc: IncidentDetail; act: (a: "investigate") => void; busy: boolean }) {
+function AiSection({ inc, act, busy, onAsk }: { inc: IncidentDetail; act: (a: "investigate") => void; busy: boolean; onAsk: () => void }) {
   const now = useTick(1000);
   const latest = inc.investigations[0];
   const report = inc.report;
@@ -40,11 +40,7 @@ function AiSection({ inc, act, busy }: { inc: IncidentDetail; act: (a: "investig
   );
 
   return (
-    <section class="card">
-      <div class="card-head">
-        <h2>AI investigation</h2>
-        {!running && !queued && button}
-      </div>
+    <Card title="AI report" actions={!running && !queued ? button : null}>
       {running && (
         <div class="progress">
           <Spinner /> Investigating for {duration(now - (running.started_at ?? now))}
@@ -87,13 +83,14 @@ function AiSection({ inc, act, busy }: { inc: IncidentDetail; act: (a: "investig
       {report && (
         <div class="report">
           <div class="report-head">
+            {report.confidence && <span class={`badge conf conf-${report.confidence}`}>Confidence: {report.confidence}</span>}
             <RunFacts run={report} />
-            {report.confidence && <span class={`badge conf conf-${report.confidence}`}>confidence: {report.confidence}</span>}
           </div>
           <Markdown src={report.report ?? ""} class="report-body" />
-          <Notice kind="info">
-            The AI read your servers' logs, and text in logs can mislead it. Check a recommended command before you run it.
-          </Notice>
+          <p class="footnote">
+            The AI read your servers' logs, and text in logs can mislead it. Check a recommended command before you run
+            it. Questions about this report? <button type="button" class="link" onClick={onAsk}>Ask the AI</button>
+          </p>
           {report.tool_calls.length > 0 && (
             <details class="calls">
               <summary>What the AI checked ({report.tool_calls.length})</summary>
@@ -123,7 +120,7 @@ function AiSection({ inc, act, busy }: { inc: IncidentDetail; act: (a: "investig
           </ul>
         </details>
       )}
-    </section>
+    </Card>
   );
 }
 
@@ -156,12 +153,9 @@ function Chat({ inc, reload }: { inc: IncidentDetail; reload: () => Promise<void
   };
 
   return (
-    <section class="card">
-      <div class="card-head">
-        <h2>Ask the AI</h2>
-      </div>
+    <Card title="Ask the AI">
       {inc.chat.length === 0 && (
-        <p class="muted small">
+        <p class="muted">
           Ask about this incident: the AI knows its signals, evidence and report, and can check the servers again
           (read-only).
         </p>
@@ -206,9 +200,33 @@ function Chat({ inc, reload }: { inc: IncidentDetail; reload: () => Promise<void
         </button>
       </form>
       {error && <div class="err small">{error}</div>}
-    </section>
+    </Card>
   );
 }
+
+function TimelineEntry({ e }: { e: { ts: number; kind: string; text: string } }) {
+  const [open, setOpen] = useState(false);
+  const long = e.text.length > 160;
+  return (
+    <li class={`tl tl-${e.kind}`}>
+      <span class="tl-dot" aria-hidden="true" />
+      <div class="tl-body">
+        <div class="tl-top">
+          <span class="tl-kind">{e.kind}</span>
+          <time title={fullTime(e.ts)}>{when(e.ts)}</time>
+        </div>
+        <div class={`tl-text ${long && !open ? "clamp" : ""}`}>{e.text}</div>
+        {long && (
+          <button type="button" class="link small" onClick={() => setOpen(!open)}>
+            {open ? "Show less" : "Show all"}
+          </button>
+        )}
+      </div>
+    </li>
+  );
+}
+
+type Tab = "report" | "evidence" | "activity" | "ask";
 
 export function IncidentPage({ id }: { id: number }) {
   const now = useTick();
@@ -226,6 +244,7 @@ export function IncidentPage({ id }: { id: number }) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmNoise, setConfirmNoise] = useState(false);
+  const [tab, setTab] = useState<Tab>("report");
 
   const act = async (action: "acknowledge" | "resolve" | "investigate" | "delete" | "noise" | "unmute") => {
     setBusy(true);
@@ -248,9 +267,7 @@ export function IncidentPage({ id }: { id: number }) {
   if (!inc) {
     return (
       <div class="page">
-        <a class="back" href={href.incidents()}>
-          ← Incidents
-        </a>
+        <PageHeader crumbs={[["Incidents", href.incidents()], [`#${id}`]]} title={`Incident #${id}`} />
         {error ? <Notice kind="bad">{error}</Notice> : <p class="muted"><Spinner /> Loading…</p>}
       </div>
     );
@@ -265,157 +282,196 @@ export function IncidentPage({ id }: { id: number }) {
     ruleLabel(s.rule) + (s.subject.kind === "host" ? "" : ` (${s.subject.name})`),
   ])).values()];
   const hits = inc.mutes.reduce((n, m) => n + m.hits, 0);
+  const files = inc.signals.reduce((n, s) => n + s.files.length, 0);
+  const questions = inc.chat.filter((m) => m.role === "engineer").length;
+  const firsts = inc.signals.filter((s) => !s.repeat);
+  const repeats = inc.signals.length - firsts.length;
+  const resolvedHow = noise ? "marked as noise" : inc.resolved_by === "auto" ? "automatically" : "by an engineer";
+
   return (
     <div class="page">
-      <a class="back" href={href.incidents()}>
-        ← Incidents
-      </a>
+      <PageHeader
+        crumbs={[["Incidents", href.incidents()], [`#${inc.id}`]]}
+        title={
+          <>
+            <span class="title-id">#{inc.id}</span> {shortTitle(inc)}
+          </>
+        }
+        badges={
+          <>
+            <SeverityBadge severity={inc.severity} />
+            <StatusBadge inc={inc} />
+            {inc.firing.length > 0 && <span class="badge firing">Firing: {inc.firing.map(ruleName).join(", ")}</span>}
+          </>
+        }
+        sub={
+          <>
+            <a href={href.server(inc.server)}>{inc.server}</a>
+            {apps.length > 0 && <span>{apps.map((a) => a.name).join(", ")}</span>}
+            <span>
+              opened <Ago ts={inc.opened_at} now={now} />
+            </span>
+          </>
+        }
+        actions={
+          <>
+            {!resolved && inc.status !== "acknowledged" && (
+              <button type="button" class="btn" disabled={busy} onClick={() => act("acknowledge")} title="Someone is on it">
+                Acknowledge
+              </button>
+            )}
+            {!resolved && (
+              <button type="button" class="btn primary" disabled={busy} onClick={() => act("resolve")} title="Fixed. It reopens if the problem comes back">
+                Resolve
+              </button>
+            )}
+            <Menu>
+              {!noise && alerts.length > 0 && (
+                <MenuItem onClick={() => setConfirmNoise(true)} hint="it never matters: stop these alerts opening incidents">
+                  Mark as noise
+                </MenuItem>
+              )}
+              {noise && (
+                <MenuItem onClick={() => act("unmute")} hint="its alerts open incidents again">
+                  Undo noise
+                </MenuItem>
+              )}
+              <MenuItem danger onClick={() => setConfirmDelete(true)} hint="with its evidence and report">
+                Delete incident
+              </MenuItem>
+            </Menu>
+          </>
+        }
+      />
       {error && <Notice kind="warn">Not updating: {error}</Notice>}
-      <header class="inc-header">
-        <div class="inc-badges">
-          <SeverityBadge severity={inc.severity} />
-          <StatusBadge inc={inc} />
-          {inc.categories.map((c) => (
-            <span key={c} class="badge plain">
-              {c}
-            </span>
-          ))}
-        </div>
-        <h1>
-          <span class="inc-id">#{inc.id}</span> {inc.title}
-        </h1>
-        <div class="facts">
-          <span>
-            Server <a href={href.server(inc.server)}>{inc.server}</a>
-          </span>
-          {apps.length > 0 && <span>Apps {apps.map((a) => a.name).join(", ")}</span>}
-          <span title={fullTime(inc.opened_at)}>
-            Opened {when(inc.opened_at)} (<Ago ts={inc.opened_at} now={now} />)
-          </span>
-          {resolved ? (
-            <span>
-              {noise ? "Marked as noise" : `Resolved${inc.resolved_by === "auto" ? " automatically" : ""}`}{" "}
-              <Ago ts={inc.resolved_at} now={now} />
-            </span>
-          ) : (
-            <span>
-              Last signal <Ago ts={inc.last_signal_at} now={now} />
-            </span>
-          )}
-          {inc.firing.length > 0 && <span class="firing">Still firing: {inc.firing.map(ruleName).join(", ")}</span>}
-          {inc.reopen_count > 0 && <span>Reopened {inc.reopen_count}×</span>}
-        </div>
-        <div class="actions">
-          {!resolved && inc.status !== "acknowledged" && (
-            <button type="button" class="btn" disabled={busy} onClick={() => act("acknowledge")} title="Someone is on it">
-              Acknowledge
+      {confirmDelete && (
+        <div class="confirm-box danger">
+          <p>
+            <b>Delete #{inc.id} for good?</b> Its evidence, report and conversation go with it.
+            {noise ? " Its alerts open incidents again." : ""}
+          </p>
+          <div class="actions">
+            <button type="button" class="btn danger-solid" disabled={busy} onClick={() => act("delete")}>
+              Delete #{inc.id}
             </button>
-          )}
-          {!resolved && (
-            <button type="button" class="btn" disabled={busy} onClick={() => act("resolve")} title="Fixed. It reopens if the problem comes back">
-              Resolve
+            <button type="button" class="btn" onClick={() => setConfirmDelete(false)}>
+              Cancel
             </button>
-          )}
-          {!noise && alerts.length > 0 && !confirmNoise && (
-            <button type="button" class="btn ghost" disabled={busy} onClick={() => setConfirmNoise(true)}
-              title="Nothing to fix: stop these alerts from opening incidents">
+          </div>
+        </div>
+      )}
+      {confirmNoise && (
+        <div class="confirm-box">
+          <p>
+            <b>Mark #{inc.id} as noise?</b> These alerts on {inc.server} will no longer open incidents:{" "}
+            {alerts.join(", ")}. They are still recorded here, and you can undo it.
+          </p>
+          <p class="muted small">
+            If it fires too easily rather than never mattering, <a href={href.server(inc.server)}>change the rule on {inc.server}</a> instead.
+          </p>
+          <div class="actions">
+            <button type="button" class="btn primary" disabled={busy} onClick={() => act("noise")}>
               Mark as noise
             </button>
-          )}
-          {!confirmDelete ? (
-            <button type="button" class="btn ghost danger" disabled={busy} onClick={() => setConfirmDelete(true)}>
-              Delete
+            <button type="button" class="btn" onClick={() => setConfirmNoise(false)}>
+              Cancel
             </button>
-          ) : (
-            <span class="confirm">
-              Delete #{inc.id} with its evidence and report, for good?{noise ? " Its alerts open incidents again." : ""}
-              <button type="button" class="btn danger" disabled={busy} onClick={() => act("delete")}>
-                Delete
-              </button>
-              <button type="button" class="btn ghost" onClick={() => setConfirmDelete(false)}>
-                Cancel
-              </button>
-            </span>
-          )}
-        </div>
-        {confirmNoise && (
-          <div class="confirm-box">
-            <p>
-              <b>Mark #{inc.id} as noise?</b> These alerts on {inc.server} will no longer open incidents:{" "}
-              {alerts.join(", ")}. They are still recorded here, and you can undo it.
-            </p>
-            <p class="muted small">
-              If it fires too easily rather than never mattering, <a href={href.server(inc.server)}>change the rule on {inc.server}</a> instead.
-            </p>
-            <div class="actions">
-              <button type="button" class="btn primary" disabled={busy} onClick={() => act("noise")}>
-                Mark as noise
-              </button>
-              <button type="button" class="btn ghost" onClick={() => setConfirmNoise(false)}>
-                Cancel
-              </button>
-            </div>
           </div>
-        )}
-        {noise && (
-          <Notice kind="info">
-            Marked as noise{inc.mutes[0] ? ` by ${inc.mutes[0].created_by}` : ""}. These alerts on {inc.server} open no
-            incidents: {alerts.join(", ")}{hits ? `. ${hits} since then, recorded here` : ""}.{" "}
-            <button type="button" class="link" disabled={busy} onClick={() => act("unmute")}>
-              Undo
-            </button>
-          </Notice>
-        )}
-        {actionError && <Notice kind="bad">{actionError}</Notice>}
-      </header>
-
-      <div class="cols">
-        <div class="col-main">
-          <AiSection inc={inc} act={act} busy={busy} />
-          <Chat inc={inc} reload={reload} />
-          <section class="card">
-            <div class="card-head">
-              <h2>Evidence</h2>
-            </div>
-            <Evidence key={inc.id} incident={inc.id} signals={inc.signals} />
-          </section>
         </div>
-        <aside class="col-side">
-          <section class="card">
-            <div class="card-head">
-              <h2>Timeline</h2>
-            </div>
-            <ol class="timeline">
-              {inc.timeline.map((e, i) => (
-                <li key={i} class={`tl tl-${e.kind}`}>
-                  <time title={fullTime(e.ts)}>{when(e.ts)}</time>
-                  <span class="tl-kind">{e.kind}</span>
-                  <span class="tl-text">{e.text}</span>
-                </li>
-              ))}
-            </ol>
-          </section>
-          <section class="card">
-            <div class="card-head">
-              <h2>Signals ({inc.signals.length})</h2>
-            </div>
-            <ul class="signals">
-              {inc.signals.filter((s) => !s.repeat).map((s) => (
-                <li key={s.id}>
-                  <div>
-                    <b>{ruleName(s.rule)}</b> <span class="muted">({s.status})</span>
-                  </div>
-                  <div class="small">{s.message}</div>
-                  <div class="muted small">
-                    {when(s.ts)} · {s.subject.kind === "host" ? "host" : `${s.subject.kind} ${s.subject.name}`}
-                  </div>
-                </li>
-              ))}
-            </ul>
-            {inc.signals.some((s) => s.repeat) && (
-              <p class="muted small">and {inc.signals.filter((s) => s.repeat).length} repeat(s)</p>
-            )}
-          </section>
+      )}
+      {noise && (
+        <Notice kind="info">
+          Marked as noise{inc.mutes[0] ? ` by ${inc.mutes[0].created_by}` : ""}. These alerts on {inc.server} open no
+          incidents: {alerts.join(", ")}{hits ? `. ${hits} since then, recorded here` : ""}.{" "}
+          <button type="button" class="link" disabled={busy} onClick={() => act("unmute")}>
+            Undo
+          </button>
+        </Notice>
+      )}
+      {actionError && <Notice kind="bad">{actionError}</Notice>}
+
+      <div class="with-rail">
+        <div class="rail-main">
+          <Tabs<Tab>
+            value={tab}
+            onChange={setTab}
+            tabs={[
+              { id: "report", label: "AI report", alert: inc.investigation === "failed" },
+              { id: "evidence", label: "Evidence", count: files },
+              { id: "activity", label: "Activity", count: inc.timeline.length },
+              { id: "ask", label: "Ask the AI", count: questions || null },
+            ]}
+          />
+          {tab === "report" && <AiSection inc={inc} act={act} busy={busy} onAsk={() => setTab("ask")} />}
+          {tab === "evidence" && (
+            <Card title="Evidence" actions={<span class="muted small">captured on {inc.server} when each signal fired</span>}>
+              <Evidence key={inc.id} incident={inc.id} signals={inc.signals} />
+            </Card>
+          )}
+          {tab === "activity" && (
+            <>
+              <Card title="Timeline">
+                <ol class="timeline">
+                  {inc.timeline.map((e, i) => (
+                    <TimelineEntry key={i} e={e} />
+                  ))}
+                </ol>
+              </Card>
+              <Card title={`Signals (${inc.signals.length})`} flush>
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>Signal</th>
+                      <th>Message</th>
+                      <th>On</th>
+                      <th>When</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {firsts.map((s) => (
+                      <tr key={s.id}>
+                        <td>
+                          <b>{ruleLabel(s.rule)}</b>
+                          <div class="muted small">{s.status}</div>
+                        </td>
+                        <td>{s.message}</td>
+                        <td>{s.subject.kind === "host" ? "the server" : s.subject.name}</td>
+                        <td class="nowrap">{when(s.ts)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {repeats > 0 && <p class="muted small card-foot">and {repeats} repeat(s) of these</p>}
+              </Card>
+            </>
+          )}
+          {tab === "ask" && <Chat inc={inc} reload={reload} />}
+        </div>
+        <aside class="rail-side">
+          <Card title="Details">
+            <Facts
+              items={[
+                ["Status", <StatusBadge inc={inc} />],
+                ["Severity", <SeverityBadge severity={inc.severity} />],
+                ["Server", <a href={href.server(inc.server)}>{inc.server}</a>],
+                ["Apps", apps.length ? apps.map((a) => a.name).join(", ") : null],
+                ["Kind", inc.categories.join(", ")],
+                ["Opened", <span title={fullTime(inc.opened_at)}>{when(inc.opened_at)}</span>],
+                [resolved ? "Resolved" : "Last signal",
+                  resolved ? (
+                    <span title={fullTime(inc.resolved_at)}>
+                      {when(inc.resolved_at)} <span class="muted">· {resolvedHow}</span>
+                    </span>
+                  ) : (
+                    <Ago ts={inc.last_signal_at} now={now} />
+                  )],
+                ["Duration", duration((resolved ? inc.resolved_at ?? now : now) - inc.opened_at)],
+                ["Signals", `${inc.signal_count}`],
+                ["Reopened", inc.reopen_count ? `${inc.reopen_count}×` : null],
+                ["Acknowledged", inc.acknowledged_at ? when(inc.acknowledged_at) : null],
+              ]}
+            />
+          </Card>
         </aside>
       </div>
     </div>

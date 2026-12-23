@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Overview } from "../api";
-import { Command, IncidentRow, Notice, Spinner } from "../components/bits";
+import { Command, IncidentListHead, IncidentRow, Notice, PageHeader, Spinner, Stat } from "../components/bits";
 import { href, usePoll, useTick } from "../util";
 
 const VIEWS = [
@@ -38,8 +38,38 @@ export function IncidentsPage({ query, overview, servers }: { query: URLSearchPa
   }, [text]);
 
   const filtered = !!(severity || server || app || q);
+  const o = overview;
   return (
     <div class="page">
+      <PageHeader title="Incidents" sub="What your servers reported, most severe first. One problem is one incident." />
+      {o && o.servers.total > 0 && (
+        <div class="stats">
+          <Stat label="Open" value={o.incidents.open} tone={o.incidents.open ? "warn" : "ok"} note={o.incidents.open ? "need a look" : "all quiet"} />
+          <Stat
+            label="High or critical"
+            value={o.incidents.critical + o.incidents.high}
+            tone={o.incidents.critical + o.incidents.high ? "bad" : "ok"}
+            note={o.incidents.critical ? `${o.incidents.critical} critical` : "investigated by the AI"}
+          />
+          <Stat
+            label="Servers"
+            value={
+              <>
+                {o.servers.total - o.servers.problems}
+                <span class="stat-of"> / {o.servers.total}</span>
+              </>
+            }
+            tone={o.servers.problems ? "bad" : "ok"}
+            note={o.servers.problems ? `${o.servers.problems} with a problem` : "all connected"}
+          />
+          <Stat
+            label="AI reports, 24 h"
+            value={o.ai.investigations_24h}
+            tone={o.ai.state === "ready" ? "ok" : "warn"}
+            note={o.ai.state === "ready" ? (o.ai.model ?? "").split("/").pop() : "AI is off"}
+          />
+        </div>
+      )}
       <div class="toolbar">
         <div class="segs" role="tablist">
           {VIEWS.map(([v, label]) => (
@@ -52,7 +82,7 @@ export function IncidentsPage({ query, overview, servers }: { query: URLSearchPa
               onClick={() => go({ view: v === "open" ? "" : v })}
             >
               {label}
-              {data && v !== "all" ? <span class="count">{data.counts[v]}</span> : null}
+              {data && v !== "all" ? <span class="seg-count">{data.counts[v]}</span> : null}
             </button>
           ))}
         </div>
@@ -98,16 +128,20 @@ export function IncidentsPage({ query, overview, servers }: { query: URLSearchPa
       )}
       {data && data.incidents.length === 0 && (
         <div class="empty">
-          {overview && overview.servers.total === 0 ? (
+          {o && o.servers.total === 0 ? (
             <>
               <h2>No servers yet</h2>
-              <p>Add the first one on the control plane, then install the agent on it as the command explains:</p>
-              <Command text={`${overview.cmd} add web-01 holmes@10.0.0.5`} />
+              <p class="muted">Install the agent on your first server and add it, with one command on the control plane:</p>
+              <Command text={o.cmd === "./fleet" ? "./fleet install web-01 you@10.0.0.5" : `${o.cmd} add web-01 holmes@10.0.0.5`} />
             </>
           ) : filtered ? (
-            <p>No incidents match these filters.</p>
+            <>
+              <h2>Nothing matches</h2>
+              <p class="muted">No incidents match these filters.</p>
+            </>
           ) : view === "open" ? (
             <>
+              <div class="empty-icon" aria-hidden="true">✓</div>
               <h2>All quiet</h2>
               <p class="muted">No open incidents. New ones appear here as soon as a server reports a problem.</p>
             </>
@@ -118,6 +152,7 @@ export function IncidentsPage({ query, overview, servers }: { query: URLSearchPa
       )}
       {data && data.incidents.length > 0 && (
         <div class="inc-list">
+          <IncidentListHead />
           {data.incidents.map((inc) => (
             <IncidentRow key={inc.id} inc={inc} now={now} />
           ))}
