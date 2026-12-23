@@ -7,13 +7,21 @@ import grp
 import os
 import platform
 import pwd
+import re
 import socket
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from holmes_node import __version__
 from holmes_node.cgroups import CgroupReader, CgroupWorkload
-from holmes_node.containers import ApiError, ContainerApi, ContainerInfo, candidate_sockets
+from holmes_node.containers import (
+    GATEWAY_SOCKETS,
+    ROOT_SOCKETS,
+    ApiError,
+    ContainerApi,
+    ContainerInfo,
+    candidate_sockets,
+)
 from holmes_node.logs import LogDiscoverer
 from holmes_node.models import App, Capability, Inventory, ProcessInfo, Resources
 from holmes_node.procfs import ProcReader, user_name
@@ -33,18 +41,53 @@ SYSTEM_UNIT_PREFIXES = (
     "snap.", "tailscaled", "wireguard", "networkd-dispatcher", "rngd", "smartd",
     "gnome-", "user@", "user-runtime-dir@", "anacron", "acpid", "preload", "apport",
     "whoopsie", "kmod", "plymouth", "cloud-", "waagent", "walinuxagent", "kdump",
+    "bolt", "nvidia-persistenced", "ubuntu-advantage", "ua-", "update-notifier",
 )
 USER_UNIT_SYSTEM_PREFIXES = (
     "dbus", "pipewire", "wireplumber", "filter-chain", "gnome-", "org.gnome.",
     "evolution-", "at-spi", "dconf", "gvfs", "xdg-", "tracker", "gcr-", "snap.",
     "speech-dispatcher", "pulseaudio", "obex", "goa-", "localsearch", "app-gnome",
-    "org.freedesktop.", "ibus",
+    "org.freedesktop.", "ibus", "update-notifier", "holmes-node",
 )
 
 
 def _role(unit: str, user_unit: bool) -> str:
     prefixes = USER_UNIT_SYSTEM_PREFIXES if user_unit else SYSTEM_UNIT_PREFIXES
     return "system" if unit.startswith(prefixes) else "app"
+
+
+# Processes that only start or wait for the real program in a container: skipped when naming it.
+_WRAPPERS = {
+    "sh", "bash", "dash", "ash", "zsh", "busybox", "runuser", "su", "sudo", "gosu", "su-exec", "setpriv",
+    "tini", "dumb-init", "docker-init", "catatonit", "s6-svscan", "s6-supervise", "runsvdir", "runsv",
+    "chpst", "env", "nohup", "timeout", "sleep", "entrypoint.sh", "docker-entrypoint.sh", "start.sh",
+}
+_SHELL_WORDS = {"while", "until", "for", "do", "done", "if", "then", "else", "fi", "true", "exec", "set", "-e", "-c"}
+_INTERPRETER = re.compile(r"^(php|python|pypy|node|ruby|perl|java|bun|deno|dotnet|Rscript)[0-9.]*$")
+
+
+def container_label(processes: Sequence[ProcessInfo]) -> str:
+    """What runs in a container, from its process command lines, for when its name can't be read.
+
+    "redis-server", "mysqld", "php artisan queue:work": the first process that isn't a shell, an init or
+    a user switcher, plus up to two arguments for interpreters (which all look alike otherwise).
+    """
+    for p in processes:
+        words = p.cmdline.split() or [p.comm]
+        if os.path.basename(words[0]) in ("sh", "bash", "dash", "ash") and "-c" in words[1:3]:
+            # sh -c "while true; do php artisan schedule:run; sleep 60; done": the command inside
+            words = [w.strip(";") for w in words[words.index("-c") + 1:]]
+            words = [w for w in words if w and w not in _SHELL_WORDS]
+            if not words:
+                continue
+        exe = os.path.basename(words[0]).rstrip(":")
+        if not exe or exe in _WRAPPERS:
+            continue
+        if _INTERPRETER.match(exe):
+            args = [w for w in words[1:] if not w.startswith("-")][:2]
+            return " ".join([exe] + [os.path.basename(a) if "/" in a else a for a in args])[:60]
+        return exe[:60]
+    return ""
 
 
 def _home(uid: Optional[int]) -> Optional[str]:
@@ -126,11 +169,15 @@ class Discovery:
         journal_readable: Optional[bool] = None,
         own_uid: Optional[int] = None,
         max_processes: int = 5,
+        gateways: Optional[Sequence[str]] = None,
+        root_sockets: Optional[Sequence[str]] = None,
     ) -> None:
         self.cgroups = cgroups or CgroupReader()
         self.proc = proc or ProcReader()
         self.systemd = systemd or Systemd()
         self.sockets = sockets
+        self.gateways = gateways
+        self.root_sockets = root_sockets
         self.journal_readable = system_journal_readable() if journal_readable is None else journal_readable
         self.own_uid = os.getuid() if own_uid is None else own_uid
         self.max_processes = max_processes
@@ -142,20 +189,32 @@ class Discovery:
         found: Dict[str, ContainerInfo] = {}
         caps: List[Capability] = []
         sockets = self.sockets if self.sockets is not None else candidate_sockets()
+        gateways = self.gateways if self.gateways is not None else GATEWAY_SOCKETS
+        behind_gateway = {os.path.realpath(p) for p in (self.root_sockets or ROOT_SOCKETS)}
+        via_gateway = False
         for path in sockets:
+            if via_gateway and os.path.realpath(path) in behind_gateway:
+                continue  # the gateway reads this one for the agent
+            gateway = path in gateways
             api = ContainerApi(path)
             try:
                 runtime = api.probe()
                 containers = api.containers()
             except ApiError as e:
-                hint = (
-                    "add the agent user to the socket's group, or run the agent as the user that owns it"
-                    if "Permission denied" in str(e)
-                    else ""
-                )
+                if gateway:
+                    hint = ("the read-only Docker gateway isn't answering; on the server: "
+                            "sudo systemctl status holmes-docker-gateway.socket holmes-docker-gateway.service")
+                elif "Permission denied" in str(e):
+                    hint = ("run ./fleet install again for this server from the control plane: it adds the read-only "
+                            "Docker gateway (sudo there, once). Adding the agent's user to the socket's group works "
+                            "too, but that group is as powerful as root")
+                else:
+                    hint = ""
                 caps.append(Capability(f"container_api:{path}", False, str(e), hint))
                 continue
-            caps.append(Capability(f"container_api:{path}", True, f"{runtime}, {len(containers)} container(s)"))
+            via_gateway = via_gateway or gateway
+            detail = f"{runtime}, {len(containers)} container(s)" + (" through the read-only gateway" if gateway else "")
+            caps.append(Capability(f"container_api:{path}", True, detail))
             for c in containers:
                 found.setdefault(c.id, c)
         return found, caps
@@ -224,14 +283,27 @@ class Discovery:
 
     def _container_app(self, cid: str, info: Optional[ContainerInfo], workload: Optional[CgroupWorkload]) -> App:
         runtime = info.runtime if info else (workload.runtime if workload else "docker")
-        name = info.name if info else cid[:12]
         uid = workload.uid if workload else None
+        key = info.name if info else cid[:12]  # the app id stays the short id until the name can be read
         if runtime == "podman":
-            app_id = f"podman:{uid if uid is not None else 'root'}:{name}"
+            app_id = f"podman:{uid if uid is not None else 'root'}:{key}"
         else:
-            app_id = f"docker:{name}"
+            app_id = f"docker:{key}"
         pids = self.cgroups.pids(workload.path) if workload else []
         procs = self._processes(pids, None)
+        name, description = key, ""
+        if info is None:
+            label = container_label(procs)
+            name = f"{label} ({cid[:12]})" if label else cid[:12]
+            description = "named after what runs in it: the agent can't read the container runtime"
+        # Who it runs as: the owner of a rootless runtime, else the user the container is set to run as.
+        # Not the host's name for the uid inside: uid 999 is redis in its container but dnsmasq on the host.
+        if uid is not None:
+            owner: Optional[str] = user_name(uid) or str(uid)
+        elif info and info.user:
+            owner = info.user
+        else:
+            owner = "root" if procs and procs[0].user == "root" else None
         state = info.state if info else "running"
         labels = dict(info.labels) if info else {}
         if info and info.oom_killed:
@@ -241,8 +313,9 @@ class Discovery:
             name=name,
             kind="container",
             runtime=runtime,
-            owner=(info.user if info and info.user else (procs[0].user if procs else None)),
+            owner=owner,
             state=state,
+            description=description,
             cgroup=workload.path if workload else None,
             container_id=cid,
             image=info.image if info else None,
@@ -257,7 +330,7 @@ class Discovery:
             runtime,
             info.socket if info else None,
             cid,
-            name,
+            key,
             info.log_driver if info else None,
             info.mounts if info else [],
             pids,
@@ -327,12 +400,15 @@ class Discovery:
             if w:
                 unit_container_ids.update(w.container_ids)
             apps.append(app)
+        others_apps: List[App] = []
         for w in other_user_units:
             # systemctl cannot query another user's manager without root;
             # the cgroup still gives state, resources and processes.
             app = self._unit_app(w.name, {}, w, w.uid, user_unit=True)
             unit_container_ids.update(w.container_ids)
             apps.append(app)
+            if app.role == "app":
+                others_apps.append(app)
 
         container_workloads = {w.name: w for w in workloads if w.kind == "container"}
         podman_units = {
@@ -357,15 +433,24 @@ class Discovery:
                     "and run the agent as that user, or give the agent access to the socket",
                 )
             )
-        if other_user_units:
+        if others_apps:
+            # Only apps matter: other users' desktop and session services (pipewire, GNOME, ...) are fine
+            # with what cgroups show, so they are not something the agent is missing.
+            names = ", ".join(sorted({f"{a.name} ({a.owner})" for a in others_apps})[:5])
             caps.append(
                 Capability(
                     "other_users_services",
                     False,
-                    f"{len(other_user_units)} user service(s) of other users seen via cgroups only",
-                    "restart counts and unit details need an agent running as that user",
+                    f"{len(others_apps)} service(s) other users run seen through cgroups only (memory, CPU, "
+                    f"processes; not restarts or exit codes): {names}",
+                    "to see these fully, install an agent as that user too (./fleet install with --user), or run "
+                    "them as system services",
                 )
             )
+        elif other_user_units:
+            caps.append(Capability("other_users_services", True,
+                                   f"{len(other_user_units)} desktop or session service(s) of other users, "
+                                   "seen through cgroups (that is all they need)"))
         unreadable = sum(1 for a in apps if a.role == "app" for s in a.log_sources if not s.readable)
         caps.append(
             Capability(

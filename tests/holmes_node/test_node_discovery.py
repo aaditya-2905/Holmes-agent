@@ -10,9 +10,9 @@ import pytest
 from holmes_node.cgroups import CgroupReader
 from holmes_node.cli import main
 from holmes_node.containers import ApiError, ContainerApi
-from holmes_node.discovery import Discovery
+from holmes_node.discovery import Discovery, container_label
 from holmes_node.logs import LogDiscoverer, dedupe, looks_like_log_file, name_candidates
-from holmes_node.models import LogSource
+from holmes_node.models import LogSource, ProcessInfo
 from holmes_node.policy import is_glob_allowed, is_log_override_allowed, is_path_allowed
 from holmes_node.procfs import ProcReader
 from holmes_node.systemd import logs_directories, unit_file_outputs
@@ -456,6 +456,61 @@ def test_inventory_end_to_end(fake_host, fake_api):
     assert not caps["other_users_services"].available
     assert inv.apps[0].role == "app"
     json.dumps(inv.to_dict())  # serializable
+
+
+def test_other_users_desktop_services_are_not_missing(fake_host):
+    tmp_path, cg, proc = fake_host
+    _cgroup(cg, "/user.slice/user-1002.slice/user@1002.service/session.slice/pipewire.service", pids=[700])
+    _proc(proc, 700, "pipewire", ["/usr/bin/pipewire"], uid=1002)
+    disc = dict(cgroups=CgroupReader(cg), proc=ProcReader(proc), systemd=FakeSystemd(), sockets=[],
+                journal_readable=True)
+    # as user 1001, whose worker.service is its own: the only other user's service is a desktop one
+    caps = {c.name: c for c in Discovery(own_uid=1001, **disc).inventory().capabilities}
+    assert caps["other_users_services"].available and "desktop or session" in caps["other_users_services"].detail
+    # as another user, 1001's worker.service is an app it can't fully see: that is worth saying, by name
+    caps = {c.name: c for c in Discovery(own_uid=999, **disc).inventory().capabilities}
+    assert not caps["other_users_services"].available and "worker" in caps["other_users_services"].detail
+
+
+def _ps(*cmdlines):
+    return [ProcessInfo(pid=i + 1, comm=c.split()[0][:15] if c else "", cmdline=c, user="www-data") for i, c in enumerate(cmdlines)]
+
+
+@pytest.mark.parametrize(
+    "cmdlines, label",
+    [
+        (["redis-server *:6379"], "redis-server"),
+        (["mysqld"], "mysqld"),
+        (["bash ./entrypoint.sh", "./qdrant"], "qdrant"),
+        (["frankenphp run --config /etc/caddy/Caddyfile"], "frankenphp"),
+        (["php-fpm: master process (/usr/local/etc/php-fpm.conf)", "php-fpm: pool www"], "php-fpm"),
+        (["runuser -u www-data -- php artisan queue:work --tries=3", "php artisan queue:work --tries=3"],
+         "php artisan queue:work"),
+        (["php artisan queue:work redis --queue=ai --sleep=3 --tries=1"], "php artisan queue:work"),
+        (["sh -c while true; do php artisan schedule:run --verbose --no-interaction; sleep 60; done", "sleep 60"],
+         "php artisan schedule:run"),
+        (["/usr/bin/tini -- python3.12 -m celery worker", "python3.12 -m celery worker"], "python3.12 celery worker"),
+        (["node /app/dist/server.js"], "node server.js"),
+        (["/sbin/docker-init -- sleep infinity", "sleep infinity"], ""),
+        ([], ""),
+    ],
+)
+def test_container_label(cmdlines, label):
+    assert container_label(_ps(*cmdlines)) == label
+
+
+def test_container_without_runtime_access_is_named_after_what_runs(fake_host):
+    tmp_path, cg, proc = fake_host
+    inv = Discovery(
+        cgroups=CgroupReader(cg), proc=ProcReader(proc), systemd=FakeSystemd(), sockets=[],
+        journal_readable=False, own_uid=999,
+    ).inventory()
+    app = {a.id: a for a in inv.apps}[f"docker:{DOCKER_ID[:12]}"]  # the id stays the short id
+    assert app.name == f"nginx ({DOCKER_ID[:12]})"
+    assert "can't read the container runtime" in app.description
+    assert app.owner == "root"  # rootful and uid 0: really root; any other uid inside is not a host user
+    rootless = {a.id: a for a in inv.apps}[f"podman:1001:{PODMAN_ID[:12]}"]
+    assert rootless.name == f"redis-server ({PODMAN_ID[:12]})" and rootless.owner  # the user running Podman
 
 
 @pytest.mark.skipif(not os.path.isfile("/sys/fs/cgroup/cgroup.controllers"), reason="needs cgroup v2")

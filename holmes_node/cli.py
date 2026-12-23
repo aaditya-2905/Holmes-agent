@@ -135,8 +135,8 @@ def access_fixes(inv: Inventory) -> List[Tuple[str, str]]:
     for name, cap in caps.items():
         if name.startswith("container_api:") and not cap.available and "Permission denied" in cap.detail:
             sock = name.split(":", 1)[1]
-            group = _group_for(sock) or "docker"
-            fixes.append((f"containers ({sock})", f"sudo usermod -aG {group} {user}"))
+            fixes.append((f"containers ({sock}), read-only and without the docker group, which is as powerful as root",
+                          "from the control plane: ./fleet install <this server> <you@server> (it adds the Docker gateway)"))
         if name == "podman_api" and not cap.available:
             fixes.append(("rootless Podman containers", "as each container owner: systemctl --user enable --now podman.socket"))
     return fixes

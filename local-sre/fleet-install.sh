@@ -14,9 +14,14 @@
 #                   and port; needed when LOGIN is a Host alias or goes through a jump host)
 #   --from ADDRS    accept the control plane's key only from these addresses (e.g. 203.0.113.7)
 #   --no-groups     don't add the agent's user to systemd-journal and adm
+#   --no-docker-gateway   don't set up the read-only Docker gateway (see below)
 #
 # What it does:
 #   1. copies holmes_node to the server and runs its install.sh as that user (never as root)
+#      Where Docker runs, it also sets up the read-only Docker gateway (with sudo): a small service, as
+#      its own user, that lets the agent list containers and read their state and logs, and nothing
+#      else. The agent's user then needs no docker group (which is as powerful as root), and is taken
+#      out of it if it was in it
 #   2. reads the server's host key fingerprint over YOUR login, which you have already verified,
 #      so there's nothing to compare by hand
 #   3. adds the server to the fleet with that fingerprint, and pulls once
@@ -28,13 +33,14 @@ say() { printf '%s\n' "$*"; }
 fail() { printf 'fleet install: %s\n' "$*" >&2; exit 1; }
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 
-NAME=""; LOGIN=""; TARGET="holmes"; ADDRESS=""; FROM=""; GROUPS_TOO=1
+NAME=""; LOGIN=""; TARGET="holmes"; ADDRESS=""; FROM=""; GROUPS_TOO=1; DOCKER_GW=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --user) TARGET="${2:?--user needs a value}"; shift 2 ;;
         --address) ADDRESS="${2:?--address needs a value}"; shift 2 ;;
         --from) FROM="${2:?--from needs a value}"; shift 2 ;;
         --no-groups) GROUPS_TOO=""; shift ;;
+        --no-docker-gateway) DOCKER_GW=""; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) fail "unknown option $1 (see ./fleet install --help)" ;;
         *)
@@ -93,15 +99,108 @@ ssh $SSH_OPTS -o ControlMaster=yes -o ControlPersist=300 -fN "$DEST" || fail "co
 mkdir "$CM/pkg" "$CM/pkg/holmes_node"
 cp holmes_node/*.py holmes_node/install.sh "$CM/pkg/holmes_node/"   # the agent only: no caches, no tests
 {
-    printf "TARGET='%s'; KEY='%s'; FROM='%s'; GROUPS_TOO='%s'\n" "$TARGET" "$KEY" "$FROM" "$GROUPS_TOO"
+    printf "TARGET='%s'; KEY='%s'; FROM='%s'; GROUPS_TOO='%s'; DOCKER_GW='%s'\n" \
+        "$TARGET" "$KEY" "$FROM" "$GROUPS_TOO" "$DOCKER_GW"
     cat <<'EOS'
 set -eu
 D=$(cd "$(dirname "$0")" && pwd)
 say() { printf "%s\n" "$*"; }
 set -- --key "$KEY"
 [ -z "$FROM" ] || set -- "$@" --from "$FROM"
+docker_socket() {
+    for s in /run/docker.sock /var/run/docker.sock /run/podman/podman.sock; do
+        if [ -S "$s" ]; then echo "$s"; return; fi
+    done
+}
+# The read-only Docker gateway (holmes_node/docker_gateway.py), as the system service holmes-docker-gateway
+docker_gateway() {
+    SOCK=$(docker_socket)
+    [ -n "$SOCK" ] || return 0
+    SG=$(stat -c %G "$(readlink -f "$SOCK")")
+    if [ "$SG" = root ]; then
+        say "Containers: $SOCK belongs to the group root, so no read-only gateway for it (memory and CPU of containers are still watched)."
+        return 0
+    fi
+    PY=""
+    for p in /usr/bin/python3 /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10 \
+             /usr/bin/python3.9 /usr/bin/python3.8 /usr/local/bin/python3; do
+        if [ -x "$p" ] && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 7))' 2>/dev/null; then PY=$p; break; fi
+    done
+    [ -n "$PY" ] || { say "Containers: no Python 3.7+ in /usr/bin for the Docker gateway; skipped."; return 0; }
+    NOLOGIN=/usr/sbin/nologin; [ -x "$NOLOGIN" ] || NOLOGIN=/sbin/nologin; [ -x "$NOLOGIN" ] || NOLOGIN=/bin/false
+    if ! id holmes-gw >/dev/null 2>&1; then
+        sudo useradd --system --no-create-home --home-dir /nonexistent --shell "$NOLOGIN" holmes-gw
+    fi
+    # Root-owned, outside the agent's home: the agent's user can't change what the gateway runs.
+    sudo install -d -m 0755 -o root -g root /usr/local/lib/holmes-docker-gateway
+    sudo install -m 0644 -o root -g root "$D/holmes_node/docker_gateway.py" /usr/local/lib/holmes-docker-gateway/
+    AG=$(id -gn "$TARGET")
+    sudo tee /etc/systemd/system/holmes-docker-gateway.socket >/dev/null <<UNIT
+[Unit]
+Description=Read-only Docker access for holmes-node (socket for the group $AG)
+
+[Socket]
+ListenStream=/run/holmes-docker-gateway/docker.sock
+SocketUser=root
+SocketGroup=$AG
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+UNIT
+    sudo tee /etc/systemd/system/holmes-docker-gateway.service >/dev/null <<UNIT
+[Unit]
+Description=Read-only Docker access for holmes-node: lists containers, reads their state and logs
+Requires=holmes-docker-gateway.socket
+After=docker.service podman.service
+
+[Service]
+ExecStart=$PY -I /usr/local/lib/holmes-docker-gateway/docker_gateway.py --upstream $SOCK
+User=holmes-gw
+Group=holmes-gw
+SupplementaryGroups=$SG
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+MemoryMax=128M
+TasksMax=64
+Restart=on-failure
+UNIT
+    sudo systemctl daemon-reload
+    sudo systemctl stop holmes-docker-gateway.service 2>/dev/null || true   # an upgrade: the next read starts the new one
+    sudo systemctl enable --quiet holmes-docker-gateway.socket
+    sudo systemctl restart holmes-docker-gateway.socket
+    say "Containers: read-only Docker gateway for $TARGET (lists containers, reads their state and logs; nothing else)."
+    if id -nG "$TARGET" | tr " " "\n" | grep -qx "$SG"; then
+        sudo gpasswd -d "$TARGET" "$SG" >/dev/null
+        changed="$changed -$SG"
+        say "Took $TARGET out of the group $SG, which is as powerful as root: the gateway gives it what it needs."
+    fi
+}
 if [ "$(id -un)" = "$TARGET" ]; then
     sh "$D/holmes_node/install.sh" "$@"
+    if [ -n "$(docker_socket)" ] && [ -n "$DOCKER_GW" ]; then
+        say "Containers: the read-only Docker gateway needs sudo; install with a login that has it to add the gateway."
+    fi
 else
     command -v sudo >/dev/null 2>&1 || { say "The agent runs as $TARGET, not you: that needs sudo here (or log in as $TARGET)."; exit 1; }
     if ! id "$TARGET" >/dev/null 2>&1; then
@@ -122,6 +221,7 @@ else
         done
         [ -z "$changed" ] || say "Added $TARGET to:$changed (read-only: the journal and /var/log)."
     fi
+    [ -z "$DOCKER_GW" ] || docker_gateway
     sudo loginctl enable-linger "$TARGET" 2>/dev/null || true
     if [ -n "$changed" ]; then  # services get their groups from the user's service manager: restart it
         sudo systemctl try-restart "user@$(id -u "$TARGET").service" 2>/dev/null || true
