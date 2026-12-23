@@ -30,6 +30,11 @@ x-hardened: &hardened
   extra_hosts:
     - host.docker.internal:host-gateway     # servers reachable only from this machine: add them as user@host.docker.internal
   init: false                               # the image runs tini already
+  logging:                                  # container logs: at most 3 x 10 MB per service
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
 
 x-hints: &hints                             # what ./fleet and the UI tell you to run
   HOLMES_FLEET_CMD: ./fleet
@@ -49,6 +54,12 @@ services:
     volumes:
       - fleet-data:/data
       - /etc/localtime:/etc/localtime:ro      # times in your timezone
+    healthcheck:                              # healthy = it finished a round of pulls in the last 5 min
+      test: ["CMD", "python", "-c", "import json,time,sys; s=json.load(open('/data/puller.json')); sys.exit(time.time()-s['ts']>300)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 3
     mem_limit: 512m
 
   investigator:

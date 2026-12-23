@@ -33,8 +33,8 @@ changes below. Every other file, including the rest of `holmes/`, `server.py`, `
 | Changed | `docker-compose.yaml` | Replaced upstream's single prebuilt-image service with a hardened `agent` + `ui` stack that can see the host |
 | Added / changed | `holmes/utils/secret_guard.py`, `holmes/core/tools.py`, `holmes/plugins/toolsets/bash/common/bash.py`, `server.py` | Opt-in `HOLMES_PROTECT_SECRETS`: tools run without the agent's credentials in their environment, the server is non-dumpable, and its keys and kubeconfig token are redacted from tool output. Enabled by both compose files and `run.sh` |
 | Added | `docker-compose.prod.yaml`, `local-sre/config.prod.yaml`, `local-sre/server-setup.sh`, `local-sre/k8s/`, `local-sre/PRODUCTION.md` | Production / internal-server stack: read-only Docker socket proxy, API key and UI logins, audit log, resource limits, read-only Kubernetes identity |
-| Added | `holmes_node/`, `tests/holmes_node/` | **Fleet node agent (in development).** Runs on each server as a non-root user with only the Python standard library. Finds every app (systemd, Docker, Podman) and where it logs, watches them, captures evidence, and answers the control plane over SSH with read-only, allow-listed requests. Enforces a local path policy that refuses credential files. Non-root installer included. See [Fleet SRE](#fleet-sre-in-development) |
-| Added | `holmes_fleet/`, `tests/holmes_fleet/` | **Fleet control plane (in development).** Adds servers with pinned host keys, pulls their signals and evidence over SSH, groups them into incidents (dedupe, correlation, reopen, auto-resolve, server unreachable), and keeps everything in one portable store (SQLite + files). The investigator runs Holmes on high and critical incidents (and any an engineer asks for), with read-only tools on the servers, stores a structured report, and answers questions about an incident. A small web server (standard library only) serves the UI and its API, with username/password logins. Rule and log-source changes and new servers asked for in the UI are carried out by the puller; incidents can be marked as noise |
+| Added | `holmes_node/`, `tests/holmes_node/` | **Fleet node agent.** Runs on each server as a non-root user with only the Python standard library. Finds every app (systemd, Docker, Podman) and where it logs, watches them, captures evidence, and answers the control plane over SSH with read-only, allow-listed requests. Enforces a local path policy that refuses credential files. Non-root installer included. See [Fleet SRE](#fleet-sre) |
+| Added | `holmes_fleet/`, `tests/holmes_fleet/` | **Fleet control plane.** Adds servers with pinned host keys, pulls their signals and evidence over SSH, groups them into incidents (dedupe, correlation, reopen, auto-resolve, server unreachable), and keeps everything in one portable store (SQLite + files). The investigator runs Holmes on high and critical incidents (and any an engineer asks for), with read-only tools on the servers, stores a structured report, and answers questions about an incident. A small web server (standard library only) serves the UI and its API, with username/password logins. Rule and log-source changes and new servers asked for in the UI are carried out by the puller; incidents can be marked as noise |
 | Added | `local-sre/fleet-ui/` | **Fleet UI** (Preact): incidents with filters and search, incident detail (AI report, chat, evidence with charts and highlighted logs, timeline), servers and their apps, what each agent can't see and how to grant it; alert rules per server and per app, log sources, mark as noise, add and remove servers |
 | Added | `fleet`, `docker-compose.fleet.yaml`, `local-sre/fleet.Dockerfile`, `fleet.env.example` | The control plane as three containers (puller, investigator, UI): `./fleet start`, then `./fleet <command>` or the UI |
 | Added | `local-sre/FLEET_PLAN.md`, `local-sre/FLEET_FEATURES.md` | Design, build phases, features and responsibilities for the fleet setup |
@@ -89,7 +89,7 @@ ssh -L 8088:127.0.0.1:8088 you@server   # from your laptop, then open http://127
 [`local-sre/PRODUCTION.md`](local-sre/PRODUCTION.md) covers users, Kubernetes access, self-hosted
 models, building images once for many servers, and exactly what the agent can and can't do.
 
-## Fleet SRE (in development)
+## Fleet SRE
 
 The next step turns this from an assistant you ask into an SRE that watches your servers and opens
 incidents on its own. One **control plane** (the AI, the incidents and the UI) watches about 10
@@ -106,8 +106,8 @@ Linux servers, cloud or on-premises:
 
 What works today: the server agent, and a control plane that pulls from the servers, turns what
 they detect into incidents, has the AI investigate them, and shows it all in a web UI where you can
-also ask the AI about an incident, tune the alert rules, mark noise and add servers. Notifications
-(Slack, email) come next.
+also ask the AI about an incident, tune the alert rules, mark noise and add servers. One command
+installs the agent on a server and adds it. Notifications (Slack, email) are planned for later.
 
 ### Quick start
 
@@ -124,28 +124,63 @@ Then open **http://127.0.0.1:8090**. The UI listens on this machine's loopback a
 another machine, tunnel to it: `ssh -L 8090:127.0.0.1:8090 you@control-plane`, then open the same
 address there. Another port: `FLEET_UI_PORT=9000 ./fleet start`.
 
-**2. Install the agent on each server**, as the user that should run it: never root; a dedicated
-`holmes` user with shell `/bin/sh` is best. `./fleet key` prints the exact line:
+**2. Install the agent on each server and add it**: one command from the control plane, with your
+own SSH login to the server (your keys, your `~/.ssh/config`) and sudo there:
+
+```bash
+./fleet install web-01 you@10.0.0.5          # another SSH port: you@10.0.0.5:2222
+```
+
+It creates the user `holmes` if it is missing (no password; shell `/bin/sh`) and adds it to the
+read-only log groups `systemd-journal` and `adm`. It lets that user run services at boot, copies
+`holmes_node` over and runs its installer **as `holmes`, never as root**. The installer starts the
+watcher and adds the control plane's key, locked so it can only run `holmes-node serve`: no shell, no
+port forwarding. Then the server is added: its host key fingerprint is read over your own login (which
+your SSH has already verified), so there is nothing to compare by hand. Options: `--user NAME` for
+another agent user, `--from 203.0.113.7` to accept the control plane's key only from its address,
+`--address holmes@NAME` when the control plane reaches the server by another name than you do (a Host
+alias, a jump host). See `./fleet install --help`.
+
+**Upgrade** the agent the same way: pull the new code here, then run the same `./fleet install` for
+each server; its settings, data and pinned key are kept. Remove it on the server with
+`sh ~/.local/share/holmes-node/lib/holmes_node/install.sh --uninstall` as `holmes`.
+
+Without sudo on the server, or to do it by hand: as the user that runs the agent,
 
 ```bash
 ./fleet key                                   # shows: sh holmes_node/install.sh --key "ssh-ed25519 ..."
 scp -r holmes_node holmes@10.0.0.5:
 ssh holmes@10.0.0.5 'sh holmes_node/install.sh --key "ssh-ed25519 AAAA... holmes-control-plane"'
+./fleet add web-01 holmes@10.0.0.5            # or in the UI under Servers
 ```
 
-The installer starts the watcher as a service and adds the control plane's key, locked so it can only
-run `holmes-node serve`: no shell, no port forwarding. If the user can't run services at boot, it
-prints the one `sudo` command an admin needs to run. Upgrade by running it again; remove with
-`--uninstall`.
+`add` (and **Servers → Add a server** in the UI) shows the server's host key fingerprint: compare it
+with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server before it is pinned.
 
-**3. Add the server**: in the UI under **Servers**, or on the command line. Either way it shows the
-server's host key fingerprint: compare it with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on
-the server, then it is pinned. (You can also add the server first: if the agent isn't installed yet,
-the UI shows the exact install command.)
+Servers need Linux with systemd, `sshd`, and Python 3.7 or newer (`python3`; on RHEL/Rocky/Alma 8
+also `python39`). If the agent's watcher ever stops, or never started (for example the user can't run
+services at boot), the control plane opens a **"nothing is being watched"** incident for that server
+and closes it when the watcher runs again, so a silent server never looks like a healthy one.
 
-```bash
-./fleet add web-01 holmes@10.0.0.5
-```
+### Going live: checklist
+
+1. **Control plane host**: a machine or small VM that stays on (2 CPUs, 2 GB RAM, disk for the
+   evidence, which is kept until deleted), with outgoing SSH to every server and HTTPS to your LLM
+   provider. Nothing connects to it.
+2. `cp fleet.env.example fleet.env`: set `MODEL` and the API key; adjust the spending limits
+   (`FLEET_AI_*`) if you want. Then `./fleet start` and `./fleet user add NAME` for each engineer.
+3. `./fleet install NAME you@HOST` for each server. Add `--from <control plane address>` where
+   the control plane has a fixed address.
+4. Check `./fleet`: every server `ok`, watcher `running`, no "nothing is being watched" incidents.
+   On each server's page in the UI, **What the agent can't see** lists anything still missing (for
+   example access to Docker, which you grant only if you accept what it means).
+5. **Backups**: everything is in one Docker volume. Back it up daily, e.g. with cron:
+   `0 3 * * * cd /path/to/Holmes-agent && ./fleet backup /backups/fleet-$(date +\%a).tar.gz`
+   (keeps a week; the file contains the control plane's SSH key, so keep it private). To move the
+   control plane: `./fleet backup`, copy the file, `./fleet restore FILE` on the new host.
+6. **Watch the control plane too**, so a full disk or memory trouble there opens an incident like on
+   any other server: `./fleet install control you@localhost --address holmes@host.docker.internal`
+   (the containers reach their host by that name).
 
 ### Every day
 

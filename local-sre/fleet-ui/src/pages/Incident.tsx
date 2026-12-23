@@ -4,7 +4,7 @@ import { Ago, Notice, SeverityBadge, Spinner, StatusBadge } from "../components/
 import { Evidence } from "../components/Evidence";
 import { ruleLabel } from "../components/Rules";
 import { Markdown } from "../components/Markdown";
-import { duration, fullTime, href, money, ruleName, useTick, usePoll, when } from "../util";
+import { CONTROL_PLANE_RULES, duration, fullTime, href, money, ruleName, useTick, usePoll, when } from "../util";
 
 /** Why queued work isn't moving, if the AI can't run (the banner at the top says how to fix it). */
 function AiBlocked({ ai }: { ai: AiStatus }) {
@@ -77,6 +77,8 @@ function AiSection({ inc, act, busy }: { inc: IncidentDetail; act: (a: "investig
         <p class="muted">
           {inc.category === "connectivity"
             ? "Not investigated automatically: when a server can't be reached the AI could only say so. Investigate once it answers again, or now."
+            : inc.category === "monitoring"
+              ? "Not investigated automatically: the agent's watcher on this server has stopped, so start it again (see the timeline for how). Nothing on this server is recorded until then."
             : inc.severity === "high" || inc.severity === "critical"
               ? "Not investigated yet."
               : `Not investigated automatically (only high and critical incidents are). Investigate it if you want the AI's view.`}
@@ -257,8 +259,8 @@ export function IncidentPage({ id }: { id: number }) {
   const apps = inc.subjects.filter((s) => s.kind === "app");
   const resolved = inc.status === "resolved";
   const noise = inc.resolved_by === "noise";
-  // what marking it as noise would mute: each alert in it, once (never "server unreachable")
-  const alerts = [...new Map(inc.signals.filter((s) => s.rule !== "server_unreachable").map((s) => [
+  // what marking it as noise would mute: each alert in it, once (never "server unreachable" or "watcher stopped")
+  const alerts = [...new Map(inc.signals.filter((s) => !CONTROL_PLANE_RULES.includes(s.rule)).map((s) => [
     `${s.rule}:${s.subject.kind}:${s.subject.id}`,
     ruleLabel(s.rule) + (s.subject.kind === "host" ? "" : ` (${s.subject.name})`),
   ])).values()];

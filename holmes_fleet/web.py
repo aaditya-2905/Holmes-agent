@@ -659,8 +659,8 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "noise":
             result = incidents.mark_noise(store, incident_id, by=user)
             if result == "connectivity":
-                raise HttpError(400, "a server that can't be reached is never noise: fix the connection, "
-                                     "or remove the server")
+                raise HttpError(400, "a server that can't be reached, or isn't being watched, is never noise: "
+                                     "fix the connection or start the watcher again, or remove the server")
         elif action == "unmute":
             result = incidents.unmute(store, incident_id, by=user)
         else:

@@ -13,9 +13,11 @@ Each new signal is placed, in order:
 An incident resolves on its own once nothing in it is firing and it has been
 quiet: 10 minutes after its alerts cleared, or 60 minutes after a one-off
 event (OOM kill, crash) with nothing new. A server that can't be pulled for 2
-minutes becomes a "server unreachable" incident, closed when it answers again.
-High and critical incidents are marked for automatic investigation, except
-"server unreachable": the AI could only repeat that the server can't be reached.
+minutes becomes a "server unreachable" incident, closed when it answers again;
+one that answers but whose watcher has stopped becomes a "nothing is being
+watched" incident, closed when the watcher runs again. High and critical
+incidents are marked for automatic investigation, except these two: the AI
+could only repeat that the server can't be reached or isn't being watched.
 
 An incident marked as noise is resolved and its alerts are muted: they are
 still pulled and recorded, filed with that incident, but they open nothing and
@@ -49,7 +51,11 @@ CATEGORY = {
     "container_died": "crash", "app_restarted": "crash", "unit_failed": "crash", "restart_loop": "crash",
     "error_burst": "errors",
     "server_unreachable": "connectivity",
+    "watcher_stopped": "monitoring",
 }
+# Raised by the control plane itself: never investigated automatically, never noise.
+CONTROL_PLANE_RULES = ("server_unreachable", "watcher_stopped")
+NOT_AUTOMATIC = ("connectivity", "monitoring")
 TITLES = {
     "oom_kill": "{name} ran out of memory (OOM kill)",
     "container_died": "{name} crashed",
@@ -68,6 +74,7 @@ TITLES = {
     "app_cpu": "{name} uses a lot of CPU",
     "app_memory_pressure": "{name} is under memory pressure",
     "server_unreachable": "server can't be reached",
+    "watcher_stopped": "nothing is being watched (the holmes-node watcher stopped)",
 }
 HOST_KINDS = ("host", "disk", "server")
 
@@ -110,6 +117,7 @@ class IncidentEngine:
         now = self.clock()
         for server in self.store.servers():
             self._reachability(server, now)
+            self._watching(server, now)
         with self.store.tx() as db:
             rows = db.execute(
                 "SELECT * FROM signals WHERE incident_id IS NULL ORDER BY server, ts, seq").fetchall()
@@ -207,7 +215,7 @@ class IncidentEngine:
             severity = sig["severity"]
             title = title_for(sig["server"], sig["rule"], sig["subject_name"])
         investigation = inc["investigation"]
-        if investigation == "none" and severity in ("high", "critical") and cat != "connectivity":
+        if investigation == "none" and severity in ("high", "critical") and cat not in NOT_AUTOMATIC:
             investigation = "wanted"
         db.execute(
             "UPDATE incidents SET subjects=?, categories=?, firing=?, severity=?, title=?, investigation=?, "
@@ -243,12 +251,14 @@ class IncidentEngine:
 
     # ------------------------------------------------------ reachability
 
+    def _firing(self, server: Server, fp: str) -> bool:
+        return bool(self.store.query(
+            "SELECT id FROM incidents WHERE server=? AND status IN ('open','investigating','investigated',"
+            "'acknowledged') AND firing LIKE ?", (server.name, f'%"{fp}"%')))
+
     def _reachability(self, server: Server, now: float) -> None:
         """Synthetic signals for a server that can't be pulled, and when it is back."""
-        fp = f"server_unreachable:server:{server.name}"
-        firing = self.store.query(
-            "SELECT id FROM incidents WHERE server=? AND status IN ('open','investigating','investigated',"
-            "'acknowledged') AND firing LIKE ?", (server.name, f'%"{fp}"%'))
+        firing = self._firing(server, f"server_unreachable:server:{server.name}")
         down = server.unreachable_since is not None and now - server.unreachable_since >= UNREACHABLE_AFTER
         if down and not firing:
             severity = "critical" if server.error_kind == "host_key" else "high"
@@ -261,6 +271,31 @@ class IncidentEngine:
                 "id": f"reachable-{int(now)}", "ts": now, "rule": "server_unreachable", "status": "resolved",
                 "severity": "high", "subject": ("server", server.name, server.name),
                 "message": "the server answers again"}, now)
+
+    def _watching(self, server: Server, now: float) -> None:
+        """Synthetic signals for a server that answers but whose watcher isn't running: nothing there is
+        recorded, so without this a dead watcher would look like a quiet server. Unknown while unreachable."""
+        state = (server.watcher or {}).get("state")
+        if server.unreachable_since is not None or not isinstance(state, str):
+            return
+        # its own subject: after a reboot it must not be folded into the "server unreachable" incident
+        subject = ("agent", "holmes-node", "holmes-node")
+        firing = self._firing(server, "watcher_stopped:agent:holmes-node")
+        if state != "running" and not firing:
+            last = (server.watcher or {}).get("last_check")
+            since = float(last) if isinstance(last, (int, float)) and 0 < last <= now else server.added_at
+            what = "has never started" if state == "never started" else "is not running"
+            self.store.add_local_signal(server.name, {
+                # the id is stable while it stays stopped, so resolving it by hand doesn't reopen it every pull
+                "id": f"watcher-stopped-{int(since)}", "ts": min(since, now), "rule": "watcher_stopped",
+                "status": "firing", "severity": "high", "subject": subject,
+                "message": f"the watcher {what}, so nothing on {server.name} is recorded. As its user there: "
+                           "systemctl --user status holmes-node (why: journalctl --user -u holmes-node); "
+                           "or install it again"}, now)
+        elif state == "running" and firing:
+            self.store.add_local_signal(server.name, {
+                "id": f"watcher-running-{int(now)}", "ts": now, "rule": "watcher_stopped", "status": "resolved",
+                "severity": "high", "subject": subject, "message": "the watcher is running again"}, now)
 
 
 # ------------------------------------------------------- operator actions
@@ -324,8 +359,8 @@ def resolve(store: Store, incident_id: int, now: Optional[float] = None, by: Opt
 
 
 def _fingerprints(db, incident_id: int) -> List[str]:
-    rows = db.execute("SELECT DISTINCT fingerprint FROM signals WHERE incident_id=? AND rule != 'server_unreachable' "
-                      "ORDER BY fingerprint", (incident_id,)).fetchall()
+    rows = db.execute("SELECT DISTINCT fingerprint FROM signals WHERE incident_id=? AND rule NOT IN (?, ?) "
+                      "ORDER BY fingerprint", (incident_id,) + CONTROL_PLANE_RULES).fetchall()
     return [r["fingerprint"] for r in rows]
 
 
@@ -347,7 +382,7 @@ def mark_noise(store: Store, incident_id: int, by: str, now: Optional[float] = N
         if inc["resolved_by"] == "noise":
             return "already"
         fingerprints = _fingerprints(db, incident_id)
-        if not fingerprints:  # only "server unreachable": that is never noise
+        if not fingerprints:  # only "server unreachable" or "watcher stopped": never noise
             return "connectivity"
         for fp in fingerprints:
             db.execute("INSERT OR REPLACE INTO mutes (server, fingerprint, incident_id, created_by, created_at) "

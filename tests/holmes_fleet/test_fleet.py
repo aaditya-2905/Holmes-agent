@@ -309,7 +309,8 @@ def test_overview_and_show(tmp_path, node, monkeypatch):
     cli.overview(store, out)
     text = out.getvalue()
     assert "web-01" in text and "holmes@10.0.0.5" in text and "ok" in text
-    assert "OPEN INCIDENTS (1)" in text and "NOT RUNNING" in text
+    assert "OPEN INCIDENTS (2)" in text and "NOT RUNNING" in text
+    assert "nothing is being watched" in text  # this test agent's watcher never started
     out = io.StringIO()
     assert cli.cmd_show(store, type("A", (), {"id": sig.id})(), out) == 0
     assert "signal.json" in out.getvalue() and "oom kill" in out.getvalue()

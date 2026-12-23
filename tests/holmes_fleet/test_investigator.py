@@ -475,14 +475,15 @@ def test_timeout_stops_the_investigation(node_fleet, monkeypatch):
     signal("container_died")
     inc = _incident(store)
     investigations.request(store, inc["id"])
-    real = FleetTools.servers
+    real = FleetTools.incident_history
 
     def slow(self, params):
         time.sleep(0.5)
         return real(self, params)
 
-    monkeypatch.setattr(FleetTools, "servers", slow)
-    fake = FakeLLM([{"tools": [("fleet_servers", {})]}] * 50)
+    monkeypatch.setattr(FleetTools, "incident_history", slow)
+    # different arguments each time: Holmes answers a repeated identical call itself, without the tool
+    fake = FakeLLM([{"tools": [("fleet_incident_history", {"days": d})]} for d in range(1, 51)])
     try:
         llm, model = _llm(fake)
         Investigator(store, llm, model, Limits(timeout_minutes=0.02), connect=connect).run_once()  # ~1 s

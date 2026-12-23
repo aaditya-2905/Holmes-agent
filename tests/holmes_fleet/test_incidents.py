@@ -196,6 +196,66 @@ def test_host_key_change_is_critical(fleet):
     assert incidents.get(store, incident_id)["severity"] == "critical"
 
 
+def test_stopped_watcher_is_an_incident(fleet):
+    store, engine, clock, signal = fleet
+    assert engine.process().opened == []  # never pulled yet: unknown, nothing raised
+    store.update_server("web-01", watcher={"state": "running", "last_check": clock.t})
+    assert engine.process().opened == []
+    clock.t += 600
+    store.update_server("web-01", watcher={"state": "not running", "last_check": clock.t - 400})
+    [incident_id] = engine.process().opened
+    inc = incidents.get(store, incident_id)
+    assert inc["title"] == "web-01: nothing is being watched (the holmes-node watcher stopped)"
+    assert inc["severity"] == "high" and inc["category"] == "monitoring"
+    assert inc["investigation"] == "none"  # not automatic: the AI could only say the watcher stopped
+    assert inc["opened_at"] == clock.t - 400  # since its last check
+    assert "systemctl --user status holmes-node" in incidents.timeline(store, incident_id)[0]["text"]
+    assert engine.process().opened == [] and engine.process().updated == []  # not raised twice
+    assert incidents.mark_noise(store, incident_id, "alice") == "connectivity"  # never noise
+
+    # unreachable: the watcher's state is unknown, so the incident is left as it is
+    store.update_server("web-01", unreachable_since=clock.t)
+    clock.t += 60
+    engine.process()
+    assert json.loads(incidents.get(store, incident_id)["firing"])
+    store.update_server("web-01", unreachable_since=None, watcher={"state": "running", "last_check": clock.t})
+    engine.process()
+    assert json.loads(incidents.get(store, incident_id)["firing"]) == []
+    clock.t += QUIET_AFTER_CLEAR + 1
+    assert engine.process().resolved == [incident_id]
+
+
+def test_watcher_that_never_started_and_manual_resolve(fleet):
+    store, engine, clock, signal = fleet
+    store.update_server("db-01", watcher={"state": "never started"})
+    [incident_id] = engine.process().opened
+    assert "has never started" in incidents.timeline(store, incident_id)[0]["text"]
+    assert incidents.resolve(store, incident_id, by="alice") == "resolved"
+    for _ in range(3):  # resolved by hand while it is still stopped: not reopened on every pull
+        clock.t += 30
+        result = engine.process()
+        assert result.opened == [] and result.reopened == []
+    # a host problem on the same server is a separate incident, not merged into this one
+    signal("host_memory", server="db-01")
+    [other] = engine.process().opened
+    assert other != incident_id
+
+
+def test_reboot_without_the_watcher_is_its_own_incident(fleet):
+    store, engine, clock, signal = fleet
+    store.update_server("web-01", watcher={"state": "running", "last_check": clock.t})
+    store.update_server("web-01", unreachable_since=clock.t, error_kind="unreachable", last_error="no answer")
+    clock.t += UNREACHABLE_AFTER
+    [down] = engine.process().opened
+    clock.t += 60  # back up, but the watcher didn't come back with it
+    store.update_server("web-01", unreachable_since=None, error_kind=None, last_error=None,
+                        watcher={"state": "not running", "last_check": clock.t - 90})
+    [stopped] = engine.process().opened
+    assert stopped != down
+    assert incidents.get(store, stopped)["title"].endswith("nothing is being watched (the holmes-node watcher stopped)")
+    assert json.loads(incidents.get(store, down)["firing"]) == []  # the unreachable one cleared
+
+
 def test_operator_actions(fleet):
     store, engine, clock, signal = fleet
     signal("oom_kill", "event", API, "critical", evidence=True)

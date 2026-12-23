@@ -51,6 +51,8 @@ export function money(usd: number): string {
 }
 
 export const ruleName = (rule: string) => rule.replace(/_/g, " ");
+/** Alerts the control plane raises itself: never noise, never investigated automatically. */
+export const CONTROL_PLANE_RULES = ["server_unreachable", "watcher_stopped"];
 
 // --------------------------------------------------------------- wording
 

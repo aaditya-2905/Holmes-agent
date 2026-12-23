@@ -91,7 +91,7 @@ A Podman container started by a systemd unit is merged into that unit's app.
 - **What starts one:**
   - high and critical incidents, automatically, once each, after a short settle time: at least 1 minute, and until the "after" logs are in, at most 5 minutes;
   - any incident, when an engineer runs `investigate N`, which goes first and ignores the limits.
-  - "Server unreachable" incidents are not automatic: the AI could only say the server can't be reached.
+  - "Server unreachable" and "nothing is being watched" incidents are not automatic: the AI could only say the server can't be reached or its watcher stopped.
 - **Limits** (`FLEET_AI_*` in `fleet.env`):
   - at most 6 automatic investigations an hour, and none once $10 has been spent in the last 24 h; the others wait while their incident is open;
   - per investigation, 30 LLM calls and 10 minutes;
@@ -131,14 +131,14 @@ A Podman container started by a systemd unit is merged into that unit's app.
 - **The puller does it, the server decides.** The UI writes a change to the store; the puller carries it out within a second: `config.get`, apply the change, `config.set`, then reads the config and inventory back so the page shows the result. The agent checks the file again against its own policy (log paths must look like logs, under allowed folders, never credentials), and a server can refuse every change with `"remote_changes": false`.
 - **A change is a small patch, not the whole file** ("host memory: fires above 85"), so two engineers changing different rules don't overwrite each other, and hand edits on the server are kept. The control plane checks it before queueing (with the agent's own validation, plus: an alert must clear at or below where it fires), so a mistake is shown at once.
 - **Adding a server** is two steps: the puller reads the server's host key and the page shows its fingerprint to compare (`ssh-keygen -lf …` on the server); only after "It's the same" is the key pinned, checked again against the server, and the first pull made. If the agent isn't installed yet, the page shows the exact `install.sh` command with the control plane's key.
-- **Mark as noise** (control plane only): the incident is resolved and its alerts are muted. They are still pulled and filed with that incident, with a count, but they open and reopen nothing. Undo on the incident or on the server's page. "Server unreachable" is never noise. To make an alert fire less instead, change its rule.
+- **Mark as noise** (control plane only): the incident is resolved and its alerts are muted. They are still pulled and filed with that incident, with a count, but they open and reopen nothing. Undo on the incident or on the server's page. "Server unreachable" and "nothing is being watched" are never noise. To make an alert fire less instead, change its rule.
 - Banners say when the puller or the investigator isn't running or the AI isn't set up, with the command that fixes it. The page follows the system's light or dark setting and works on a phone.
 
 ## Phases
 
 | Phase | Scope | Status |
 |---|---|---|
-| **1a** | `holmes_node` package (stdlib only, Python ≥ 3.8): host info, app discovery from cgroups + systemd + Docker/Podman APIs, dynamic log-source discovery, capability report, local path policy, `holmes-node inventory` CLI | **done**: `python3 -m holmes_node inventory [APP]`, tests in `tests/holmes_node/` |
+| **1a** | `holmes_node` package (stdlib only, Python ≥ 3.7): host info, app discovery from cgroups + systemd + Docker/Podman APIs, dynamic log-source discovery, capability report, local path policy, `holmes-node inventory` CLI | **done**: `python3 -m holmes_node inventory [APP]`, tests in `tests/holmes_node/` |
 | **1b** | Sampler + rules engine (host memory/CPU/PSI/disk, per-app memory/CPU/OOM, unit failed, container died/restarting, error-rate in logs) → signals + evidence spool | **done**: `python3 -m holmes_node` (overview), `watch`, `signals` |
 | **1c** | `holmes-node serve` JSON-RPC over stdio: `hello`, `inventory`, `signals.since(cursor)`, `evidence.list`/`evidence.get`, `logs.tail`, `tools.list`/`tool.run` (15 allow-listed read-only tools), `config.get`/`config.set` (policy-checked; servers can lock it with `"remote_changes": false`); every call written to `audit.log` | **done**: tested over a real sshd with the locked-down key |
 | **1d** | Install script (non-root: user service + linger, or system unit with `User=`), `authorized_keys` line generator | **done**: `sh holmes_node/install.sh --key …`, `holmes-node authorize` |
@@ -147,4 +147,5 @@ A Podman container started by a systemd unit is merged into that unit's app.
 | **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | **done**: second container (`investigator`), `./fleet investigate N`, report in `./fleet incident N` |
 | **3a** | UI: logins, Incidents (list, filters, detail with report/evidence/timeline), Servers (apps, log sources, capabilities), actions, chat about an incident | **done**: `./fleet user add NAME`, http://127.0.0.1:8090 (third container, `ui`) |
 | **3b** | From the UI: edit rules and log sources per app (through holmes-node's policy-checked `config.set`), mark as noise, add a server | **done**: carried out by the puller (`holmes_fleet/changes.py`), schema 5 |
+| **3c** | Ready for real servers: `./fleet install NAME you@HOST` (install or upgrade with the operator's own login, host key read over it), "nothing is being watched" incidents, Python 3.7+, health checks and capped container logs, go-live checklist in the README | **done**: `local-sre/fleet-install.sh` |
 | **4** | Notifications (Slack/email), mTLS transport, Kubernetes clusters | |

@@ -79,13 +79,20 @@ if [ -n "$UNINSTALL" ]; then
 fi
 
 # ---- 1. python and files
+# python3 first; then versioned ones, which is where e.g. RHEL 8 puts a newer Python (python3 stays 3.6 there)
 PY=""
-for candidate in /usr/bin/python3 /usr/local/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
-    if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then
+for candidate in /usr/bin/python3 /usr/local/bin/python3 "$(command -v python3 2>/dev/null || true)" \
+        /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 \
+        /usr/bin/python3.8 /usr/local/bin/python3.12 /usr/local/bin/python3.11 /usr/local/bin/python3.10 \
+        /usr/local/bin/python3.9 /usr/local/bin/python3.8; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 7))' 2>/dev/null; then
         PY="$candidate"; break
     fi
 done
-[ -n "$PY" ] || fail "needs Python 3.8 or newer (python3). Install it with the distro's package manager."
+[ -n "$PY" ] || fail "needs Python 3.7 or newer. Install it with the distro's package manager, then run this again:
+  RHEL, Rocky, Alma 8:   sudo dnf install python39
+  Ubuntu 18.04:          sudo apt install python3.8
+  Others:                the python3 package"
 [ -f "$SRC/cli.py" ] && [ -f "$SRC/__init__.py" ] || fail "run the install.sh that sits inside the holmes_node folder"
 
 mkdir -p "$LIB" "$BIN_DIR"

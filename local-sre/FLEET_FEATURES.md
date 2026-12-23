@@ -113,6 +113,8 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Every request from the control plane recorded on the server (`audit.log`) | ✅ |
 | Config changes from the control plane are validated; a server can refuse them (`"remote_changes": false`) | ✅ |
 | Non-root install, upgrade and uninstall in one script: user service with linger, or a system unit with `User=` | ✅ |
+| One command from the control plane installs or upgrades the agent with the operator's own login (`./fleet install NAME you@HOST`): creates the agent's user and read-only log groups with sudo, runs the installer as that user, and pins the host key read over the operator's verified login | ✅ |
+| Runs on Python 3.7 or newer (Amazon Linux 2, Debian 10, Ubuntu 20.04, RHEL 8 with `python39`, and newer) | ✅ |
 
 ### 6. Incidents (control plane)
 
@@ -123,9 +125,10 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Statuses: open → investigating → investigated → acknowledged → resolved; reopened if it recurs | ✅ |
 | Auto-resolve when the signal clears and stays clear (10 min; 60 min after a one-off event such as an OOM kill) | ✅ |
 | "Server unreachable" incident when a server stops answering for 2 min (critical if its host key changed) | ✅ |
+| "Nothing is being watched" incident when a server answers but its watcher stopped or never started, closed when it runs again | ✅ |
 | Severity, category, server and app on every incident | ✅ |
 | Timeline per incident; acknowledge, resolve, delete (with its evidence) | ✅ |
-| Control plane runs as one container (`./fleet start`); backup and restore to move it | ✅ |
+| Control plane runs as containers (`./fleet start`) with health checks and capped logs; backup and restore to move it | ✅ |
 
 ### 7. AI investigation (control plane)
 

@@ -107,6 +107,12 @@ function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
             The user is the one that runs the agent on that server (no root needed). Another SSH port: <code>holmes@10.0.0.5:2222</code>.
             The same from the control plane: <code>{cmd} add web-01 holmes@10.0.0.5</code>
           </p>
+          {cmd === "./fleet" && (
+            <p class="muted small form-wide">
+              Agent not installed there yet? One command on the control plane installs it with your own login and adds
+              the server, with nothing to compare: <code>./fleet install web-01 you@10.0.0.5</code>
+            </p>
+          )}
         </form>
       )}
       {state.step === "confirm" && (
@@ -150,6 +156,11 @@ function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
                 Copy the <code>holmes_node</code> folder to {host} and, as the user {user}, run:
               </p>
               <Command text={state.result.install} />
+              {cmd === "./fleet" && (
+                <p class="muted small">
+                  Or, on the control plane, with your own login to {host}: <code>./fleet install {n} you@{host}</code>
+                </p>
+              )}
               <p class="muted small">
                 The puller tries again every 30 s; <a href={href.server(n)}>{n}'s page</a> shows when it connects.
               </p>

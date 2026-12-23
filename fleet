@@ -4,7 +4,8 @@
 #   cp fleet.env.example fleet.env        set MODEL and your LLM API key (for the AI investigations)
 #   ./fleet start                         build (first time) and start, in the background
 #   ./fleet user add alice                a login for the UI: http://127.0.0.1:8090
-#   ./fleet add web-01 holmes@10.0.0.5    add a server
+#   ./fleet install web-01 you@10.0.0.5   install (or upgrade) the agent on a server and add it
+#   ./fleet add web-01 holmes@10.0.0.5    add a server whose agent is installed already
 #   ./fleet                               every server at a glance, open incidents
 #   ./fleet incidents | incident N | investigate N | ack N | resolve N
 #   ./fleet logs [SERVICE] | stop | backup | restore FILE
@@ -86,8 +87,12 @@ case "${1:-}" in
         $QUIET run --rm --no-deps -T fleet import < "$file"
         echo "Start it with: ./fleet start"
         ;;
+    install)
+        shift
+        exec sh local-sre/fleet-install.sh "$@"
+        ;;
     help|-h|--help)
-        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
         echo
         fleet --help
         ;;

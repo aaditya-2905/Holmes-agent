@@ -192,7 +192,12 @@ def overview(store: Store, out=None) -> int:
     if not servers:
         out.write(f"  AI:       {_ai_line(store, now)}\n")
         out.write(f"  UI:       {_ui_line(store, now)}\n\n")
-        out.write(f"No servers yet. Add the first one:\n  {C()} add web-01 holmes@10.0.0.5\n")
+        if C() == "./fleet":
+            out.write("No servers yet. Install the agent on one and add it, with your own login there:\n"
+                      "  ./fleet install web-01 you@10.0.0.5\n"
+                      "(agent installed already:  ./fleet add web-01 holmes@10.0.0.5)\n")
+        else:
+            out.write(f"No servers yet. Add the first one:\n  {C()} add web-01 holmes@10.0.0.5\n")
         return 0
     running = _puller_running(store)
     if running:
@@ -553,6 +558,8 @@ def _investigation_state(store: Store, inc) -> str:
         return "report below"
     if inc["category"] == "connectivity":
         return f"not automatic for unreachable servers; ask:  {C()} investigate {inc['id']}"
+    if inc["category"] == "monitoring":
+        return f"not automatic when the watcher stopped (start it again); ask:  {C()} investigate {inc['id']}"
     return f"not automatic for {inc['severity']} incidents; ask:  {C()} investigate {inc['id']}"
 
 
