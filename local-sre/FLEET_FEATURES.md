@@ -49,7 +49,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | App IDs that survive restarts and redeploys (`docker:<name>`, `systemd:system:<unit>`, …) | ✅ |
 | Labels OS services as "system", so only your apps show by default | ✅ |
 | Capability report: what the agent can and can't see, and what to grant | ✅ |
-| Read-only Docker gateway: containers' names, state and logs without the docker group (which is root); environment variables never pass | ✅ |
+| Read-only Docker gateway: containers' names, state, logs and how they stopped (exit codes of the last hour) without the docker group (which is root); environment variables never pass | ✅ |
 | Without access to the runtime, containers are named after what runs in them ("redis-server (1a0006948fd9)") | ✅ |
 | Host facts: OS, kernel, CPUs, memory, uptime | ✅ |
 
@@ -81,8 +81,8 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | OOM kill | immediately (host or app) | critical | ✅ |
 | Container died | non-zero exit or OOM | high | ✅ |
 | Service failed | unit enters `failed` | high | ✅ |
-| App restarted | restart count goes up | medium | ✅ |
-| Restart loop | 3 restarts in 10 min | critical | ✅ |
+| App restarted | restart count goes up, unless every exit behind it was clean (a container that exited with code 0, no OOM, and was started again: e.g. a queue worker on a timer); services: every restart | medium | ✅ |
+| Restart loop | 3 restarts in 10 min, clean exits included | critical | ✅ |
 | Error burst | ≥ 10 error lines/min **and** ≥ 5× the app's usual rate | high | ✅ |
 | Thresholds changeable globally and per app; ignore an app | | | ✅ |
 | Duration, hysteresis and cooldown on every rule, to prevent flapping | | | ✅ |
@@ -130,6 +130,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | "Nothing is being watched" incident when a server answers but its watcher stopped or never started, closed when it runs again | ✅ |
 | Severity, category, server and app on every incident | ✅ |
 | Timeline per incident; acknowledge, resolve, delete (with its evidence) | ✅ |
+| A server added (or added again under another name) doesn't replay its agent's history: what happened before is kept as signals but opens nothing, except alerts still firing | ✅ |
 | Control plane runs as containers (`./fleet start`) with health checks and capped logs; backup and restore to move it | ✅ |
 
 ### 7. AI investigation (control plane)

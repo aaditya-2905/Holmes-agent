@@ -30,7 +30,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from holmes_fleet.client import Address, command_name
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SIGNAL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
@@ -237,6 +237,8 @@ class Server:
     missed_signals: int = 0
     config: Optional[Dict[str, Any]] = None
     config_at: Optional[float] = None
+    # the agent's last signal number when the server was first pulled: what it had before it was added
+    backlog_seq: int = 0
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Server":
@@ -250,6 +252,7 @@ class Server:
             inventory=json.loads(row["inventory"]) if row["inventory"] else None,
             inventory_at=row["inventory_at"], missed_signals=row["missed_signals"],
             config=json.loads(row["config"]) if row["config"] else None, config_at=row["config_at"],
+            backlog_seq=row["backlog_seq"] or 0,
         )
 
 
@@ -342,6 +345,7 @@ class Store:
             self._add_column("investigations", "progress", "TEXT")
             self._add_column("servers", "config", "TEXT")  # 4 -> 5
             self._add_column("servers", "config_at", "REAL")
+            self._add_column("servers", "backlog_seq", "INTEGER NOT NULL DEFAULT 0")  # 5 -> 6
             self._db.execute("CREATE INDEX IF NOT EXISTS signals_unplaced ON signals (incident_id)")
             self._db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
@@ -437,7 +441,7 @@ class Store:
     def update_server(self, name: str, **fields: Any) -> None:
         allowed = {"cursor", "last_attempt_at", "last_ok_at", "last_error", "error_kind", "unreachable_since",
                    "agent_version", "hostname", "watcher", "inventory", "inventory_at", "missed_signals",
-                   "config", "config_at"}
+                   "config", "config_at", "backlog_seq"}
         bad = set(fields) - allowed
         if bad:
             raise StoreError(f"cannot update {sorted(bad)}")

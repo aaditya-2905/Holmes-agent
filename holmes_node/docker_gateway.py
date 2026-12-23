@@ -8,8 +8,10 @@ the docker group, nothing else) and offers the agent a socket of its own on whic
     GET /containers/json                              the containers: id, name, image, state
     GET /containers/ID/json                           one container's state, limits, mounts and ports
     GET /containers/ID/logs?stdout&stderr&tail&since  its logs, read once (never followed)
+    GET /events?since&until&filters                   how given containers stopped (die, oom), over a past
+                                                      window of at most an hour: type, time and exit code only
 
-Anything else (starting, stopping, exec, images, volumes, events) is refused. Environment variables, which
+Anything else (starting, stopping, exec, images, volumes, following events) is refused. Environment variables, which
 often hold passwords, and labels other than the Compose project and service, are removed from every answer.
 
 It is one self-contained file (standard library only, Python 3.7+), installed root-owned outside the agent's
@@ -29,6 +31,7 @@ import re
 import socket
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn, UnixStreamServer
 from typing import Any, Dict, List, Optional, Tuple
@@ -44,6 +47,10 @@ MAX_ERROR = 64 * 1024
 UPSTREAM_TIMEOUT = 30.0
 CLIENT_TIMEOUT = 30.0
 MAX_CONCURRENT = 16
+MAX_EVENTS = 1024 * 1024  # one events answer, before it is cut down to type, time and exit code
+EVENTS_WINDOW = 3600  # an events question covers at most this many seconds
+EVENTS_AHEAD = 5  # and ends at most this far in the future (Docker holds the answer open until then)
+EVENT_KINDS = ("die", "oom")
 
 # The same labels the agent keeps (holmes_node.containers): the rest can carry secrets.
 LABEL_KEEP_PREFIXES = (
@@ -73,7 +80,9 @@ ROUTES: List[Tuple["re.Pattern[str]", str, Dict[str, "re.Pattern[str]"]]] = [
     }),
 ]
 REFUSED = ("holmes-docker-gateway allows only reading containers: GET /containers/json, "
-           "/containers/ID/json and /containers/ID/logs (no follow)")
+           "/containers/ID/json, /containers/ID/logs (no follow) and /events (die and oom of given containers, "
+           "over a past window)")
+_CONTAINER_ID = re.compile("^" + _ID + "$")
 
 
 class Refused(Exception):
@@ -82,12 +91,40 @@ class Refused(Exception):
         self.status = status
 
 
-def route(target: str) -> Tuple[str, str]:
+def _events_query(query: str, now: float) -> str:
+    """since, until and filters of an events question, checked: given containers' die/oom, a bounded past window."""
+    args = dict(parse_qsl(query, keep_blank_values=True))
+    if set(args) != {"since", "until", "filters"}:
+        raise Refused(403, f"{REFUSED}; events need exactly since, until and filters")
+    if not (_TIME.match(args["since"]) and _TIME.match(args["until"])):
+        raise Refused(403, f"{REFUSED}; since and until are Unix times")
+    since, until = float(args["since"]), float(args["until"])
+    if not (since < until <= now + EVENTS_AHEAD and until - since <= EVENTS_WINDOW):
+        raise Refused(403, f"{REFUSED}; events cover a past window of at most {EVENTS_WINDOW} s")
+    try:
+        filters = json.loads(args["filters"])
+    except ValueError:
+        raise Refused(403, f"{REFUSED}; filters must be JSON") from None
+    ids = filters.get("container") if isinstance(filters, dict) else None
+    if (not isinstance(filters, dict) or set(filters) != {"type", "container", "event"}
+            or filters["type"] != ["container"]
+            or not isinstance(filters["event"], list) or not filters["event"]
+            or any(e not in EVENT_KINDS for e in filters["event"])
+            or not isinstance(ids, list) or not 0 < len(ids) <= 50
+            or not all(isinstance(i, str) and _CONTAINER_ID.match(i) for i in ids)):
+        raise Refused(403, f"{REFUSED}; events filters: type container, the containers, event die and/or oom")
+    clean = json.dumps({"type": ["container"], "container": ids, "event": filters["event"]}, separators=(",", ":"))
+    return urlencode([("since", args["since"]), ("until", args["until"]), ("filters", clean)])
+
+
+def route(target: str, now: Optional[float] = None) -> Tuple[str, str]:
     """(route name, upstream path with only the allowed query) for a request target, or Refused."""
     if len(target) > 2048:
         raise Refused(414, "request target too long")
     parts = urlsplit(target)
     path = _API_VERSION.sub("", parts.path, count=1)
+    if path == "/events":
+        return "events", "/events?" + _events_query(parts.query, time.time() if now is None else now)
     for pattern, name, allowed in ROUTES:
         if not pattern.match(path):
             continue
@@ -119,6 +156,26 @@ def scrub_list(items: Any) -> List[Dict[str, Any]]:
         item["Labels"] = _labels((c or {}).get("Labels"))
         out.append(item)
     return out
+
+
+def scrub_events(body: bytes) -> bytes:
+    """Docker's events, one JSON object a line, cut down to what happened when: no labels, no image, no name."""
+    out = []
+    for line in body.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        actor = event.get("Actor") if isinstance(event.get("Actor"), dict) else {}
+        attrs = actor.get("Attributes") if isinstance(actor.get("Attributes"), dict) else {}
+        code = attrs.get("exitCode", attrs.get("containerExitCode"))
+        item = {"Type": event.get("Type"), "Action": event.get("Action") or event.get("status"),
+                "id": actor.get("ID") or event.get("id"), "time": event.get("time"), "timeNano": event.get("timeNano"),
+                "exitCode": str(code)[:12] if code is not None else None}
+        out.append(json.dumps(item))
+    return ("\n".join(out) + ("\n" if out else "")).encode()
 
 
 def scrub_inspect(data: Any) -> Dict[str, Any]:
@@ -205,6 +262,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(resp.status, resp.read(MAX_ERROR), resp.getheader("Content-Type", "application/json"))
             elif name == "logs":
                 self._stream(resp)
+            elif name == "events":
+                body = resp.read(MAX_EVENTS + 1)
+                if len(body) > MAX_EVENTS:
+                    self._send(502, json.dumps({"message": f"answer over {MAX_EVENTS} bytes"}).encode())
+                    return
+                self._send(200, scrub_events(body))
             else:
                 body = resp.read(MAX_JSON + 1)
                 if len(body) > MAX_JSON:
