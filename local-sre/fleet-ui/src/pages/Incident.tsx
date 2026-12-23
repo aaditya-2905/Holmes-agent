@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, type AiStatus, type IncidentDetail, type Run } from "../api";
+import { api, type AiStatus, type FixInput, type IncidentDetail, type Run } from "../api";
 import { Ago, Card, Facts, Menu, MenuItem, Notice, PageHeader, SeverityBadge, Spinner, StatusBadge, Tabs, shortTitle } from "../components/bits";
 import { Evidence } from "../components/Evidence";
+import { FixOptions, ResolveBox, fixState } from "../components/Fixes";
 import { ruleLabel } from "../components/Rules";
 import { Markdown } from "../components/Markdown";
 import { CONTROL_PLANE_RULES, duration, fullTime, href, money, ruleName, useTick, usePoll, when } from "../util";
@@ -25,8 +26,15 @@ function RunFacts({ run }: { run: Run }) {
   return <div class="muted small">{facts.join(" · ")}</div>;
 }
 
-function AiSection({ inc, act, busy, onAsk }: { inc: IncidentDetail; act: (a: "investigate") => void; busy: boolean; onAsk: () => void }) {
+function AiSection({ inc, act, busy, onAsk, reload }: {
+  inc: IncidentDetail;
+  act: (a: "investigate") => void;
+  busy: boolean;
+  onAsk: () => void;
+  reload: () => Promise<void>;
+}) {
   const now = useTick(1000);
+  const parts = inc.report?.parts;
   const latest = inc.investigations[0];
   const report = inc.report;
   const running = latest?.status === "running" ? latest : null;
@@ -86,10 +94,13 @@ function AiSection({ inc, act, busy, onAsk }: { inc: IncidentDetail; act: (a: "i
             {report.confidence && <span class={`badge conf conf-${report.confidence}`}>Confidence: {report.confidence}</span>}
             <RunFacts run={report} />
           </div>
-          <Markdown src={report.report ?? ""} class="report-body" />
+          <Markdown src={parts ? parts.before : report.report ?? ""} class="report-body" />
+          <FixOptions inc={inc} reload={reload} now={now} />
+          {parts?.after && <Markdown src={parts.after} class="report-body" />}
           <p class="footnote">
-            The AI read your servers' logs, and text in logs can mislead it. Check a recommended command before you run
-            it. Questions about this report? <button type="button" class="link" onClick={onAsk}>Ask the AI</button>
+            The AI read your servers' logs, and text in logs can mislead it. Check a command before you run it. Want
+            another way, or a question about this report?{" "}
+            <button type="button" class="link" onClick={onAsk}>Ask the AI</button>
           </p>
           {report.tool_calls.length > 0 && (
             <details class="calls">
@@ -106,6 +117,7 @@ function AiSection({ inc, act, busy, onAsk }: { inc: IncidentDetail; act: (a: "i
           )}
         </div>
       )}
+      {!report && inc.fixes.length > 0 && <FixOptions inc={inc} reload={reload} now={now} />}
       {inc.investigations.length > 1 && (
         <details class="calls">
           <summary>Earlier investigations ({inc.investigations.length - 1})</summary>
@@ -244,13 +256,15 @@ export function IncidentPage({ id }: { id: number }) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmNoise, setConfirmNoise] = useState(false);
+  const [askFix, setAskFix] = useState(false);
   const [tab, setTab] = useState<Tab>("report");
 
-  const act = async (action: "acknowledge" | "resolve" | "investigate" | "delete" | "noise" | "unmute") => {
+  const act = async (action: "acknowledge" | "resolve" | "investigate" | "delete" | "noise" | "unmute", fix?: FixInput) => {
     setBusy(true);
     setActionError(null);
     try {
-      await api.action(id, action);
+      await api.action(id, action, fix ? { fix } : {});
+      setAskFix(false);
       if (action === "delete") {
         location.hash = href.incidents();
         return;
@@ -287,6 +301,10 @@ export function IncidentPage({ id }: { id: number }) {
   const firsts = inc.signals.filter((s) => !s.repeat);
   const repeats = inc.signals.length - firsts.length;
   const resolvedHow = noise ? "marked as noise" : inc.resolved_by === "auto" ? "automatically" : "by an engineer";
+  // resolving asks what fixed it, unless a fix is already recorded or there are no options to name
+  const lastFix = inc.fixes[inc.fixes.length - 1];
+  const fixKnown = inc.fixes.some((f) => f.status === "watching" || f.status === "held");
+  const resolve = () => ((inc.report?.parts?.options.length ?? 0) > 0 && !fixKnown ? setAskFix(true) : act("resolve"));
 
   return (
     <div class="page">
@@ -321,7 +339,7 @@ export function IncidentPage({ id }: { id: number }) {
               </button>
             )}
             {!resolved && (
-              <button type="button" class="btn primary" disabled={busy} onClick={() => act("resolve")} title="Fixed. It reopens if the problem comes back">
+              <button type="button" class="btn primary" disabled={busy} onClick={resolve} title="Fixed. It reopens if the problem comes back">
                 Resolve
               </button>
             )}
@@ -359,6 +377,9 @@ export function IncidentPage({ id }: { id: number }) {
             </button>
           </div>
         </div>
+      )}
+      {askFix && !resolved && (
+        <ResolveBox inc={inc} busy={busy} onResolve={(fix) => act("resolve", fix)} onCancel={() => setAskFix(false)} />
       )}
       {confirmNoise && (
         <div class="confirm-box">
@@ -402,7 +423,7 @@ export function IncidentPage({ id }: { id: number }) {
               { id: "ask", label: "Ask the AI", count: questions || null },
             ]}
           />
-          {tab === "report" && <AiSection inc={inc} act={act} busy={busy} onAsk={() => setTab("ask")} />}
+          {tab === "report" && <AiSection inc={inc} act={act} busy={busy} onAsk={() => setTab("ask")} reload={reload} />}
           {tab === "evidence" && (
             <Card title="Evidence" actions={<span class="muted small">captured on {inc.server} when each signal fired</span>}>
               <Evidence key={inc.id} incident={inc.id} signals={inc.signals} />
@@ -469,6 +490,7 @@ export function IncidentPage({ id }: { id: number }) {
                 ["Signals", `${inc.signal_count}`],
                 ["Reopened", inc.reopen_count ? `${inc.reopen_count}×` : null],
                 ["Acknowledged", inc.acknowledged_at ? when(inc.acknowledged_at) : null],
+                ["Fix", lastFix ? <span>{lastFix.option ? `Option ${lastFix.option}` : lastFix.title} <span class="muted">· {fixState(lastFix, now, inc.fix_watch_seconds).short}</span></span> : null],
               ]}
             />
           </Card>

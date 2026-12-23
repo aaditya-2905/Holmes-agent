@@ -46,7 +46,7 @@ from holmes.core.tools import (
     ToolsetTag,
 )
 from holmes.core.tools_utils.tool_executor import ToolExecutor
-from holmes_fleet import chat, incidents, investigations
+from holmes_fleet import chat, fixes, incidents, investigations
 from holmes_fleet.client import Connection, FleetError, RpcError
 from holmes_fleet.investigations import Job, Limits
 from holmes_fleet.puller import Puller
@@ -115,7 +115,8 @@ matter (logs before and after, kernel log, metrics, the app's state).
 happening, and what fills the gaps? Live data shows now, not the time of the incident; compare times.
 3. Look for earlier occurrences (fleet_signal_history, fleet_incident_history), and at other servers when the app \
 depends on them.
-4. Stop when you can explain the cause with evidence, or when the remaining questions can't be answered with these \
+4. Read "What was tried" below, if it is there: fixes already done about this problem and whether they held.
+5. Stop when you can explain the cause with evidence, or when the remaining questions can't be answered with these \
 tools. Don't repeat a call that already failed.
 
 """ + _RULES + """
@@ -131,15 +132,33 @@ evidence for each step.
 ## Impact
 What was affected, for how long, and whether it is still going on.
 
+## How to fix it
+Two different ways to solve it, for the engineer to choose from. Each starts with a heading of exactly this form:
+
+### Option A: <what to do, in a few words>
+Then, briefly:
+- **Fixes:** what it solves: the impact now, or the cause, so it does not come back
+- **Steps:** numbered, with the exact commands in code blocks, each run as which user on which server
+- **Risk:** low, medium or high, and why (downtime, data, a restart of what)
+- **Undo:** how to go back if it makes things worse
+- **Check:** how to see that it worked
+
+### Option B: <...>
+The same parts.
+
+After both, one line: **Recommended:** which option and why (for example: A now to stop the impact, then B).
+
+The two options must really differ. Usually A stops the impact now with the least risk, and B removes the cause. \
+Restarting only treats the symptom: never offer it as the way to remove the cause. If a fix under "What was tried" \
+did not hold, do not offer it again as if it were new: say it did not hold and why, and offer what addresses that. \
+If nothing needs fixing (a one-off that cleared, or an alert that is too sensitive), say so in A, and make B how to \
+stop it from alerting needlessly (the rule's setting to change in holmes-fleet, with the value).
+
 ## Timeline
 Bullet list of the key moments with their times.
 
 ## Evidence
 Bullet list of the most telling facts, each with where it came from (file or tool) and a short quote.
-
-## Recommended actions
-Numbered list: first what stops the impact now, then what keeps it from happening again. Give exact commands where \
-you can, and say which ones change something or carry a risk.
 
 ## Open questions
 What you could not determine, and what would answer it (a permission to grant, a log to enable, a question for the \
@@ -162,6 +181,8 @@ incident.
 - The incident, its AI report (if there is one) and the earlier messages are below; don't repeat them back.
 - If something can't be answered with these tools, say what would answer it.
 - When you suggest a command, say whether it changes anything. You never run anything that changes the servers.
+- If the engineer asks for another way to fix it, give one that differs from the options in the report and from \
+what was tried, not the same advice in other words.
 
 """ + _RULES
 
@@ -478,6 +499,10 @@ class FleetTools:
                                                          else "") + ")")
             if report is not None and report["summary"]:
                 line += f"\n    AI summary: {report['summary']}"
+            for fix in fixes.of_incident(self.store, inc["id"]):
+                what = f"option {fix['option']}: {fix['title']}" if fix["option"] else fix["title"]
+                line += (f"\n    fix by {fix['by']}: {what} -> {fixes.STATUS_WORDS.get(fix['status'], fix['status'])}"
+                         + (f" ({fix['detail']})" if fix["detail"] and fix["status"] != "watching" else ""))
             out.append(line)
         return "\n".join(out)
 
@@ -550,6 +575,10 @@ def incident_context(store: Store, incident_id: int, tools: FleetTools, now: Opt
         lines.append(line)
     if repeats:
         lines.append(f"- and {repeats} repeat(s) of the signals above")
+
+    tried = fixes.tried(store, inc, _when, now)
+    if tried:
+        lines += ["", "## What was tried (fixes the engineers did, and whether they held)"] + tried
 
     lines += ["", "## Evidence files (read them with fleet_read_evidence)"]
     manifest = tools.evidence_manifest()
@@ -639,8 +668,8 @@ def fleet_toolset(tools: FleetTools, on_call: Optional[Callable[[str], None]] = 
              "server": server,
              "hours": _p("how far back (default 24)", "integer"),
              "rule": _p("only this rule, e.g. oom_kill")}),
-        ("fleet_incident_history", "Other incidents of the past days, with their AI summaries: has this happened "
-         "before?", tools.incident_history, {
+        ("fleet_incident_history", "Other incidents of the past days, with their AI summaries and the fixes tried: "
+         "has this happened before, and what fixed it?", tools.incident_history, {
              "server": _p("only this server (default: all)"),
              "days": _p("how far back (default 7)", "integer")}),
     ]

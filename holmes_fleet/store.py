@@ -1,7 +1,7 @@
 """Everything the control plane keeps, in one portable folder.
 
     <data>/fleet.db                SQLite: servers, signals, incidents, investigations, chat, UI users,
-                                   changes waiting for a server, muted alerts
+                                   changes waiting for a server, muted alerts, fixes tried
     <data>/ssh/id_ed25519(.pub)    the control plane key
     <data>/ssh/known_hosts         pinned host keys (one alias per server)
     <data>/evidence/<server>/<signal id>/<file>
@@ -30,7 +30,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from holmes_fleet.client import Address, command_name
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SIGNAL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
@@ -183,6 +183,22 @@ CREATE TABLE IF NOT EXISTS mutes (     -- "noise": these alerts are recorded but
     last_hit_at REAL,
     PRIMARY KEY (server, fingerprint)
 );
+CREATE TABLE IF NOT EXISTS fixes (    -- what was done about an incident, and whether it held (fixes.py)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL,
+    investigation_id INTEGER,        -- the AI report whose option it was
+    option TEXT,                     -- A | B (of that report), NULL: something else
+    title TEXT NOT NULL,
+    how TEXT NOT NULL,               -- engineer: they did it themselves
+    by TEXT NOT NULL,
+    note TEXT,
+    status TEXT NOT NULL,            -- watching | held | came_back | replaced
+    applied_at REAL NOT NULL,
+    checked_at REAL,
+    detail TEXT                      -- how it went: "came back 12 min later: ..."
+);
+CREATE INDEX IF NOT EXISTS fixes_by_incident ON fixes (incident_id, id);
+CREATE INDEX IF NOT EXISTS fixes_by_status ON fixes (status);
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,          -- SHA-256 of the cookie; the cookie itself is never stored
     user TEXT NOT NULL,

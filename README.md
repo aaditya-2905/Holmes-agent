@@ -233,9 +233,13 @@ minutes after they open (when the logs from after the event are in). Any other i
 investigated when you ask: `./fleet investigate N`. The AI starts from the captured evidence,
 then checks the servers live with the same read-only tools the agent allows (app list, logs, memory,
 disk, processes, journal, kernel messages...), and looks for earlier occurrences. The report has a
-summary, the root cause with a confidence, the impact, a timeline, the evidence, recommended actions
-and open questions. It can't change anything, and only the investigator container holds the API key.
-Read its recommended commands before you run them: it wrote them after reading your servers' logs.
+summary, the root cause with a confidence, the impact, two ways to fix it (usually A stops the
+impact now and B removes the cause, each with its commands, risk, undo and check), a timeline, the
+evidence and open questions. You choose and do it yourself; then say which one you did ("I did
+this"), and the control plane watches whether it holds. The next investigation of this problem is
+told what was tried and how it went, so a fix that didn't hold isn't offered again as new. The AI
+can't change anything, and only the investigator container holds the API key. Read its commands
+before you run them: it wrote them after reading your servers' logs.
 Limits, in `fleet.env`: at most 6 automatic investigations an hour and $10 a day (the others wait
 while their incident is open), 30 LLM calls and 10 minutes per investigation or answer. What you
 ask in the UI is never held back, but its cost counts toward the $10.

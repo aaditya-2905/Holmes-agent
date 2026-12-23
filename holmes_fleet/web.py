@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from holmes_fleet import __version__, changes, chat, incidents, investigations, users
+from holmes_fleet import __version__, changes, chat, fixes, incidents, investigations, users
 from holmes_fleet.incidents import ACTIVE
 from holmes_fleet.settings import ChangeError
 from holmes_fleet.store import NAME, SIGNAL_ID, Server, Store, StoreError
@@ -272,6 +272,10 @@ def incident_detail(store: Store, incident_id: int) -> Dict[str, Any]:
     runs = store.query("SELECT * FROM investigations WHERE incident_id=? ORDER BY id DESC", (incident_id,))
     out["investigations"] = [investigation_json(r) for r in runs]
     out["report"] = investigation_json(report, with_report=True) if report is not None else None
+    if out["report"] is not None:
+        out["report"]["parts"] = investigations.split_report(report["report"] or "")
+    out["fixes"] = [fixes.fix_json(f) for f in fixes.of_incident(store, incident_id)]
+    out["fix_watch_seconds"] = fixes.WATCH_FOR
     out["chat"] = [{k: m[k] for k in ("id", "role", "author", "text", "ts", "status", "progress", "error", "cost")}
                    for m in chat.conversation(store, incident_id)]
     out["mutes"] = [mute_json(m) for m in incidents.mutes(store, incident_id=incident_id)]
@@ -514,6 +518,7 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
     ("GET", re.compile(r"^/api/incidents/(\d+)$"), "incident"),
     ("POST", re.compile(r"^/api/incidents/(\d+)/(acknowledge|resolve|investigate|delete|noise|unmute)$"), "action"),
     ("POST", re.compile(r"^/api/incidents/(\d+)/chat$"), "ask"),
+    ("POST", re.compile(r"^/api/incidents/(\d+)/fix$"), "fix"),
     ("GET", re.compile(r"^/api/incidents/(\d+)/evidence/([^/]+)/([^/]+)$"), "evidence"),
     ("GET", re.compile(r"^/api/servers$"), "servers"),
     ("POST", re.compile(r"^/api/servers/add$"), "add_server"),
@@ -692,6 +697,9 @@ class Handler(BaseHTTPRequestHandler):
             self._action(user, int(args[0]), args[1])
         elif name == "ask":
             self._ask(user, int(args[0]))
+        elif name == "fix":
+            self._fix(user, int(args[0]), self._body())
+            self._json(200, {"result": "recorded"})
         elif name == "change":
             change = changes.get(store, int(args[0]))
             if change is None:
@@ -730,6 +738,9 @@ class Handler(BaseHTTPRequestHandler):
         if action == "acknowledge":
             result = incidents.acknowledge(store, incident_id, by=user)
         elif action == "resolve":
+            fix = self._body().get("fix")
+            if isinstance(fix, dict):  # what fixed it, said while resolving: watched like any fix
+                self._fix(user, incident_id, fix)
             result = incidents.resolve(store, incident_id, by=user)
         elif action == "investigate":
             result = investigations.request(store, incident_id, by=user)
@@ -778,6 +789,26 @@ class Handler(BaseHTTPRequestHandler):
             store.remove_server(server, delete_data=False)
             log.info("%s removed the server %s (its incidents and evidence are kept)", user, server)
             self._json(200, {"result": "removed"})
+
+    def _fix(self, user: str, incident_id: int, body: Dict[str, Any]) -> None:
+        """An engineer says what they did: one of the AI report's options, or something else."""
+        store = self.server.store
+        option = body.get("option")
+        title = str(body.get("title") or "")
+        investigation_id = None
+        if option is not None:
+            report = investigations.latest_report(store, incident_id)
+            parts = investigations.split_report(report["report"] or "") if report is not None else None
+            chosen = next((o for o in (parts or {}).get("options", []) if o["id"] == option), None)
+            if chosen is None:
+                raise HttpError(400, f"the AI report of #{incident_id} has no option {str(option)[:4]}; reload the page")
+            title, investigation_id = chosen["title"], report["id"]
+        try:
+            fixes.record(store, incident_id, user, title, option=option if option is not None else None,
+                         investigation_id=investigation_id, note=str(body.get("note") or ""))
+        except fixes.FixError as e:
+            raise HttpError(404 if "no incident" in str(e) else 400, str(e)) from None
+        log.info("%s: fix for #%d (%s)", user, incident_id, option or "something else")
 
     def _ask(self, user: str, incident_id: int) -> None:
         text = str(self._body().get("text") or "")

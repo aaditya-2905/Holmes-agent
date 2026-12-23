@@ -141,7 +141,10 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Uses the captured evidence plus live read-only tools on the affected servers (apps, logs, memory, disk, processes, journal, kernel, container state) | ✅ |
 | Can look across servers in one investigation (for example app server + database server) | ✅ |
 | Looks for earlier occurrences: the server's signal history and past incidents with their AI summaries | ✅ |
-| Structured report: summary, impact, root cause with confidence, timeline, evidence, recommended actions, open questions | ✅ |
+| Structured report: summary, root cause with confidence, impact, how to fix it, timeline, evidence, open questions | ✅ |
+| **Two ways to fix it** in every report: usually A stops the impact now and B removes the cause; each with steps and exact commands, risk, how to undo it and how to check it worked, plus the AI's pick. You choose, and you do it | ✅ |
+| **What was tried**: say which option you did ("I did this", optionally with a note), that you fixed it another way, or what fixed it when you resolve. The control plane watches whether it holds (30 min, and the problem coming back within a day still counts against it) and writes it on the timeline | ✅ |
+| The AI is told what was tried on this incident and on similar ones (same server and app, 30 days) and whether it held, so it does not offer a fix that failed as if it were new; a restart is never offered as the way to remove the cause | ✅ |
 | Spending limits: one automatic investigation per incident, at most 6 an hour, a daily budget ($10, chat included); 30 LLM calls and 10 minutes per investigation or answer; engineers can always re-run | ✅ |
 | The LLM key is only in the investigator container; the puller and the UI never see it | ✅ |
 | Chat about an incident, starting from its signals, evidence, report and the earlier messages; the AI can check the servers again (read-only) | ✅ |
@@ -174,7 +177,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 
 ## What the system will not do
 
-- **Change anything on a server.** It never restarts, kills, deletes or edits. Fixes are recommended to you, and you run them.
+- **Change anything on a server.** It never restarts, kills, deletes or edits. Fixes are offered to you as two options, and you run them.
 - **Run as root**, or ask for root beyond the one-time install of a user and groups.
 - **Read credentials:** `/etc/shadow`, SSH keys, `.env` files, private keys and cloud credentials are refused by the server itself.
 - **Send unmasked secrets** to the control plane or the LLM.
