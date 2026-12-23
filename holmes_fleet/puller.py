@@ -113,7 +113,14 @@ class Puller:
             "hostname": str(hello.get("hostname", ""))[:255],
             "watcher": watcher,
         }
-        if isinstance(last_seq, int) and not isinstance(last_seq, bool) and last_seq < server.cursor:
+        if (server.last_ok_at is None and server.cursor == 0 and not server.backlog_seq
+                and isinstance(last_seq, int) and not isinstance(last_seq, bool) and last_seq > 0):
+            # First contact: what the agent recorded before this server was added (it may have been
+            # watched under another name, or before a remove and add) is history, not news.
+            fields["backlog_seq"] = last_seq
+            result.notes.append(f"{last_seq} signal(s) from before it was added: kept as history; "
+                                "only alerts still firing open incidents")
+        elif isinstance(last_seq, int) and not isinstance(last_seq, bool) and last_seq < server.cursor:
             # the agent's spool was reset (reinstalled, or its data deleted): start over from its first signal
             result.notes.append(f"agent's signal counter went back ({server.cursor} -> {last_seq}); starting over")
             fields["cursor"] = 0

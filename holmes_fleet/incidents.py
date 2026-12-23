@@ -118,13 +118,25 @@ class IncidentEngine:
         for server in self.store.servers():
             self._reachability(server, now)
             self._watching(server, now)
+        backlog = {s.name: s.backlog_seq for s in self.store.servers()}
         with self.store.tx() as db:
             rows = db.execute(
                 "SELECT * FROM signals WHERE incident_id IS NULL ORDER BY server, ts, seq").fetchall()
             for sig in rows:
+                if 0 < sig["seq"] <= backlog.get(sig["server"], 0) and not self._still_firing(db, sig):
+                    self._link(db, sig, 0)  # from before the server was added: kept, but opens nothing
+                    continue
                 self._place(db, sig, result)
             self._sweep(db, now, result)
         return result
+
+    @staticmethod
+    def _still_firing(db, sig) -> bool:
+        """An alert from before the server was added that nothing since has cleared: a problem now."""
+        if sig["status"] != "firing":
+            return False
+        return db.execute("SELECT 1 FROM signals WHERE server=? AND fingerprint=? AND seq>? AND status='resolved'",
+                          (sig["server"], sig["fingerprint"], sig["seq"])).fetchone() is None
 
     # --------------------------------------------------------- placement
 

@@ -79,6 +79,7 @@ class _AppState:
     oom_killed: bool = False
     finished_at: Optional[str] = None
     active_state: Optional[str] = None
+    seen_at: float = 0.0
 
 
 class Watcher:
@@ -220,9 +221,10 @@ class Watcher:
             subject = Subject("app", app.id, app.name)
             prev = self._prev.get(app.id)
             cur: Optional[_AppState] = None
-            if app.kind == "container" and app.container_id in containers:
-                c = containers[app.container_id]
-                cur = _AppState(c.state, c.restart_count, c.oom_killed, c.finished_at)
+            container = containers.get(app.container_id) if app.kind == "container" and app.container_id else None
+            if container is not None:
+                c = container
+                cur = _AppState(c.state, c.restart_count, c.oom_killed, c.finished_at, seen_at=now)
                 app.state, app.restart_count, app.exit_code = c.state, c.restart_count, c.exit_code
                 if prev:
                     new_finish = c.finished_at and c.finished_at != prev.finished_at
@@ -240,7 +242,7 @@ class Watcher:
             elif app.unit and app.id in units:
                 p = units[app.id]
                 restarts = _int(p.get("NRestarts"))
-                cur = _AppState(p.get("SubState") or "", restarts, active_state=p.get("ActiveState"))
+                cur = _AppState(p.get("SubState") or "", restarts, active_state=p.get("ActiveState"), seen_at=now)
                 app.state, app.restart_count = cur.state, restarts
                 if prev and p.get("ActiveState") == "failed" and prev.active_state != "failed":
                     signals.append(Signal(
@@ -252,16 +254,43 @@ class Watcher:
                 continue
             if prev and prev.restart_count is not None and cur.restart_count is not None and cur.restart_count > prev.restart_count:
                 delta = cur.restart_count - prev.restart_count
-                self.loops.restarted(app.id, now, delta)
-                signals.append(Signal(
-                    "app_restarted", "event", "", subject,
-                    f"{app.name} restarted {delta} time(s) (total {cur.restart_count})", now, float(cur.restart_count),
-                ))
+                self.loops.restarted(app.id, now, delta)  # clean or not: a worker that keeps exiting is a loop
+                exits = self._exits(container, prev.seen_at, now) if container is not None else None
+                restarted = self._restart_signal(app, subject, delta, cur.restart_count, exits, now)
+                if restarted:
+                    signals.append(restarted)
             self._prev[app.id] = cur
             loop = self.loops.evaluate(self.config.rule("restart_loop", app.id), subject, now)
             if loop:
                 signals.append(loop)
         return signals
+
+    def _exits(self, c: ContainerInfo, since: float, now: float) -> Optional[List[Tuple[str, Optional[int]]]]:
+        """How the container stopped since the last check (die / oom events), or None if the runtime won't say."""
+        until = now + 1
+        try:
+            return ContainerApi(c.socket).exits(c.id, max(since - 5, until - 3599), until)
+        except ApiError as e:
+            log.warning("exit codes of %s: %s", c.name, e)
+            return None
+
+    @staticmethod
+    def _restart_signal(app: App, subject: Subject, delta: int, total: int,
+                        exits: Optional[List[Tuple[str, Optional[int]]]], now: float) -> Optional[Signal]:
+        """A restart is news unless every exit behind it was clean (code 0, no OOM): a worker that stops itself
+        on a timer and is started again (queue:work --max-time) is doing its job. Unknown exits are news."""
+        codes = [code for kind, code in exits if kind == "die"][-delta:] if exits is not None else []
+        oom = exits is not None and any(kind == "oom" for kind, _ in exits)
+        if exits is not None and len(codes) >= delta and all(code == 0 for code in codes) and not oom:
+            log.info("%s restarted %d time(s) after exiting cleanly (code 0): not alerted", app.name, delta)
+            return None
+        known = [str(c) for c in codes if c is not None]
+        after = f", after exit code {', '.join(known)}" if known else ""
+        return Signal(
+            "app_restarted", "event", "", subject,
+            f"{app.name} restarted {delta} time(s) (total {total}){after}", now, float(total),
+            details={"exit_codes": codes} if exits is not None else {},
+        )
 
     # ----------------------------------------------------------- sampling
 

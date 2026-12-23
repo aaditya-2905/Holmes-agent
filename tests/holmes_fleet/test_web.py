@@ -561,6 +561,6 @@ def test_schema_3_database_is_upgraded(tmp_path):
     assert {"requested_by", "progress"} <= columns
     assert {"config", "config_at"} <= {r["name"] for r in store.query("PRAGMA table_info(servers)")}
     assert store.query("SELECT COUNT(*) AS n FROM mutes")[0]["n"] == 0
-    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "5"
+    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "6"
     users.add(store, "alice", "correct horse")
     store.close()

@@ -12,8 +12,8 @@ import json
 import os
 import socket
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
-from urllib.parse import quote
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlencode
 
 _TIMEOUT = 5.0
 
@@ -98,6 +98,36 @@ class ContainerApi:
             return json.loads(body)
         except ValueError as e:
             raise ApiError(f"GET {path} on {self.socket}: invalid JSON") from e
+
+    def exits(self, container_id: str, since: float, until: float) -> List[Tuple[str, Optional[int]]]:
+        """How a container stopped between two times: ("die", exit code) and ("oom", None), oldest first.
+
+        From the runtime's events: after a restart the container's own state shows exit code 0 again,
+        whatever the code was. Works on Docker's socket and through holmes-docker-gateway.
+        """
+        filters = json.dumps({"type": ["container"], "container": [container_id], "event": ["die", "oom"]},
+                             separators=(",", ":"))
+        query = urlencode([("since", f"{since:.0f}"), ("until", f"{until:.0f}"), ("filters", filters)])
+        body = self.get_raw("/events?" + query, max_bytes=1024 * 1024)
+        out: List[Tuple[str, Optional[int]]] = []
+        for line in body.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            actor = event.get("Actor") if isinstance(event.get("Actor"), dict) else {}
+            attrs = actor.get("Attributes") if isinstance(actor.get("Attributes"), dict) else {}
+            action = str(event.get("Action") or event.get("status") or "")
+            code = event.get("exitCode", attrs.get("exitCode", attrs.get("containerExitCode")))
+            try:
+                number: Optional[int] = int(code) if code is not None else None
+            except (TypeError, ValueError):
+                number = None
+            if action in ("die", "oom"):
+                out.append((action, number))
+        return out
 
     def probe(self) -> str:
         """Return "docker" or "podman"; raise ApiError if unusable."""

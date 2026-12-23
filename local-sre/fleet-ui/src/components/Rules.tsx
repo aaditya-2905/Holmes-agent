@@ -26,7 +26,7 @@ export const RULES: Record<string, RuleInfo> = {
   oom_kill: { label: "Killed for lack of memory (OOM)", hint: "for apps and for the server itself", scope: "app" },
   container_died: { label: "Container stopped with an error", scope: "app" },
   unit_failed: { label: "Service failed", scope: "app" },
-  app_restarted: { label: "Restarted", scope: "app" },
+  app_restarted: { label: "Restarted", hint: "not when a container exited cleanly (code 0) and was started again", scope: "app" },
   restart_loop: { label: "Keeps restarting", scope: "app" },
   error_burst: { label: "Sudden burst of errors in its logs", scope: "app" },
 };

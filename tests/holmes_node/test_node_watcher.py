@@ -455,6 +455,37 @@ def test_watcher_restarts_loop_and_unit_failure(watcher):
     assert [s.rule for s in failed] == ["unit_failed"] and "exit-code" in failed[0].message
 
 
+@pytest.mark.parametrize("exits, alerted, says", [
+    ([("die", 0)], False, None),                               # stopped itself and was started again: its job
+    ([("die", 0), ("die", 0)], False, None),                   # an older clean exit in the window too
+    ([("die", 1)], True, "after exit code 1"),                 # crashed
+    ([("die", 0), ("die", 137)], True, "after exit code 137"),  # the last one was killed
+    ([("oom", None), ("die", 0)], True, None),                 # out of memory
+    ([], True, None),                                          # the runtime didn't say how it stopped
+    (None, True, None),                                        # couldn't ask
+])
+def test_container_restart_after_a_clean_exit_is_not_alerted(watcher, monkeypatch, exits, alerted, says):
+    asked = []
+    monkeypatch.setattr(watcher, "_exits", lambda c, since, now: asked.append((c.id, since, now)) or exits)
+    _step(watcher)
+    watcher.containers[CID] = ContainerInfo(CID, "api", "img", "running", "docker", "/x.sock", restart_count=1)
+    got = [s for s in _step(watcher) if s.rule == "app_restarted"]
+    assert asked and asked[0][0] == CID and asked[0][2] - asked[0][1] == 10  # since the last check
+    assert bool(got) == alerted
+    if says:
+        assert says in got[0].message
+
+
+def test_clean_exits_still_count_towards_a_restart_loop(watcher, monkeypatch):
+    monkeypatch.setattr(watcher, "_exits", lambda c, since, now: [("die", 0)])
+    _step(watcher)
+    got = []
+    for n in (1, 2, 3):
+        watcher.containers[CID] = ContainerInfo(CID, "api", "img", "running", "docker", "/x.sock", restart_count=n)
+        got += _step(watcher)
+    assert [s.rule for s in got] == ["restart_loop"]  # a worker that exits at once, again and again
+
+
 def test_watcher_host_memory_fires_and_captures_after_logs(watcher):
     watcher.host_sampler.mem = 92.0
     signals = []

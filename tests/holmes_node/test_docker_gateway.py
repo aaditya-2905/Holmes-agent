@@ -14,7 +14,7 @@ from holmes_node import containers, docker_gateway
 from holmes_node.cgroups import CgroupReader
 from holmes_node.containers import ContainerApi
 from holmes_node.discovery import Discovery
-from holmes_node.docker_gateway import Gateway, Refused, route, scrub_inspect, scrub_list
+from holmes_node.docker_gateway import Gateway, Refused, route, scrub_events, scrub_inspect, scrub_list
 from holmes_node.logwatch import demux_docker_stream
 from holmes_node.procfs import ProcReader
 
@@ -51,6 +51,16 @@ UPSTREAM = {
     }, None),
     f"/containers/{CID}/logs?stdout=1&stderr=1&timestamps=1&tail=200": (LOGS, "application/vnd.docker.multiplexed-stream"),
 }
+NOW = 1798000000.0
+EVENTS_QUERY = ("since=1797999990&until=1798000001&filters=%7B%22type%22%3A%5B%22container%22%5D%2C%22container%22"
+                "%3A%5B%22" + CID + "%22%5D%2C%22event%22%3A%5B%22die%22%2C%22oom%22%5D%7D")
+EVENTS = [
+    {"status": "die", "id": CID, "from": "redis:7", "Type": "container", "Action": "die",
+     "Actor": {"ID": CID, "Attributes": {"exitCode": "0", "name": "lawflow-redis-1", "secret": "hunter2"}},
+     "time": 1797999995, "timeNano": 1797999995000000000},
+    {"Type": "container", "Action": "die", "Actor": {"ID": CID, "Attributes": {"exitCode": "137"}}, "time": 1797999998},
+]
+UPSTREAM["/events?" + EVENTS_QUERY] = ("\n".join(json.dumps(e) for e in EVENTS).encode() + b"\n", "application/json")
 
 
 class _Server(ThreadingMixIn, UnixStreamServer):
@@ -138,6 +148,32 @@ def test_allowed_routes(target, name, upstream):
     assert route(target) == (name, upstream)
 
 
+def test_events_only_how_given_containers_stopped_over_a_past_window():
+    assert route("/events?" + EVENTS_QUERY, now=NOW) == ("events", "/events?" + EVENTS_QUERY)
+    filters = '{"type":["container"],"container":["%s"],"event":["die"]}' % CID
+    for query in [
+        "since=1797999990&filters=" + filters,                                     # no until: would never end
+        f"since=1797999990&until={NOW + 60:.0f}&filters=" + filters,              # held open for a minute
+        f"since={NOW - 7200:.0f}&until={NOW:.0f}&filters=" + filters,             # more than an hour
+        f"since={NOW:.0f}&until={NOW - 10:.0f}&filters=" + filters,               # backwards
+        f"since={NOW - 10:.0f}&until={NOW:.0f}&filters=" + filters.replace("die", "start"),
+        f"since={NOW - 10:.0f}&until={NOW:.0f}&filters=" + filters.replace('"container":["%s"],' % CID, ""),
+        f"since={NOW - 10:.0f}&until={NOW:.0f}&filters=" + filters.replace("container", "image", 1),
+        f"since={NOW - 10:.0f}&until={NOW:.0f}&filters=" + filters.replace(CID, "../x"),
+        f"since={NOW - 10:.0f}&until={NOW:.0f}&filters=nope",
+        f"since={NOW - 10:.0f}&until={NOW:.0f}&filters=" + filters + "&type=network",
+    ]:
+        with pytest.raises(Refused):
+            route("/events?" + query.replace('"', "%22").replace(" ", ""), now=NOW)
+
+
+def test_events_keep_only_what_happened():
+    body = scrub_events(UPSTREAM["/events?" + EVENTS_QUERY][0] + b"not json\n")
+    assert b"hunter2" not in body and b"lawflow" not in body and b"redis" not in body
+    events = [json.loads(line) for line in body.splitlines()]
+    assert [(e["Action"], e["exitCode"], e["id"]) for e in events] == [("die", "0", CID), ("die", "137", CID)]
+
+
 @pytest.mark.parametrize("target", [
     f"/containers/{CID}/logs?follow=1",                  # would hold a connection open forever
     f"/containers/{CID}/logs?stdout=1&details=1",        # parameters not on the list
@@ -187,6 +223,12 @@ def test_agent_reads_containers_through_the_gateway(gateway):
     raw = api.get_raw(f"/containers/{CID}/logs?stdout=1&stderr=1&timestamps=1&tail=200")
     assert [line.split(" ", 1)[1] for line in demux_docker_stream(raw)] == ["first line", "error: boom"]
     assert all(method == "GET" for method, _ in seen)
+
+
+def test_agent_reads_exit_codes_through_the_gateway(gateway, monkeypatch):
+    gw, _, _ = gateway
+    monkeypatch.setattr(docker_gateway.time, "time", lambda: NOW)
+    assert ContainerApi(gw).exits(CID, NOW - 10, NOW + 1) == [("die", 0), ("die", 137)]
 
 
 def test_refused_requests_never_reach_docker(gateway):

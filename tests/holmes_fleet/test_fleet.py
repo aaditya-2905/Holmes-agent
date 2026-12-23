@@ -175,6 +175,36 @@ def test_pull_signals_and_evidence_end_to_end(tmp_path, node):
     assert again.ok and again.new_signals == 0 and again.evidence_files == 1
 
 
+def test_history_from_before_the_server_was_added_opens_nothing(tmp_path, node):
+    """Added (or added again under another name): what the agent had before is history, not news."""
+    spool, connect = node
+    t = time.time() - 3600
+    _record(spool, "app_restarted", "event", ts=t)  # dealt with long ago
+    sig = Signal("error_burst", "firing", "high", Subject("app", "docker:web", "web"), "errors", t + 1)
+    spool.append(sig)
+    spool.append(Signal("error_burst", "resolved", "high", Subject("app", "docker:web", "web"), "back to 0", t + 60))
+    spool.append(Signal("host_memory", "firing", "high", Subject("host", "host", "web-01"), "memory 92%", t + 120))
+    store, puller = _fleet(tmp_path, connect)
+    result = puller.pull("web-01")
+    assert result.ok and any("kept as history" in n for n in result.notes)
+    assert store.server("web-01").backlog_seq == 4
+    IncidentEngine(store).process()
+    # only the alert that is still firing is a problem now
+    # (this test agent runs no watcher: the control plane's own "nothing is watched" incident is not counted)
+    agent = "SELECT * FROM incidents WHERE id IN (SELECT incident_id FROM signals WHERE seq > 0)"
+    incs = store.query(agent)
+    assert [r["status"] for r in incs] == ["open"]
+    placed = {r["rule"] + ":" + r["status"]: r["incident_id"] for r in store.query("SELECT * FROM signals WHERE seq > 0")}
+    assert placed == {"app_restarted:event": 0, "error_burst:firing": 0, "error_burst:resolved": 0,
+                      "host_memory:firing": incs[0]["id"]}
+
+    # what happens after it was added counts as usual, and a later pull doesn't move the line
+    _record(spool, "app_restarted", "event")
+    assert puller.pull("web-01").ok and store.server("web-01").backlog_seq == 4
+    IncidentEngine(store).process()
+    assert len(store.query(agent)) == 2
+
+
 def test_evidence_completes_after_settling(tmp_path, node):
     spool, connect = node
     _record(spool, "oom_kill", "event", ts=time.time() - 600, evidence_files={"signal.json": "{}"})
