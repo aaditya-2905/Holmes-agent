@@ -146,6 +146,10 @@ What you could not determine, and what would answer it (a permission to grant, a
 team). Write "None" if nothing is open.
 """
 
+# When the answer came back empty (see Investigator._final_text).
+FINISH_NOW = ("Stop investigating: no more tools. Write the final {what} now, in the format asked for at the start, "
+              "from what the tool results above show; put what is still unknown under open questions. Keep it short.")
+
 CHAT_PROMPT = """\
 You are an experienced site reliability engineer. An engineer is working on an incident on Linux servers watched by \
 holmes-fleet and asks you questions about it in a chat.
@@ -691,7 +695,8 @@ class Investigator:
             for cancel in self._cancels:
                 cancel.set()
 
-    def _run_ai(self, messages: List[Dict[str, str]], tools: FleetTools, on_call: Callable[[str], None]) -> Any:
+    def _run_ai(self, messages: List[Dict[str, Any]], tools: FleetTools, on_call: Callable[[str], None],
+                max_steps: Optional[int] = None) -> Any:
         """One Holmes run with the fleet tools, stopped by stop() or after the time limit."""
         cancel = threading.Event()
         with self._guard:
@@ -702,13 +707,45 @@ class Investigator:
         timer.daemon = True
         timer.start()
         try:
-            ai = ToolCallingLLM(ToolExecutor([fleet_toolset(tools, on_call)]), self.limits.max_steps, self.llm,
-                                tool_results_dir=None)
+            ai = ToolCallingLLM(ToolExecutor([fleet_toolset(tools, on_call)]), max_steps or self.limits.max_steps,
+                                self.llm, tool_results_dir=None)
             return ai.call(messages, cancel_event=cancel)
         finally:
             timer.cancel()
             with self._guard:
                 self._cancels.remove(cancel)
+
+    def _final_text(self, result: Any, tools: FleetTools, on_call: Callable[[str], None], what: str) -> Tuple[str, Any]:
+        """The run's answer; if it came back empty, ask once more for only the answer, without tools.
+
+        Models that think before they answer can spend all their output tokens thinking about a long
+        investigation and return nothing. Returns (text, the last run); raises with the reason if still empty.
+        """
+        text = (result.result or "").strip()
+        if text:
+            return text, result
+        log.warning("the model returned no %s (finish reason: %s); asking for it once more", what,
+                    result.finish_reason or "unknown")
+        messages = list(result.messages or [])
+        while messages and messages[-1].get("role") == "assistant" and not messages[-1].get("tool_calls") \
+                and not (messages[-1].get("content") or "").strip():
+            messages.pop()  # the empty answer
+        messages.append({"role": "user", "content": FINISH_NOW.format(what=what)})
+        again = self._run_ai(messages, tools, on_call, max_steps=1)
+        again.total_cost = (again.total_cost or 0.0) + (result.total_cost or 0.0)
+        again.total_tokens = (again.total_tokens or 0) + (result.total_tokens or 0)
+        again.num_llm_calls = (again.num_llm_calls or 0) + (result.num_llm_calls or 0)
+        again.tool_calls = list(result.tool_calls or []) + list(again.tool_calls or [])
+        text = (again.result or "").strip()
+        if not text:
+            reason = again.finish_reason or result.finish_reason
+            if reason == "length":
+                limit = os.environ.get("OVERRIDE_MAX_OUTPUT_TOKEN")
+                raise ValueError(f"the model returned an empty {what}: it used all its output tokens"
+                                 f"{f' ({limit}, OVERRIDE_MAX_OUTPUT_TOKEN)' if limit else ''} before writing it. "
+                                 "Raise OVERRIDE_MAX_OUTPUT_TOKEN in fleet.env, or use a model that thinks less")
+            raise ValueError(f"the model returned an empty {what} twice (finish reason: {reason or 'unknown'})")
+        return text, again
 
     def _interrupted(self) -> str:
         if self._stopped.is_set():
@@ -732,10 +769,8 @@ class Investigator:
             messages = [{"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": "Investigate this incident.\n\n" +
                          incident_context(self.store, job.incident_id, tools, self.clock())}]
-            result = self._run_ai(messages, tools, lambda text: investigations.set_progress(self.store, job, text))
-            report = (result.result or "").strip()
-            if not report:
-                raise ValueError("the model returned an empty report")
+            progress = lambda text: investigations.set_progress(self.store, job, text)  # noqa: E731
+            report, result = self._final_text(self._run_ai(messages, tools, progress), tools, progress, "report")
             calls = _tool_calls(result)
             investigations.finish(self.store, job, report, self.model, cost=result.total_cost or 0.0,
                                   tokens=result.total_tokens or 0, llm_calls=result.num_llm_calls or 0,
@@ -782,11 +817,9 @@ class Investigator:
         sessions = Sessions(self.store, self.connect)
         tools = FleetTools(self.store, sessions, question["incident_id"], self.clock)
         try:
-            result = self._run_ai(self.chat_messages(question, tools), tools,
-                                  lambda text: chat.set_progress(self.store, question["id"], text))
-            text = (result.result or "").strip()
-            if not text:
-                raise ValueError("the model returned an empty answer")
+            progress = lambda text: chat.set_progress(self.store, question["id"], text)  # noqa: E731
+            text, result = self._final_text(self._run_ai(self.chat_messages(question, tools), tools, progress),
+                                            tools, progress, "answer")
             chat.answer(self.store, question, text, self.model, cost=result.total_cost or 0.0,
                         tool_calls=_tool_calls(result), now=self.clock())
         except LLMInterruptedError:

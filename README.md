@@ -141,6 +141,17 @@ another agent user, `--from 203.0.113.7` to accept the control plane's key only 
 `--address holmes@NAME` when the control plane reaches the server by another name than you do (a Host
 alias, a jump host). See `./fleet install --help`.
 
+**Docker on the server**: the `docker` group is as powerful as root, so the agent's user is never in it.
+Where Docker runs, `./fleet install` sets up the **read-only Docker gateway** instead: a small service,
+`holmes-docker-gateway`, that runs as its own user and lets the agent only list containers and read
+their state and logs. Starting, stopping, `exec`, images and everything else are refused, and
+environment variables (which often hold passwords) never leave it. If the agent's user was in the
+`docker` group, the installer takes it out. Skip the gateway with `--no-docker-gateway`: the agent then
+still watches each container's memory and CPU, and names it after what runs in it ("redis-server
+(1a0006948fd9)"). Remove the gateway with `sudo systemctl disable --now holmes-docker-gateway.socket
+holmes-docker-gateway.service`, then delete `/etc/systemd/system/holmes-docker-gateway.*`,
+`/usr/local/lib/holmes-docker-gateway` and the user `holmes-gw`.
+
 **Upgrade** the agent the same way: pull the new code here, then run the same `./fleet install` for
 each server; its settings, data and pinned key are kept. Remove it on the server with
 `sh ~/.local/share/holmes-node/lib/holmes_node/install.sh --uninstall` as `holmes`.
@@ -172,8 +183,8 @@ and closes it when the watcher runs again, so a silent server never looks like a
 3. `./fleet install NAME you@HOST` for each server. Add `--from <control plane address>` where
    the control plane has a fixed address.
 4. Check `./fleet`: every server `ok`, watcher `running`, no "nothing is being watched" incidents.
-   On each server's page in the UI, **What the agent can't see** lists anything still missing (for
-   example access to Docker, which you grant only if you accept what it means).
+   On each server's page in the UI, **What the agent can't see** lists anything still missing, with
+   what to do about it.
 5. **Backups**: everything is in one Docker volume. Back it up daily, e.g. with cron:
    `0 3 * * * cd /path/to/Holmes-agent && ./fleet backup /backups/fleet-$(date +\%a).tar.gz`
    (keeps a week; the file contains the control plane's SSH key, so keep it private). To move the

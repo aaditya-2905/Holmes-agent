@@ -17,8 +17,14 @@ from urllib.parse import quote
 
 _TIMEOUT = 5.0
 
-CANDIDATE_SOCKETS = (
+# The read-only gateway (docker_gateway.py) first: with it, the agent needs no access to Docker itself.
+GATEWAY_SOCKETS = (
+    "/run/holmes-docker-gateway/docker.sock",
     "/run/docker-proxy/docker.sock",
+)
+# Sockets of a runtime that runs as root: a gateway in front of one makes it unnecessary to try it directly.
+ROOT_SOCKETS = ("/run/docker.sock", "/var/run/docker.sock", "/run/podman/podman.sock")
+CANDIDATE_SOCKETS = GATEWAY_SOCKETS + (
     "/run/docker.sock",
     "/var/run/docker.sock",
     "/run/podman/podman.sock",

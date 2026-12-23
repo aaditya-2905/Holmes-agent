@@ -49,6 +49,8 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | App IDs that survive restarts and redeploys (`docker:<name>`, `systemd:system:<unit>`, …) | ✅ |
 | Labels OS services as "system", so only your apps show by default | ✅ |
 | Capability report: what the agent can and can't see, and what to grant | ✅ |
+| Read-only Docker gateway: containers' names, state and logs without the docker group (which is root); environment variables never pass | ✅ |
+| Without access to the runtime, containers are named after what runs in them ("redis-server (1a0006948fd9)") | ✅ |
 | Host facts: OS, kernel, CPUs, memory, uptime | ✅ |
 
 ### 2. Dynamic log discovery (node agent)

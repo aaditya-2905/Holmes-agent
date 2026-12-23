@@ -390,7 +390,8 @@ class FakeLLM:
                 data = json.dumps({
                     "id": "x", "object": "chat.completion", "created": int(time.time()), "model": body["model"],
                     "choices": [{"index": 0, "message": message,
-                                 "finish_reason": "tool_calls" if reply.get("tools") else "stop"}],
+                                 "finish_reason": reply.get("finish_reason")
+                                 or ("tool_calls" if reply.get("tools") else "stop")}],
                     "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -455,6 +456,48 @@ def test_full_investigation(node_fleet):
     calls = json.loads(report["tool_calls"])  # in the order they finished: they run in parallel
     assert sorted(c["tool"] for c in calls) == ["fleet_read_evidence", "fleet_run_tool", "fleet_run_tool"]
     assert sorted(c["status"] for c in calls) == ["error", "success", "success"]
+
+
+def test_empty_report_is_asked_for_once_more(node_fleet):
+    store, clock, signal, connect, _ = node_fleet
+    clock.t = time.time()
+    sid = signal("error_burst", evidence={"logs_after_00.log": "upstream: Connection refused\n"})
+    inc = _incident(store)
+    fake = FakeLLM([
+        {"tools": [("fleet_read_evidence", {"file": f"{sid}/logs_after_00.log"})]},
+        {"content": "", "finish_reason": "length"},  # a thinking model that thought until its tokens ran out
+        {"content": REPORT},
+    ])
+    try:
+        llm, model = _llm(fake)
+        investigations.request(store, inc["id"])
+        Investigator(store, llm, model, Limits(), connect=connect).run_once()
+    finally:
+        fake.close()
+    last = fake.requests[-1]
+    assert len(fake.requests) == 3 and not last.get("tools")
+    assert last["messages"][-1]["role"] == "user" and "Write the final report now" in last["messages"][-1]["content"]
+    assert any("Connection refused" in str(m.get("content")) for m in last["messages"] if m["role"] == "tool")
+    report = investigations.latest_report(store, inc["id"])
+    assert report["report"].strip() == REPORT.strip() and report["llm_calls"] == 3
+    assert [c["tool"] for c in json.loads(report["tool_calls"])] == ["fleet_read_evidence"]
+
+
+def test_still_empty_says_why(node_fleet, monkeypatch):
+    store, _, signal, connect, _ = node_fleet
+    monkeypatch.setenv("OVERRIDE_MAX_OUTPUT_TOKEN", "8192")
+    signal("error_burst")
+    inc = _incident(store)
+    fake = FakeLLM([{"content": "", "finish_reason": "length"}, {"content": "", "finish_reason": "length"}])
+    try:
+        llm, model = _llm(fake)
+        investigations.request(store, inc["id"])
+        Investigator(store, llm, model, Limits(), connect=connect).run_once()
+    finally:
+        fake.close()
+    error = investigations.latest(store, inc["id"])["error"]
+    assert "used all its output tokens (8192, OVERRIDE_MAX_OUTPUT_TOKEN)" in error
+    assert incidents.get(store, inc["id"])["investigation"] == "failed"
 
 
 def test_failed_llm_is_recorded(node_fleet):

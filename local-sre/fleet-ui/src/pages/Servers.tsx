@@ -462,6 +462,12 @@ function AppRow({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boole
               <dd>
                 <code>{a.id}</code>
               </dd>
+              {a.description && (
+                <>
+                  <dt>About</dt>
+                  <dd>{a.description}</dd>
+                </>
+              )}
               {a.image && (
                 <>
                   <dt>Image</dt>
