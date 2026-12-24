@@ -1,8 +1,8 @@
-# Fleet SRE: plan
+# Holmes Fleet: design and build phases
 
-**Goal:** one control plane watches many Linux servers and the apps on them. When something goes wrong (memory > 80%, CPU > 90%, a crash, a burst of errors), the evidence is captured at that moment. Holmes investigates, and the result appears as an organized incident in the UI.
+**Goal:** one control plane watches many Linux servers and the apps on them. When something goes wrong (memory > 80%, CPU > 90%, a crash, a burst of errors), the evidence is captured at that moment. The AI investigates, and the result appears as an organized incident in the UI, with two ways to fix it. The engineer fixes it, or lets the AI do it once an approver approves, and the control plane watches whether the fix holds.
 
-Features, responsibilities and status of each: [FLEET_FEATURES.md](FLEET_FEATURES.md).
+Features, responsibilities and status of each: [FLEET_FEATURES.md](FLEET_FEATURES.md). Setup and daily use: [FLEET_GUIDE.md](FLEET_GUIDE.md).
 
 ## Decisions
 
@@ -56,7 +56,8 @@ Features, responsibilities and status of each: [FLEET_FEATURES.md](FLEET_FEATURE
   - samples host and per-app metrics every 10 s, keeping 1 h in memory;
   - evaluates rules (duration, hysteresis, cooldown);
   - on a trigger, writes a signal plus an evidence bundle to a local spool (`~/.local/state/holmes-node/`), capped at 7 days or 500 MB.
-- **`holmes-node serve`** is started per SSH session and speaks JSON-RPC over stdio. It reads the spool and answers queries. It changes only its own config, and only within the local path policy.
+- **`holmes-node serve`** is started per SSH session and speaks JSON-RPC over stdio. It reads the spool and answers queries. It changes only its own config, within the local path policy, and runs `action.run` (a restart) only for an app in root's `/etc/holmes-node/actions.json`.
+- **`holmes-docker-gateway`** (only where Docker runs, set up by `./fleet install` with sudo) runs as its own user `holmes-gw` on a Unix socket only the agent's user can open. It passes only read-only Docker API calls (list, inspect, logs without follow, and how given containers stopped in the past hour), with environment variables removed, plus `POST /containers/ID/restart` for the containers in `actions.json`, at most once per 5 min each. The agent's user is never in the `docker` group, which is root-equivalent.
 
 **Security rule:** the server enforces its own policy, and the control plane is not trusted.
 - Only named, read-only tools run, with the same allow-list and argument rules as the Holmes bash toolset.
@@ -134,6 +135,27 @@ A Podman container started by a systemd unit is merged into that unit's app.
 - **Mark as noise** (control plane only): the incident is resolved and its alerts are muted. They are still pulled and filed with that incident, with a count, but they open and reopen nothing. Undo on the incident or on the server's page. "Server unreachable" and "nothing is being watched" are never noise. To make an alert fire less instead, change its rule.
 - Banners say when the puller or the investigator isn't running or the AI isn't set up, with the command that fixes it. The page follows the system's light or dark setting and works on a phone.
 
+### Fixes: what was tried, and letting the AI do it (3h, 3i)
+
+- **Two options in every report.** The investigator's prompt asks for "How to fix it" with option A (usually stop the impact now) and option B (usually remove the cause), each with steps, commands, risk, undo and check, plus its pick. `investigations.split_report` cuts the report into the text before the options, the options and the pick. Only real headings count as options, not sentences such as "Option B is safer", and headings inside code blocks are skipped. The UI shows the options as cards.
+- **What was tried** (`holmes_fleet/fixes.py`, schema 7). The engineer records "I did option A", "fixed it another way" or what fixed it on resolve, always against the latest report (an older one gets 409). `fixes.check` judges each fix:
+  - signals in the first 120 s are the fix itself (a restart) and are ignored;
+  - quiet for 30 min after that, with nothing still firing, means it **held**;
+  - the problem coming back within a day means it **did not hold**. That covers a signal in the same incident, or in a new incident on the same server with the same subject and category. It still counts after the fix was first judged to hold;
+  - a signal that happened before the fix but was pulled late doesn't count (60 s allowed for clock differences). Neither does an alert still firing after a resolve by hand, which means the fix did not hold.
+
+  The result goes on the timeline. Each investigation is told what was tried on this incident and on similar ones (same server and app, 30 days) and how it went.
+- **Letting the AI do it** (`holmes_fleet/plans.py`, schema 8). A plan is a row with this lifecycle: queued → planning → ready or cannot → approved → applying → done or failed, or cancelled at any point before applying.
+  - **Preparing.** The investigator checks the server with the read-only tools and proposes steps through a tool that validates each one against the steps before it. There are at most 5 steps of two kinds:
+    - `setting`: a patch to holmes-fleet's settings on that server, validated as the UI's rule changes are;
+    - `restart`: an app the server allows, read from its `actions.json` with the settings.
+
+    The AI writes a note (what changes, the risk, what is left for the engineer). Cancelling stops the AI, and the cost of preparing counts toward the daily budget.
+  - **Approving.** Only approvers (`./fleet user approver NAME`) can approve, within an hour of the plan being ready. The steps are checked again then, all together, against the server's current settings.
+  - **Running.** The puller's Applier runs the plan as a change of kind `plan`. Settings go through `config.set`, and restarts through the agent's `action.run`. The agent checks root's allow file, the 5-minute cooldown and, for a user service, that it is the agent's own. It then restarts through the Docker gateway, or through `systemctl` with a polkit rule for the listed services only. Each restart has 75 s, within the control plane's 120 s call timeout.
+  - **When things go wrong.** An approval the puller couldn't act on within an hour is not run. A restart that was started but has no result (the control plane stopped) is reported as unknown, never repeated. Any error ends the plan as failed, never stuck applying.
+  - After a plan is done, its fix is watched like one the engineer did.
+
 ## Phases
 
 | Phase | Scope | Status |
@@ -147,7 +169,7 @@ A Podman container started by a systemd unit is merged into that unit's app.
 | **2c** | Investigator: Holmes with a remote toolset that runs tools on the target server via `tool.run`; structured report; budget limits | **done**: second container (`investigator`), `./fleet investigate N`, report in `./fleet incident N` |
 | **3a** | UI: logins, Incidents (list, filters, detail with report/evidence/timeline), Servers (apps, log sources, capabilities), actions, chat about an incident | **done**: `./fleet user add NAME`, http://127.0.0.1:8090 (third container, `ui`) |
 | **3b** | From the UI: edit rules and log sources per app (through holmes-node's policy-checked `config.set`), mark as noise, add a server | **done**: carried out by the puller (`holmes_fleet/changes.py`), schema 5 |
-| **3c** | Ready for real servers: `./fleet install NAME you@HOST` (install or upgrade with the operator's own login, host key read over it), "nothing is being watched" incidents, Python 3.7+, health checks and capped container logs, go-live checklist in the README | **done**: `local-sre/fleet-install.sh` |
+| **3c** | Ready for real servers: `./fleet install NAME you@HOST` (install or upgrade with the operator's own login, host key read over it), "nothing is being watched" incidents, Python 3.7+, health checks and capped container logs, go-live checklist (now in [FLEET_GUIDE.md](FLEET_GUIDE.md)) | **done**: `local-sre/fleet-install.sh` |
 | **3d** | Containers without root: the read-only Docker gateway (`holmes_node/docker_gateway.py`, set up by `./fleet install`), containers named after what runs in them when the runtime can't be read; an empty AI answer is asked for once more, and the error says why | **done** |
 | **3e** | A calmer, organised UI: a sidebar with the system's state, the same page header everywhere, figures at the top of Incidents and of each server, the incident and the server split into tabs with a details panel, rarer actions in a More menu; the read-only Docker gateway counts as an OS service, not an app | **done** |
 | **3f** | Server data, organised: the agent (0.2.0) sends its latest usage and the last hour's trend with `hello` (no protocol change); Servers shows live CPU / memory / fullest disk; each server opens on an Overview (figures, last hour, disks, busiest apps, incidents, system); apps grouped by Compose project with search and "needs a look"; agents older than the control plane's are flagged | **done**: needs `./fleet install` once per server for the new agent |
