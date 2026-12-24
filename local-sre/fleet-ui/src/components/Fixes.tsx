@@ -1,7 +1,7 @@
 import { useState } from "preact/hooks";
-import { api, type Fix, type FixInput, type FixOption, type IncidentDetail, type Plan } from "../api";
+import { api, type AiStatus, type Fix, type FixInput, type FixOption, type IncidentDetail, type Plan } from "../api";
 import { Markdown } from "./Markdown";
-import { Spinner } from "./bits";
+import { Notice, Spinner } from "./bits";
 import { fullTime, when } from "../util";
 
 /** How a fix is doing, in a few words. */
@@ -13,6 +13,13 @@ export function fixState(fix: Fix, now: number, watch: number): { tone: "info" |
   if (fix.status === "held") return { tone: "ok", text: "Held", short: "held" };
   if (fix.status === "came_back") return { tone: "bad", text: "Did not hold", short: "did not hold" };
   return { tone: "muted", text: "Not judged", short: "not judged" };
+}
+
+/** Why queued work isn't moving, if the AI can't run (the banner at the top says how to fix it). */
+export function AiBlocked({ ai }: { ai: AiStatus }) {
+  if (ai.state === "ready") return null;
+  const why = ai.state === "not_running" ? "the investigator is not running" : "AI is not set up";
+  return <Notice kind="warn">This waits: {why} (see the note at the top).</Notice>;
 }
 
 const minutes = (seconds: number) => `${Math.round(seconds / 60)} min`;
@@ -74,13 +81,12 @@ function DidThis({ onSave, busy }: { onSave: (note: string) => void; busy: boole
 const PLAN_BUSY: Plan["status"][] = ["queued", "planning", "approved", "applying"];
 
 /** What the AI will do for this option, waiting for approval; then how it went. */
-function PlanBox({ plan, inc, now, busy, decide, again }: {
+function PlanBox({ plan, inc, now, busy, decide }: {
   plan: Plan;
   inc: IncidentDetail;
   now: number;
   busy: boolean;
   decide: (decision: "approve" | "cancel") => void;
-  again: () => void;
 }) {
   const waitingFor = inc.approvers.length ? inc.approvers.join(" or ") : "an approver";
   if (plan.status === "queued" || plan.status === "planning") {
@@ -93,6 +99,7 @@ function PlanBox({ plan, inc, now, busy, decide, again }: {
           </button>
         </div>
         {plan.progress && <div class="muted small mono">now: {plan.progress}</div>}
+        <AiBlocked ai={inc.ai} />
       </div>
     );
   }
@@ -126,7 +133,7 @@ function PlanBox({ plan, inc, now, busy, decide, again }: {
           <button type="button" class="btn" disabled={busy} onClick={() => decide("cancel")}>
             Cancel
           </button>
-          {left !== null && <span class="muted small">Approve within {left} min, or it is prepared again.</span>}
+          {left !== null && <span class="muted small">Approve within {left} min; after that, ask the AI again.</span>}
         </div>
       </div>
     );
@@ -135,10 +142,8 @@ function PlanBox({ plan, inc, now, busy, decide, again }: {
     return (
       <div class="plan">
         <div class="plan-line muted">
-          These steps were prepared over an hour ago, and {inc.server} may have changed.{" "}
-          <button type="button" class="link" disabled={busy} onClick={again}>
-            Prepare them again
-          </button>
+          These steps were prepared over an hour ago and not approved; {inc.server} may have changed since, so
+          they won't run. Ask the AI again for fresh ones.
         </div>
       </div>
     );
@@ -155,7 +160,13 @@ function PlanBox({ plan, inc, now, busy, decide, again }: {
     return (
       <div class="plan">
         <div class="plan-line">
-          <Spinner /> Approved by {plan.decided_by}. Running{plan.progress ? `: ${plan.progress}` : "…"}
+          <Spinner /> Approved by {plan.decided_by}.{" "}
+          {plan.status === "approved" ? "Waiting for the puller to start…" : `Running${plan.progress ? `: ${plan.progress}` : "…"}`}
+          {plan.status === "approved" && (
+            <button type="button" class="link small" disabled={busy} onClick={() => decide("cancel")}>
+              Cancel
+            </button>
+          )}
         </div>
         {steps}
       </div>
@@ -172,11 +183,10 @@ function PlanBox({ plan, inc, now, busy, decide, again }: {
   if (plan.status === "failed") {
     return (
       <div class="plan">
-        <div class="plan-title tone-bad">It didn't work: {plan.error}</div>
+        <div class="plan-title tone-bad">
+          {plan.ready_at === null ? "The AI couldn't prepare the steps" : "It didn't work"}: {plan.error}
+        </div>
         {steps}
-        <button type="button" class="link small" disabled={busy} onClick={again}>
-          Ask the AI again
-        </button>
       </div>
     );
   }
@@ -192,7 +202,7 @@ function OptionCard({ option, picked, fix, plan, inc, now, watch, busy, onDone, 
   now: number;
   watch: number;
   busy: boolean;
-  onDone: (input: FixInput) => void;
+  onDone: (input: FixInput) => Promise<boolean>;
   onPlan: (option: string) => void;
   decide: (plan: number, decision: "approve" | "cancel") => void;
 }) {
@@ -200,7 +210,8 @@ function OptionCard({ option, picked, fix, plan, inc, now, watch, busy, onDone, 
   // one fix at a time per incident: while the AI works on any option, no other can be asked for
   const aiBusy = inc.plans.some((p) => PLAN_BUSY.includes(p.status) || (p.status === "ready" && p.option !== option.id));
   const shownPlan = plan && plan.status !== "cancelled" ? plan : undefined;
-  const canAsk = !fix && !aiBusy && (!shownPlan || ["failed", "cannot", "expired"].includes(shownPlan.status));
+  const canAsk = !fix && !aiBusy && inc.status !== "resolved" && inc.approvers.length > 0 &&
+    (!shownPlan || ["failed", "cannot", "expired"].includes(shownPlan.status));
   return (
     <section class={`fix-card ${picked ? "picked" : ""}`} aria-label={`Option ${option.id}`}>
       <header class="fix-head">
@@ -213,7 +224,7 @@ function OptionCard({ option, picked, fix, plan, inc, now, watch, busy, onDone, 
       </header>
       <Markdown src={option.body} class="fix-body" />
       {shownPlan && (
-        <PlanBox plan={shownPlan} inc={inc} now={now} busy={busy} decide={(d) => decide(shownPlan.id, d)} again={() => onPlan(option.id)} />
+        <PlanBox plan={shownPlan} inc={inc} now={now} busy={busy} decide={(d) => decide(shownPlan.id, d)} />
       )}
       <footer class="fix-foot">
         {state && (
@@ -230,7 +241,7 @@ function OptionCard({ option, picked, fix, plan, inc, now, watch, busy, onDone, 
             </button>
           )}
           {!fix && shownPlan?.status !== "ready" && !(shownPlan && PLAN_BUSY.includes(shownPlan.status)) && (
-            <DidThis busy={busy} onSave={(note) => onDone({ option: option.id, note })} />
+            <DidThis busy={busy} onSave={(note) => void onDone({ option: option.id, note })} />
           )}
         </span>
       </footer>
@@ -238,7 +249,7 @@ function OptionCard({ option, picked, fix, plan, inc, now, watch, busy, onDone, 
   );
 }
 
-function OtherWay({ busy, onDone }: { busy: boolean; onDone: (input: FixInput) => void }) {
+function OtherWay({ busy, onDone }: { busy: boolean; onDone: (input: FixInput) => Promise<boolean> }) {
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState("");
   const [note, setNote] = useState("");
@@ -252,9 +263,13 @@ function OtherWay({ busy, onDone }: { busy: boolean; onDone: (input: FixInput) =
   return (
     <form
       class="fix-confirm"
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
-        if (title.trim()) onDone({ title, note });
+        if (title.trim() && !busy && (await onDone({ title, note }))) {
+          setOpen(false);
+          setTitle("");
+          setNote("");
+        }
       }}
     >
       <input
@@ -322,24 +337,32 @@ export function FixOptions({ inc, reload, now }: { inc: IncidentDetail; reload: 
   for (const f of inc.fixes) if (f.option && f.investigation_id === inc.report?.id) byOption.set(f.option, f);
   const planFor = new Map<string, Plan>();
   for (const p of inc.plans) if (p.investigation_id === inc.report?.id) planFor.set(p.option, p);
+  // a plan asked for from an earlier report that is still going: it blocks new ones, so it must be visible
+  const earlier = inc.plans.filter(
+    (p) => p.investigation_id !== inc.report?.id && (PLAN_BUSY.includes(p.status) || p.status === "ready"),
+  );
 
-  const run = async (call: () => Promise<unknown>) => {
+  const run = async (call: () => Promise<unknown>): Promise<boolean> => {
+    if (busy) return false;
     setBusy(true);
     setError(null);
     try {
       await call();
       await reload();
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setBusy(false);
     }
   };
-  const save = (input: FixInput) => run(() => api.fix(inc.id, input));
-  const ask = (option: string) => run(() => api.plan(inc.id, option));
+  const save = (input: FixInput) =>
+    run(() => api.fix(inc.id, input.option ? { ...input, report: inc.report?.id } : input));
+  const ask = (option: string) => run(() => api.plan(inc.id, option, inc.report?.id));
   const decide = (plan: number, decision: "approve" | "cancel") => run(() => api.decide(plan, decision));
 
-  if (!options.length && !inc.fixes.length) return null;
+  if (!options.length && !inc.fixes.length && !earlier.length) return null;
   return (
     <div class="fixes">
       {options.length > 0 && (
@@ -350,6 +373,13 @@ export function FixOptions({ inc, reload, now }: { inc: IncidentDetail; reload: 
               Two ways: choose one, then do it yourself or let the AI do it (nothing runs until {inc.approvers.length ? inc.approvers.join(" or ") : "an approver"} approves). Either way it is watched for {minutes(watch)} to see if it holds.
             </span>
           </div>
+          {inc.approvers.length === 0 && inc.status !== "resolved" && (
+            <div class="muted small">
+              To let the AI do a fix, someone must be allowed to approve it first. On the control plane:{" "}
+              <code>user approver NAME</code>
+            </div>
+          )}
+          {parts?.intro && <Markdown src={parts.intro} class="fix-intro" />}
           {parts?.recommended && <Markdown src={parts.recommended} class="fix-pick" />}
           {options.map((o) => (
             <OptionCard
@@ -369,6 +399,18 @@ export function FixOptions({ inc, reload, now }: { inc: IncidentDetail; reload: 
           ))}
         </>
       )}
+      {earlier.map((p) => (
+        <section key={p.id} class="fix-card" aria-label={`Option ${p.option} from the earlier report`}>
+          <header class="fix-head">
+            <span class="fix-letter" aria-hidden="true">{p.option}</span>
+            <h3 class="fix-title">{p.title}</h3>
+            <span class="fix-tags">
+              <span class="badge tag">from the earlier report</span>
+            </span>
+          </header>
+          <PlanBox plan={p} inc={inc} now={now} busy={busy} decide={(d) => decide(p.id, d)} />
+        </section>
+      ))}
       {error && <div class="err small">{error}</div>}
       {inc.fixes.length > 0 && (
         <div class="tried-box">
@@ -400,7 +442,7 @@ export function ResolveBox({ inc, busy, onResolve, onCancel }: {
       </p>
       <div class="actions wrap">
         {options.map((o) => (
-          <button key={o.id} type="button" class="btn" disabled={busy} onClick={() => onResolve({ option: o.id })}>
+          <button key={o.id} type="button" class="btn" disabled={busy} onClick={() => onResolve({ option: o.id, report: inc.report?.id })}>
             Option {o.id}: {o.title}
           </button>
         ))}

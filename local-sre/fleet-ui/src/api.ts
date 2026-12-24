@@ -66,6 +66,7 @@ export interface ReportParts {
   options: FixOption[];
   pick: string | null;
   recommended: string | null;
+  intro?: string; // what the report says before the options (e.g. what both need)
   after: string;
 }
 
@@ -116,6 +117,7 @@ export interface Plan {
 
 export interface FixInput {
   option?: string;
+  report?: number; // the report the option was read from: refused if a newer one came in
   title?: string;
   note?: string;
 }
@@ -421,7 +423,8 @@ export const api = {
   action: (id: number, action: "acknowledge" | "resolve" | "investigate" | "delete" | "noise" | "unmute", body: object = {}) =>
     request<{ result: string }>("POST", `/api/incidents/${id}/${action}`, body),
   fix: (id: number, fix: FixInput) => request<{ result: string }>("POST", `/api/incidents/${id}/fix`, fix),
-  plan: (id: number, option: string) => request<{ plan: number }>("POST", `/api/incidents/${id}/plan`, { option }),
+  plan: (id: number, option: string, report?: number) =>
+    request<{ plan: number }>("POST", `/api/incidents/${id}/plan`, { option, report }),
   decide: (plan: number, decision: "approve" | "cancel") =>
     request<{ result: string }>("POST", `/api/plans/${plan}/${decision}`, {}),
   ask: (id: number, text: string) => request<{ result: string }>("POST", `/api/incidents/${id}/chat`, { text }),

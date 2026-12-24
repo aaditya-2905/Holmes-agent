@@ -21,13 +21,14 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from holmes_fleet.store import Store
 
 WATCH_FOR = 1800.0   # a fix that holds this long, with nothing firing, held
 GRACE = 120.0        # signals this soon after the fix are the fix itself (a restart) or its tail
 LATER = 86400.0      # a fix that held is still marked as not holding if the problem comes back this soon
+SKEW = 60.0          # how far the server's clock may be from the control plane's
 MAX_TITLE = 200
 MAX_NOTE = 2000
 OPTION = re.compile(r"^[A-D]$")
@@ -72,27 +73,60 @@ def record(store: Store, incident_id: int, by: str, title: str, option: Optional
     return fix_id
 
 
-def _came_back(db, fix: Any) -> Optional[Tuple[float, str]]:
-    """The first signal of the incident after the fix (and its grace) that means the problem is back."""
-    # a recurrence within a day reopens the same incident (incidents.REOPEN_WINDOW), so its signals are here
-    row = db.execute("SELECT ts, received_at, rule, message, subject_name FROM signals WHERE incident_id=? "
-                     "AND status IN ('firing','event') AND received_at > ? AND received_at <= ? "
-                     "ORDER BY received_at LIMIT 1",
-                     (fix["incident_id"], fix["applied_at"] + GRACE, fix["applied_at"] + LATER)).fetchone()
-    if row is None:
-        return None
-    return row["received_at"], f"{row['rule'].replace('_', ' ')} on {row['subject_name']}: {row['message']}"[:500]
+def _came_back(db, fix: Any, category: Callable[[str], str]) -> Optional[Tuple[float, str]]:
+    """The first signal after the fix (and its grace) that means the problem is back: one in the fix's incident,
+    or, as a recurrence can open a new incident, one on the same app (or host, disk) of the same kind of problem.
+
+    It must have happened after the fix too, by the server's clock: a signal from before it, pulled late (the
+    server was unreachable), is not the problem coming back.
+    """
+    subjects = [s[:2] for s in json.loads(fix["subjects"] or "[]")]
+    kinds = {category(r) for r in (fix["rules"] or "").split(",") if r} | set(json.loads(fix["categories"] or "[]"))
+    start = fix["applied_at"] + GRACE
+    others = [(r["applied_at"], r["applied_at"] + GRACE) for r in db.execute(
+        "SELECT applied_at FROM fixes WHERE incident_id=? AND id<>?", (fix["incident_id"], fix["id"]))]
+    rows = db.execute("SELECT ts, received_at, rule, message, subject_kind, subject_id, subject_name, incident_id "
+                      "FROM signals WHERE server=? AND status IN ('firing','event') AND received_at > ? "
+                      "AND received_at <= ? AND ts > ? ORDER BY received_at LIMIT 5000",
+                      (fix["server"], start, fix["applied_at"] + LATER, start - SKEW)).fetchall()
+    for row in rows:
+        if any(a <= row["received_at"] <= b for a, b in others):
+            continue  # the tail of a later fix (its own restart), not this one failing
+        if row["incident_id"] != fix["incident_id"] and not (
+                [row["subject_kind"], row["subject_id"]] in subjects and category(row["rule"]) in kinds):
+            continue
+        return row["received_at"], (f"{row['rule'].replace('_', ' ')} on {row['subject_name']}: "
+                                    f"{row['message']}")[:500]
+    return None
 
 
-def check(store: Store, now: Optional[float] = None) -> List[int]:
-    """Judge the fixes being watched. Returns the ids that were judged."""
+def _still_firing(db, fix: Any) -> List[str]:
+    """The incident's alerts that are firing at the end of the watch. Also those the server still reports
+    firing when the incident was resolved by hand: a threshold alert is not sent again while it stays up."""
+    firing = set(json.loads(fix["firing"] or "[]")) if fix["incident_status"] != "resolved" else set()
+    row = db.execute("SELECT watcher FROM servers WHERE name=?", (fix["server"],)).fetchone()
+    watcher = json.loads(row["watcher"]) if row and row["watcher"] else {}
+    now_firing = watcher.get("firing") if isinstance(watcher, dict) else None
+    if isinstance(now_firing, list) and now_firing:
+        mine = {r["fingerprint"] for r in db.execute(
+            "SELECT DISTINCT fingerprint FROM signals WHERE incident_id=? AND status='firing'", (fix["incident_id"],))}
+        firing |= mine & {f for f in now_firing if isinstance(f, str)}
+    return sorted(firing)
+
+
+def check(store: Store, now: Optional[float] = None, category: Callable[[str], str] = lambda rule: rule) -> List[int]:
+    """Judge the fixes being watched. Returns the ids that were judged. category: what kind of problem a rule
+    is (incidents.category), so a recurrence under a related rule counts too."""
     now = now or time.time()
     judged = []
     with store.tx() as db:
-        for fix in db.execute("SELECT f.*, i.firing, i.status AS incident_status FROM fixes f "
+        for fix in db.execute("SELECT f.*, i.firing, i.status AS incident_status, i.server, i.subjects, "
+                              "i.categories, (SELECT group_concat(DISTINCT rule) FROM signals "
+                              "WHERE incident_id=i.id) AS rules FROM fixes f "
                               "JOIN incidents i ON i.id=f.incident_id WHERE f.status='watching' "
                               "OR (f.status='held' AND f.applied_at >= ?)", (now - LATER,)).fetchall():
-            back = _came_back(db, fix)
+            back = _came_back(db, fix, category)
+            firing = _still_firing(db, fix) if back is None and fix["status"] == "watching" else []
             if back is not None:
                 at, what = back
                 status, detail = "came_back", f"came back {_ago(at - fix['applied_at'])} later: {what}"
@@ -102,8 +136,8 @@ def check(store: Store, now: Optional[float] = None) -> List[int]:
                 continue
             elif now - fix["applied_at"] < WATCH_FOR:
                 continue
-            elif json.loads(fix["firing"] or "[]") and fix["incident_status"] != "resolved":
-                names = ", ".join(f.split(":", 1)[0].replace("_", " ") for f in json.loads(fix["firing"]))
+            elif firing:
+                names = ", ".join(f.split(":", 1)[0].replace("_", " ") for f in firing)
                 status, detail = "came_back", f"still firing {_ago(WATCH_FOR)} later: {names}"
             else:
                 status, detail = "held", f"nothing came back in {_ago(WATCH_FOR)}"

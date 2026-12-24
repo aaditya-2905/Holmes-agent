@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import time
 
 import pytest
@@ -301,3 +302,88 @@ def test_the_ai_prepares_the_steps(fleet):
     assert plan["status"] == "ready" and plan["explanation"].startswith("**What I will do:**")
     assert [s["app"] for s in json.loads(plan["steps"])] == ["docker:worker"]
     assert investigations.spent(store)[1] == pytest.approx(plan["cost"])
+
+
+# ----------------------------------------------------- found in review
+
+
+def test_a_plan_never_stays_applying_when_the_puller_fails_around_the_steps(fleet, monkeypatch):
+    store, agent = fleet
+    pid = _ready_plan(store)
+    plans.approve(store, pid, "alice")
+
+    def busy(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(plans, "save_steps", busy)
+    changes.Applier(store, Puller(store, connect=agent)).run_once()
+    assert plans.get(store, pid)["status"] == "failed"
+    monkeypatch.undo()
+    assert plans.request(store, 1, "A", "bob")  # the incident is not locked
+
+
+def test_an_approved_plan_can_be_cancelled_and_a_stale_approval_is_not_run(fleet):
+    store, agent = fleet
+    pid = _ready_plan(store)
+    plans.approve(store, pid, "alice")
+    assert plans.cancel(store, pid, "alice") == "cancelled"
+    assert changes.Applier(store, Puller(store, connect=agent)).run_once()
+    assert store.query("SELECT status FROM changes")[0]["status"] == "done"  # nothing ran, nothing failed
+    assert not any(c[0] == "action.run" for c in agent.calls)
+
+    pid = _ready_plan(store)
+    plans.approve(store, pid, "alice")
+    later = time.time() + 3 * 86400  # the puller was down for three days
+    changes.Applier(store, Puller(store, connect=agent), clock=lambda: later).run_once()
+    plan = plans.get(store, pid)
+    assert plan["status"] == "failed" and "ask the AI again" in plan["error"]
+    assert not any(c[0] == "action.run" for c in agent.calls)
+
+
+class _Killed(BaseException):
+    pass
+
+
+def test_a_restart_cut_short_by_the_puller_dying_is_not_run_twice(fleet):
+    store, agent = fleet
+    pid = _ready_plan(store)
+    plans.approve(store, pid, "alice")
+    real, restarts = agent.call, []
+
+    def call(method, params=None, timeout=None):
+        if method == "action.run":
+            restarts.append(1)
+            real(method, params, timeout)
+            raise _Killed()  # the control plane dies right after the node restarted the app
+        return real(method, params, timeout)
+
+    agent.call = call
+    with pytest.raises(_Killed):
+        changes.Applier(store, Puller(store, connect=agent)).run_once()
+    assert changes.recover(store) == 1
+    changes.Applier(store, Puller(store, connect=agent)).run_once()
+    plan = plans.get(store, pid)
+    assert len(restarts) == 1
+    assert plan["status"] == "failed" and "whether it happened is not known" in plan["error"]
+
+
+def test_a_cancel_while_preparing_stays_a_cancel_and_its_cost_counts(fleet):
+    store, _ = fleet
+    pid = plans.request(store, 1, "A", "bob")
+    plan = plans.next_plan(store)
+    plans.cancel(store, pid, "bob")
+    assert plans.set_progress(store, pid, "reading logs") is False  # tells the AI to stop
+    plans.planned(store, plan, [], "note", "m", cost=0.75)
+    plans.fail(store, plan, "interrupted", 0.25)
+    row = plans.get(store, pid)
+    assert row["status"] == "cancelled" and row["cost"] == pytest.approx(1.0)
+
+
+def test_setting_steps_are_checked_together(fleet):
+    store, _ = fleet
+    tools = _tools(store)
+    tools.plan_rule({"rule": "host_memory", "threshold": 78, "why": "x"})
+    with pytest.raises(ToolFailure, match="together with the steps before it"):
+        tools.plan_rule({"rule": "host_memory", "resolve_threshold": 79, "why": "y"})
+    with pytest.raises(ToolFailure, match="real number"):
+        tools.plan_rule({"rule": "host_cpu", "threshold": "nan", "why": "x"})

@@ -69,8 +69,10 @@ printf '%s' "$TARGET" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$' || fail "--user: not
 [ -z "$RESTARTS" ] || [ -z "$NO_RESTARTS" ] || fail "--allow-restarts or --no-restarts, not both"
 if [ -n "$RESTARTS" ]; then
     for t in $(printf '%s' "$RESTARTS" | tr ',' ' '); do
-        printf '%s' "$t" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9@._:-]{0,199}$' \
-            || fail "--allow-restarts: not a container or service name: $t"
+        case "$t" in  # the same names holmes_node/actions.py accepts
+            *.service) printf '%s' "$t" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9@._:-]{0,199}$' ;;
+            *) printf '%s' "$t" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$' ;;
+        esac || fail "--allow-restarts: not a container or service name: $t"
     done
     printf '%s' "$RESTARTS" | grep -Eq '^[A-Za-z0-9@._:,-]+$' || fail "--allow-restarts: names separated by commas"
 fi

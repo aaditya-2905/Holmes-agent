@@ -262,11 +262,16 @@ def parse_report(report: str) -> Tuple[Optional[str], Optional[str]]:
 
 _FIX_SECTION = ("how to fix it", "how to fix", "ways to fix it", "fix options", "options", "recommended actions",
                 "remediation")
-_OPTION = re.compile(r"^(?:#{2,4}[ \t]*|\*\*)?Option[ \t]+([A-D1-4])\b[ \t]*[:.)\-\u2013\u2014]?[ \t]*(.*?)[ \t]*"
-                     r"(?:\*\*)?[ \t]*$", re.M | re.I)
+# An option's heading: "### Option A: ...", "**Option A — ...**", or a line "Option 1: ..." (a separator after the
+# letter, so a sentence such as "Option B is safer" or "Option A now, then B" inside a body is not a heading).
+_OPTION = re.compile(r"^(?:(?:#{2,4}[ \t]*|\*\*)Option[ \t]+([A-D1-4])\b[ \t]*[:.)\-\u2013\u2014]?"
+                     r"|Option[ \t]+([A-D1-4])[ \t]*[:.)\-\u2013\u2014])[ \t]*(.*?)[ \t]*(?:\*\*)?[ \t]*$",
+                     re.M | re.I)
 _RISK = re.compile(r"risk\W{0,6}(low|medium|high)\b", re.I)
-_PICK = re.compile(r"^\W*(?:recommended|recommendation|my pick|which one)\b.*$", re.M | re.I)
-_PICKED = re.compile(r"option[ \t]+([A-D])\b", re.I)
+# "**Recommended:** B", "Recommendation — B", "### Recommended"; not "- Recommended limit: 512Mi" in a step
+_PICK = re.compile(r"^(?:#{1,4}[ \t]*)?(?:\*\*|__)?[ \t]*(?:recommended|recommendation|my pick|which one)"
+                   r"(?:\*\*|__)?[ \t]*(?:[:\u2013\u2014-]|\*\*|__|$).*$", re.M | re.I)
+_PICKED = re.compile(r"option[ \t]+([A-D1-4])\b", re.I)
 _CODE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
 
 
@@ -288,17 +293,25 @@ def _fix_section(report: str) -> Optional[Tuple[int, int, int]]:
 def split_report(report: str) -> Dict[str, Any]:
     """The report around its fix options, for the UI to show the options as choices.
 
-    {"before": markdown, "options": [{"id", "title", "body", "risk", "commands"}], "pick": "A" | None,
-     "recommended": text | None, "after": markdown}. A report without two or more options (an older one, or a
-    model that ignored the format) comes back whole in "before", with no options.
+    {"before": markdown, "intro": markdown, "options": [{"id", "title", "body", "risk", "commands"}],
+     "pick": "A" | None, "recommended": text | None, "after": markdown}. A report without two or more options (an
+    older one, or a model that ignored the format) comes back whole in "before", with no options.
     """
-    whole = {"before": report, "options": [], "pick": None, "recommended": None, "after": ""}
+    whole = {"before": report, "intro": "", "options": [], "pick": None, "recommended": None, "after": ""}
     found = _fix_section(report)
     if found is None:
         return whole
     start, body_at, end = found
     body = report[body_at:end]
-    heads = list(_OPTION.finditer(body))
+    fenced = [(c.start(), c.end()) for c in re.finditer(r"```.*?(?:```|\Z)", body, re.S)]
+    heads = []
+    for m in _OPTION.finditer(body):
+        letter = _letter(m.group(1) or m.group(2))
+        if any(a <= m.start() < b for a, b in fenced):
+            continue  # a line in a code block
+        if any(_letter(h.group(1) or h.group(2)) == letter for h in heads):
+            continue  # the same option named again (e.g. "Option B: ..." in a sentence): part of the body
+        heads.append(m)
     if len(heads) < 2:
         return whole
     recommended = None
@@ -310,20 +323,29 @@ def split_report(report: str) -> Dict[str, Any]:
             if pick is not None:
                 recommended = text[pick.start():].strip()
                 text = text[:pick.start()]
-        letter = m.group(1).upper()
-        letter = "ABCD"[int(letter) - 1] if letter.isdigit() else letter
+        letter = _letter(m.group(1) or m.group(2))
         risk = _RISK.search(text)
-        options.append({"id": letter, "title": m.group(2).strip("*: ") or f"Option {letter}",
+        options.append({"id": letter, "title": m.group(3).strip("*: ") or f"Option {letter}",
                         "body": text.strip(), "risk": risk.group(1).lower() if risk else None,
                         "commands": [c.strip() for c in _CODE.findall(text) if c.strip()]})
+    intro = body[:heads[0].start()]
     if recommended is None:
-        intro = _PICK.search(body[:heads[0].start()])
-        recommended = body[intro.start():heads[0].start()].strip() if intro else None
+        found_pick = _PICK.search(intro)
+        if found_pick:
+            recommended = intro[found_pick.start():].strip()
+            intro = intro[:found_pick.start()]
     picked = _PICKED.search(recommended or "")
-    pick = picked.group(1).upper() if picked and any(o["id"] == picked.group(1).upper() for o in options) else None
-    return {"before": report[:start].rstrip(), "options": options, "pick": pick,
+    pick = _letter(picked.group(1)) if picked else None
+    pick = pick if any(o["id"] == pick for o in options) else None
+    return {"before": report[:start].rstrip(), "intro": intro.strip(), "options": options, "pick": pick,
             "recommended": recommended.strip() if recommended else None,
             "after": report[end:].strip()}
+
+
+def _letter(found: str) -> str:
+    """Options are A-D; "Option 1" is A."""
+    found = found.upper()
+    return "ABCD"[int(found) - 1] if found.isdigit() else found
 
 
 # ----------------------------------------------------------------- status

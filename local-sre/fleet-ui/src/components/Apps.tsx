@@ -6,6 +6,15 @@ import { Card, Dot, type Tone } from "./bits";
 import { RuleRow, appRule, orderedRules, ruleLabel } from "./Rules";
 import { appIssues, isUp, limit, Meter, pct } from "./Usage";
 
+/** Enter or Space on a focused row opens it, like a click (rows hold links and buttons, so not role=button). */
+function onKey(e: KeyboardEvent, act: () => void) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    act();
+  }
+}
+
 export type Send = (patch: Patch) => Promise<void>;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -277,7 +286,8 @@ function AppRow({ a, s, group, locked, send }: { a: App; s: ServerDetail; group:
   ].filter(Boolean);
   return (
     <>
-      <tr class={`clickable ${issues.length ? "has-issue" : ""}`} onClick={() => setOpen(!open)} aria-expanded={open}>
+      <tr class={`clickable ${issues.length ? "has-issue" : ""}`} onClick={() => setOpen(!open)} aria-expanded={open}
+        tabIndex={0} onKeyDown={(e) => onKey(e, () => setOpen(!open))}>
         <td>
           <div class="app-name">
             <span class={`caret ${open ? "open" : ""}`} aria-hidden="true" />
@@ -346,7 +356,8 @@ function GroupRows({ g, s, locked, send, collapsed, toggle }: {
   const up = g.apps.filter((a) => isUp(a.state)).length;
   return (
     <tbody class="app-group">
-      <tr class="group-row clickable" onClick={toggle} aria-expanded={!collapsed}>
+      <tr class="group-row clickable" onClick={toggle} aria-expanded={!collapsed} tabIndex={0}
+        onKeyDown={(e) => onKey(e, toggle)}>
         <td colSpan={6}>
           <div class="group-head">
             <span class={`caret ${collapsed ? "" : "open"}`} aria-hidden="true" />

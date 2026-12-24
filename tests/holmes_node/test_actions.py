@@ -154,6 +154,24 @@ def test_a_service_is_restarted_with_systemctl(tmp_path):
                                             "show -p ActiveState --value nginx.service"]
 
 
+def test_a_user_service_reaches_the_user_manager(tmp_path, monkeypatch):
+    # systemctl --user fails with "Failed to connect to bus" unless XDG_RUNTIME_DIR is passed on
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    fake = tmp_path / "systemctl"
+    fake.write_text('#!/bin/sh\n[ -n "$XDG_RUNTIME_DIR" ] || { echo "Failed to connect to bus"; exit 1; }\n'
+                    'case "$*" in *show*) echo active ;; esac\n')
+    fake.chmod(0o755)
+    restarter = Restarter(str(tmp_path), allowed=lambda: Allowed([], ["worker.service"]), systemctl=str(fake),
+                          sleep=lambda s: None)
+    app = _unit("worker.service", runtime="systemd-user", owner=actions._me())
+    assert restarter.restart(app)["ok"] is True
+    other = _unit("worker.service", runtime="systemd-user", owner="someone-else")
+    with pytest.raises(ActionError, match="only the agent's own user services"):
+        Restarter(str(tmp_path / "x"), allowed=lambda: Allowed([], ["worker.service"]), systemctl=str(fake)).restart(other)
+
+
 def test_a_refused_systemctl_says_how_to_allow_it(tmp_path):
     fake = tmp_path / "systemctl"
     fake.write_text("#!/bin/sh\necho 'Failed to restart nginx.service: Access denied'\nexit 1\n")

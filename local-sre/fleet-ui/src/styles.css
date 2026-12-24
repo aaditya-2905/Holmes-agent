@@ -1858,6 +1858,13 @@ tr.clickable {
 tr.clickable:hover td {
   background: var(--hover);
 }
+tr.clickable:focus-visible {
+  outline: none;
+}
+tr.clickable:focus-visible td {
+  background: var(--hover);
+  box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent);
+}
 .row-title {
   font-weight: 600;
   color: var(--text);
@@ -2354,6 +2361,14 @@ a.row-title:hover {
 }
 .fix-pick p {
   margin: 0;
+}
+.fix-intro {
+  margin: 0 0 10px;
+  color: var(--text-2);
+  font-size: 13.5px;
+}
+.fix-intro p {
+  margin: 0 0 4px;
 }
 .fix-card {
   border: 1px solid var(--border);

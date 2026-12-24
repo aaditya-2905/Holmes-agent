@@ -159,15 +159,23 @@ class Applier:
                 raise ChangeError(f"unknown kind of change {row['kind']!r}")
         except (ChangeError, StoreError, SshKeyError, FleetError) as e:
             log.warning("change #%d (%s) failed: %s", row["id"], row["summary"], e)
-            self._finish(row["id"], "failed", error=str(e))
+            self._failed(row, payload, str(e))
             return True
         except Exception as e:  # recorded, so the engineer sees it, and the next change still runs
             log.exception("change #%d (%s)", row["id"], row["summary"])
-            self._finish(row["id"], "failed", error=f"{type(e).__name__}: {e}")
+            self._failed(row, payload, f"{type(e).__name__}: {e}")
             return True
         log.info("change #%d done (asked for by %s): %s", row["id"], row["requested_by"], row["summary"])
         self._finish(row["id"], "done", result)
         return True
+
+    def _failed(self, row: Any, payload: Dict[str, Any], error: str) -> None:
+        self._finish(row["id"], "failed", error=error)
+        if row["kind"] == "plan":  # a plan must never stay "applying" with nothing running it
+            try:
+                plans.abort(self.store, int(payload["plan"]), error, now=self.clock())
+            except Exception:
+                log.exception("change #%d: marking its plan failed", row["id"])
 
     def _config(self, name: str, patch: Dict[str, Any]) -> Dict[str, Any]:
         server = self.store.server(name)
@@ -192,14 +200,25 @@ class Applier:
 
     def _plan(self, plan_id: int) -> Dict[str, Any]:
         """Run an approved plan's steps in order; the first that fails stops the rest."""
-        plan = plans.start_run(self.store, plan_id)
-        if plan is None or plan["status"] != "applying":
-            raise ChangeError(f"plan #{plan_id} is {plan['status'] if plan else 'gone'}, not approved")
+        plan = plans.start_run(self.store, plan_id, now=self.clock())
+        if plan is None or plan["status"] == "cancelled":
+            return {"steps": 0, "note": "cancelled before it ran" if plan else "its incident was deleted"}
+        if plan["status"] != "applying":
+            raise ChangeError(plan["error"] or f"plan #{plan_id} is {plan['status']}, not approved")
         steps = json.loads(plan["steps"])
         error = None
         for i, step in enumerate(steps):
             if step.get("result"):
                 continue  # ran before a restart of the puller
+            if step.get("kind") == "restart" and step.get("started") and not step.get("error"):
+                # the puller stopped while this restart was under way: it may well have happened, and asking
+                # again would only meet the agent's cooldown; say so instead of guessing
+                step["error"] = ("the control plane stopped while this restart was under way, so whether it "
+                                 "happened is not known: look at the app")
+                error = f"step {i + 1} ({step['summary']}): {step['error']}"
+                break
+            if step.get("kind") == "restart":
+                step["started"] = self.clock()
             plans.save_steps(self.store, plan_id, steps, f"step {i + 1} of {len(steps)}: {step['summary']}")
             try:
                 step = plans.recheck(self.store, step)  # the server as it is now, not as it was at approval

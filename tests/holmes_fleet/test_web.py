@@ -582,7 +582,12 @@ def test_fix_options_and_saying_what_was_done(ui, fleet):
     assert c.json("POST", "/api/incidents/1/fix", {"option": "C"})[0] == 400
     assert c.json("POST", "/api/incidents/1/fix", {"title": "  "})[0] == 400
     assert c.json("POST", "/api/incidents/9/fix", {"title": "x"})[0] == 404
-    assert c.json("POST", "/api/incidents/1/fix", {"option": "A", "note": "took 5 s"}) == (200, {"result": "recorded"})
+    # an option of a report the engineer did not read (a newer one came in) is refused, for fixes and plans
+    stale = {"option": "A", "report": job.id + 1}
+    assert c.json("POST", "/api/incidents/1/fix", stale)[0] == 409
+    assert c.json("POST", "/api/incidents/1/plan", stale)[0] == 409
+    assert c.json("POST", "/api/incidents/1/fix", {"option": "A", "report": job.id, "note": "took 5 s"}) == (
+        200, {"result": "recorded"})
     [fix] = c.json("GET", "/api/incidents/1")[1]["fixes"]
     assert (fix["option"], fix["title"], fix["by"], fix["note"], fix["status"]) == (
         "A", "Restart the worker", "alice", "took 5 s", "watching")
@@ -625,6 +630,7 @@ def test_letting_the_ai_do_it_needs_an_approver(ui, fleet):
     users.set_approver(store, "alice")
     assert c.json("GET", "/api/me")[1] == {"user": "alice", "approver": True}
     assert c.json("POST", f"/api/plans/{plan['id']}/approve", {}) == (200, {"result": "approved"})
-    assert c.json("POST", f"/api/plans/{plan['id']}/cancel", {}) == (200, {"result": "approved"})  # too late
     assert store.query("SELECT kind FROM changes")[0]["kind"] == "plan"
+    # until the puller takes it, an approved plan can still be called off
+    assert c.json("POST", f"/api/plans/{plan['id']}/cancel", {}) == (200, {"result": "cancelled"})
     assert c.json("POST", "/api/plans/99/cancel", {})[0] == 404

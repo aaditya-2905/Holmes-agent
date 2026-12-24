@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from typing import Any, Dict, List, Optional
 
 from holmes_node.config import DEFAULT_RULES, Config, ConfigError
@@ -92,6 +93,8 @@ def apply(raw: Any, patch: Any, defaults: Optional[Dict[str, Any]] = None) -> Di
             for key, value in values.items():
                 if value is None:
                     current.pop(key, None)
+                elif isinstance(value, float) and not math.isfinite(value):  # NaN never compares: it never fires
+                    raise ChangeError(f"{key} must be a real number, got {value!r}")
                 else:
                     current[key] = value
         if current:

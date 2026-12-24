@@ -124,6 +124,7 @@ class Puller:
             # the agent's spool was reset (reinstalled, or its data deleted): start over from its first signal
             result.notes.append(f"agent's signal counter went back ({server.cursor} -> {last_seq}); starting over")
             fields["cursor"] = 0
+            fields["backlog_seq"] = 0  # its new signals are news, not the history of its old spool
         self.store.update_server(server.name, **fields)
 
     def _signals(self, server: Server, conn: Connection, result: PullResult) -> None:
