@@ -290,7 +290,7 @@ def test_schema_1_database_is_upgraded(tmp_path):
     store = Store(str(home))
     cols = {r["name"] for r in store.query("PRAGMA table_info(signals)")}
     assert "incident_id" in cols
-    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "6"
+    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "8"
 
 
 def test_cli_incident_views(fleet, monkeypatch):

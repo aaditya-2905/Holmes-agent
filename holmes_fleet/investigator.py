@@ -46,11 +46,12 @@ from holmes.core.tools import (
     ToolsetTag,
 )
 from holmes.core.tools_utils.tool_executor import ToolExecutor
-from holmes_fleet import chat, incidents, investigations
+from holmes_fleet import chat, fixes, incidents, investigations, plans
 from holmes_fleet.client import Connection, FleetError, RpcError
 from holmes_fleet.investigations import Job, Limits
 from holmes_fleet.puller import Puller
 from holmes_fleet.store import Server, Store, StoreError
+from holmes_node.config import DEFAULT_RULES
 
 log = logging.getLogger("holmes_fleet.investigator")
 
@@ -90,7 +91,7 @@ minutes before, logs from before and shortly after, kernel messages, top process
 plane pulled the evidence and grouped related signals into this incident.
 
 Your tools only read. On a server they go through holmes-node, which runs only its own allow-listed read-only \
-commands and refuses paths its policy does not allow. You cannot change anything: recommend what an engineer should do.
+commands and refuses paths its policy does not allow. You cannot change anything yourself.
 """
 
 _RULES = """\
@@ -115,7 +116,8 @@ matter (logs before and after, kernel log, metrics, the app's state).
 happening, and what fills the gaps? Live data shows now, not the time of the incident; compare times.
 3. Look for earlier occurrences (fleet_signal_history, fleet_incident_history), and at other servers when the app \
 depends on them.
-4. Stop when you can explain the cause with evidence, or when the remaining questions can't be answered with these \
+4. Read "What was tried" below, if it is there: fixes already done about this problem and whether they held.
+5. Stop when you can explain the cause with evidence, or when the remaining questions can't be answered with these \
 tools. Don't repeat a call that already failed.
 
 """ + _RULES + """
@@ -131,19 +133,66 @@ evidence for each step.
 ## Impact
 What was affected, for how long, and whether it is still going on.
 
+## How to fix it
+Two different ways to solve it, for the engineer to choose from. Each starts with a heading of exactly this form:
+
+### Option A: <what to do, in a few words>
+Then, briefly:
+- **Fixes:** what it solves: the impact now, or the cause, so it does not come back
+- **Steps:** numbered, with the exact commands in code blocks, each run as which user on which server
+- **Risk:** low, medium or high, and why (downtime, data, a restart of what)
+- **Undo:** how to go back if it makes things worse
+- **Check:** how to see that it worked
+
+### Option B: <...>
+The same parts.
+
+After both, one line: **Recommended:** which option and why (for example: A now to stop the impact, then B).
+
+The two options must really differ. Usually A stops the impact now with the least risk, and B removes the cause. \
+Restarting only treats the symptom: never offer it as the way to remove the cause. If a fix under "What was tried" \
+did not hold, do not offer it again as if it were new: say it did not hold and why, and offer what addresses that. \
+If nothing needs fixing (a one-off that cleared, or an alert that is too sensitive), say so in A, and make B how to \
+stop it from alerting needlessly (the rule's setting to change in holmes-fleet, with the value).
+
 ## Timeline
 Bullet list of the key moments with their times.
 
 ## Evidence
 Bullet list of the most telling facts, each with where it came from (file or tool) and a short quote.
 
-## Recommended actions
-Numbered list: first what stops the impact now, then what keeps it from happening again. Give exact commands where \
-you can, and say which ones change something or carry a risk.
-
 ## Open questions
 What you could not determine, and what would answer it (a permission to grant, a log to enable, a question for the \
 team). Write "None" if nothing is open.
+"""
+
+PLAN_PROMPT = """\
+You are an experienced site reliability engineer. An engineer read your report on an incident on Linux servers \
+watched by holmes-fleet, chose one of its options to fix it, and asked you to carry it out.
+
+You can't run commands. You prepare steps with the fleet_plan_* tools; nothing runs until an approver has read \
+them and approved them all, and then holmes-node on the server runs exactly those steps and nothing else. The \
+only steps there are: restarting an app (only those the server allows, listed below), and changing holmes-fleet's \
+own alert settings on the server (a rule's threshold or duration, or no more alerts for an app).
+
+How to work:
+- Add only steps that carry out the chosen option, in the order they should run. Nothing the option doesn't call \
+for, and no step "to be safe".
+- If the option needs something these steps can't do (editing a file, raising a limit in a compose file, a \
+package update, a database command), don't do something else in its place: leave it out, and say what the \
+engineer must do themselves, with the commands.
+- First check the current state with the read-only tools when it matters: is the app still running, is the \
+problem still there? If the option is no longer needed, add no steps and say why.
+- If a tool says a step is not allowed, don't try a similar one: say what is not allowed and how the engineer can \
+allow it (the tool tells you).
+
+""" + _RULES + """
+When the steps are added, write a short note in Markdown, with exactly these three parts:
+
+**What I will do:** the steps, in order, in plain words.
+**What it changes, and the risk:** downtime, what restarts, what alerts differently. Say so when a restart only \
+treats the symptom.
+**What is left for you:** what the engineer still has to do (with commands), or "Nothing".
 """
 
 # When the answer came back empty (see Investigator._final_text).
@@ -162,6 +211,8 @@ incident.
 - The incident, its AI report (if there is one) and the earlier messages are below; don't repeat them back.
 - If something can't be answered with these tools, say what would answer it.
 - When you suggest a command, say whether it changes anything. You never run anything that changes the servers.
+- If the engineer asks for another way to fix it, give one that differs from the options in the report and from \
+what was tried, not the same advice in other words.
 
 """ + _RULES
 
@@ -478,8 +529,89 @@ class FleetTools:
                                                          else "") + ")")
             if report is not None and report["summary"]:
                 line += f"\n    AI summary: {report['summary']}"
+            for fix in fixes.of_incident(self.store, inc["id"]):
+                what = f"option {fix['option']}: {fix['title']}" if fix["option"] else fix["title"]
+                line += (f"\n    fix by {fix['by']}: {what} -> {fixes.STATUS_WORDS.get(fix['status'], fix['status'])}"
+                         + (f" ({fix['detail']})" if fix["detail"] and fix["status"] != "watching" else ""))
             out.append(line)
         return "\n".join(out)
+
+
+class PlanTools(FleetTools):
+    """The read-only tools plus the steps the AI may prepare for one option (checked by holmes_fleet/plans.py)."""
+
+    def __init__(self, store: Store, sessions: Sessions, incident_id: int, server: str,
+                 clock: Callable[[], float] = time.time) -> None:
+        super().__init__(store, sessions, incident_id, clock)
+        self.server = server
+        self.steps: List[Dict[str, Any]] = []
+
+    def _add(self, step: Dict[str, Any]) -> str:
+        if len(self.steps) >= plans.MAX_STEPS:
+            raise ToolFailure(f"a plan has at most {plans.MAX_STEPS} steps; this one is full")
+        same = {k: v for k, v in step.items() if k not in ("why", "summary")}
+        if any({k: v for k, v in s.items() if k not in ("why", "summary")} == same for s in self.steps):
+            raise ToolFailure(f"that step is already in the plan: {step['summary']}")
+        self.steps.append(step)
+        return f"Added step {len(self.steps)}: {step['summary']}. It runs only after an approver approves the plan."
+
+    def _check(self, make: Callable[[], Dict[str, Any]]) -> str:
+        try:
+            return self._add(make())
+        except plans.PlanError as e:
+            raise ToolFailure(f"not added: {e}") from None
+
+    def plan_restart(self, params: Dict[str, Any]) -> str:
+        app = _text(params, "app", required=True)
+        why = _text(params, "why") or ""
+        return self._check(lambda: plans.restart_step(self.store.server(self.server), str(app), why))
+
+    def plan_rule(self, params: Dict[str, Any]) -> str:
+        rule = _text(params, "rule", required=True)
+        values: Dict[str, Any] = {}
+        for key in plans.RULE_VALUES:
+            value = params.get(key)
+            if value is None or value == "":
+                continue
+            try:
+                values[key] = float(value) if key in ("threshold", "resolve_threshold", "baseline_factor",
+                                                      "min_per_minute") else int(float(value))
+            except (TypeError, ValueError):
+                raise ToolFailure(f"{key} must be a number, got {value!r}") from None
+        if not values:
+            raise ToolFailure("say which setting to change: " + ", ".join(plans.RULE_VALUES))
+        patch = {"op": "rule", "rule": rule, "app": _text(params, "app"), "values": values}
+        return self._check(lambda: plans.setting_step(self.store.server(self.server), patch, _text(params, "why") or ""))
+
+    def plan_ignore_app(self, params: Dict[str, Any]) -> str:
+        patch = {"op": "ignore", "app": _text(params, "app", required=True), "value": True}
+        return self._check(lambda: plans.setting_step(self.store.server(self.server), patch, _text(params, "why") or ""))
+
+
+def plan_specs(tools: PlanTools) -> List[Tuple[str, str, Callable[[Dict[str, Any]], str], Dict[str, ToolParameter]]]:
+    why = _p("one sentence: why this step carries out the option", required=True)
+    return [
+        ("fleet_plan_restart", f"Add a step: restart an app on {tools.server} (a container or a systemd service). "
+         "Only apps the server allows; the tool says if it doesn't.", tools.plan_restart, {
+             "app": _p("the app id, e.g. docker:api or systemd:system:nginx.service", required=True), "why": why}),
+        ("fleet_plan_rule", f"Add a step: change one of holmes-fleet's alert rules on {tools.server}, for the whole "
+         "server or (with app) for one app. Give only the settings to change.", tools.plan_rule, {
+             "rule": _p("the rule: " + ", ".join(DEFAULT_RULES), required=True),
+             "app": _p("only for this app id (default: the whole server)"),
+             "threshold": _p("fires above this value (a percentage for memory, CPU and disk)", "number"),
+             "for_seconds": _p("only after it stays above for this many seconds", "integer"),
+             "resolve_threshold": _p("clears below this value", "number"),
+             "resolve_for_seconds": _p("clears after this many seconds below", "integer"),
+             "cooldown_seconds": _p("repeats within this many seconds are counted, not alerted", "integer"),
+             "restarts": _p("restart_loop: alert after this many restarts", "integer"),
+             "window_seconds": _p("restart_loop: within this many seconds", "integer"),
+             "min_per_minute": _p("error_burst: at least this many error lines a minute", "number"),
+             "baseline_factor": _p("error_burst: this many times the usual rate", "number"),
+             "why": why}),
+        ("fleet_plan_ignore_app", f"Add a step: no more alerts for one app on {tools.server} (it is still listed). "
+         "Only when the option says the app's alerts don't matter.", tools.plan_ignore_app, {
+             "app": _p("the app id", required=True), "why": why}),
+    ]
 
 
 def format_app(a: Dict[str, Any]) -> str:
@@ -551,6 +683,10 @@ def incident_context(store: Store, incident_id: int, tools: FleetTools, now: Opt
     if repeats:
         lines.append(f"- and {repeats} repeat(s) of the signals above")
 
+    tried = fixes.tried(store, inc, _when, now)
+    if tried:
+        lines += ["", "## What was tried (fixes the engineers did, and whether they held)"] + tried
+
     lines += ["", "## Evidence files (read them with fleet_read_evidence)"]
     manifest = tools.evidence_manifest()
     lines += [f"- {ref} ({_size(size)})" for ref, _, size in manifest] or [
@@ -601,7 +737,8 @@ def _p(description: str, kind: str = "string", required: bool = False) -> ToolPa
     return ToolParameter(description=description, type=kind, required=required)
 
 
-def fleet_toolset(tools: FleetTools, on_call: Optional[Callable[[str], None]] = None) -> Toolset:
+def fleet_toolset(tools: FleetTools, on_call: Optional[Callable[[str], None]] = None,
+                  extra: Optional[List[Any]] = None) -> Toolset:
     server = _p("server name, as in the incident's server list", required=True)
     node_tools = "; ".join(f"{name}: {text}" for name, text in NODE_TOOLS.items())
     specs = [
@@ -639,11 +776,11 @@ def fleet_toolset(tools: FleetTools, on_call: Optional[Callable[[str], None]] = 
              "server": server,
              "hours": _p("how far back (default 24)", "integer"),
              "rule": _p("only this rule, e.g. oom_kill")}),
-        ("fleet_incident_history", "Other incidents of the past days, with their AI summaries: has this happened "
-         "before?", tools.incident_history, {
+        ("fleet_incident_history", "Other incidents of the past days, with their AI summaries and the fixes tried: "
+         "has this happened before, and what fixed it?", tools.incident_history, {
              "server": _p("only this server (default: all)"),
              "days": _p("how far back (default 7)", "integer")}),
-    ]
+    ] + list(extra or [])
     return Toolset(
         name="fleet", description="Incident evidence and read-only access to the servers holmes-fleet watches.",
         enabled=True, status=ToolsetStatusEnum.ENABLED, tags=[ToolsetTag.CORE],
@@ -684,6 +821,7 @@ class Investigator:
         self.clock = clock
         self.busy: Optional[int] = None       # the incident being investigated
         self.chatting: Optional[int] = None   # the incident whose question is being answered
+        self.planning: Optional[int] = None   # the incident whose fix is being prepared
         self._stopped = threading.Event()
         self._cancels: List[threading.Event] = []
         self._guard = threading.Lock()
@@ -696,7 +834,7 @@ class Investigator:
                 cancel.set()
 
     def _run_ai(self, messages: List[Dict[str, Any]], tools: FleetTools, on_call: Callable[[str], None],
-                max_steps: Optional[int] = None) -> Any:
+                max_steps: Optional[int] = None, extra: Optional[List[Any]] = None) -> Any:
         """One Holmes run with the fleet tools, stopped by stop() or after the time limit."""
         cancel = threading.Event()
         with self._guard:
@@ -707,7 +845,7 @@ class Investigator:
         timer.daemon = True
         timer.start()
         try:
-            ai = ToolCallingLLM(ToolExecutor([fleet_toolset(tools, on_call)]), max_steps or self.limits.max_steps,
+            ai = ToolCallingLLM(ToolExecutor([fleet_toolset(tools, on_call, extra)]), max_steps or self.limits.max_steps,
                                 self.llm, tool_results_dir=None)
             return ai.call(messages, cancel_event=cancel)
         finally:
@@ -715,7 +853,8 @@ class Investigator:
             with self._guard:
                 self._cancels.remove(cancel)
 
-    def _final_text(self, result: Any, tools: FleetTools, on_call: Callable[[str], None], what: str) -> Tuple[str, Any]:
+    def _final_text(self, result: Any, tools: FleetTools, on_call: Callable[[str], None], what: str,
+                    extra: Optional[List[Any]] = None) -> Tuple[str, Any]:
         """The run's answer; if it came back empty, ask once more for only the answer, without tools.
 
         Models that think before they answer can spend all their output tokens thinking about a long
@@ -731,7 +870,7 @@ class Investigator:
                 and not (messages[-1].get("content") or "").strip():
             messages.pop()  # the empty answer
         messages.append({"role": "user", "content": FINISH_NOW.format(what=what)})
-        again = self._run_ai(messages, tools, on_call, max_steps=1)
+        again = self._run_ai(messages, tools, on_call, max_steps=1, extra=extra)
         again.total_cost = (again.total_cost or 0.0) + (result.total_cost or 0.0)
         again.total_tokens = (again.total_tokens or 0) + (result.total_tokens or 0)
         again.num_llm_calls = (again.num_llm_calls or 0) + (result.num_llm_calls or 0)
@@ -832,6 +971,63 @@ class Investigator:
             self.chatting = None
 
 
+    # fixes the AI carries out --------------------------------------------
+
+    def plan_once(self) -> bool:
+        plan = plans.next_plan(self.store)
+        if plan is None:
+            return False
+        self.prepare(plan)
+        return True
+
+    def plan_messages(self, plan: Any, tools: PlanTools) -> List[Dict[str, str]]:
+        context = incident_context(self.store, plan["incident_id"], tools, self.clock())
+        report = self.store.query("SELECT * FROM investigations WHERE id=?", (plan["investigation_id"],))
+        parts = investigations.split_report(report[0]["report"] or "") if report else {"options": []}
+        option = next((o for o in parts["options"] if o["id"] == plan["option"]), None)
+        if option is None:
+            raise ValueError(f"the report no longer has option {plan['option']}")
+        others = "\n\n".join(f"### Option {o['id']}: {o['title']}\n{o['body']}" for o in parts["options"]
+                              if o["id"] != plan["option"])
+        server = self.store.server(tools.server)
+        return [{"role": "system", "content": PLAN_PROMPT},
+                {"role": "user", "content": (
+                    f"Carry out option {option['id']} of the report on incident #{plan['incident_id']}.\n\n"
+                    f"## The option ({plan['requested_by']} chose it)\n\n### Option {option['id']}: "
+                    f"{option['title']}\n{option['body']}\n\n"
+                    f"## What may be restarted on {server.name}\n{plans.allowed_text(server)}\n\n"
+                    f"## The report's summary and cause\n{parts.get('before', '')[:6000]}\n\n"
+                    + (f"## The other option (not chosen; for context only)\n{others[:3000]}\n\n" if others else "")
+                    + "## The incident\n\n" + context)}]
+
+    def prepare(self, plan: Any) -> None:
+        self.planning = plan["incident_id"]
+        log.info("incident #%d: preparing option %s for %s", plan["incident_id"], plan["option"], plan["requested_by"])
+        sessions = Sessions(self.store, self.connect)
+        inc = incidents.get(self.store, plan["incident_id"])
+        tools = PlanTools(self.store, sessions, plan["incident_id"], inc["server"] if inc else "", self.clock)
+        extra = plan_specs(tools)
+        cost = 0.0
+        try:
+            if inc is None:
+                raise ValueError("the incident was deleted")
+            progress = lambda text: plans.set_progress(self.store, plan["id"], text)  # noqa: E731
+            result = self._run_ai(self.plan_messages(plan, tools), tools, progress, extra=extra)
+            cost = result.total_cost or 0.0
+            note, result = self._final_text(result, tools, progress, "note", extra=extra)
+            plans.planned(self.store, plan, tools.steps, note, self.model, cost=result.total_cost or 0.0,
+                          now=self.clock())
+            log.info("incident #%d: %d step(s) ready for approval", plan["incident_id"], len(tools.steps))
+        except LLMInterruptedError:
+            plans.fail(self.store, plan, self._interrupted(), cost, now=self.clock())
+        except Exception as e:  # anything: tell the engineer, keep the loop alive
+            plans.fail(self.store, plan, f"{type(e).__name__}: {e}", cost, now=self.clock())
+            log.exception("incident #%d: preparing the fix failed", plan["incident_id"])
+        finally:
+            sessions.close()
+            self.planning = None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
     logging.getLogger("holmes.display").setLevel(logging.WARNING)  # its progress lines carry terminal markup
@@ -842,7 +1038,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     for note in notes:
         log.warning(note)
     llm, model, problem = load_llm(dict(os.environ))
-    recovered = investigations.recover(store) + chat.recover(store)
+    recovered = investigations.recover(store) + chat.recover(store) + plans.recover(store)
     if recovered:
         log.warning("%d investigation(s) or question(s) were interrupted by the last stop; marked failed", recovered)
     investigator = Investigator(store, llm, model, limits) if llm is not None else None
@@ -867,6 +1063,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "configured": investigator is not None, "model": model, "problem": problem,
                 "limits": limits.to_dict(), "busy": investigator.busy if investigator else None,
                 "chatting": investigator.chatting if investigator else None,
+                "planning": investigator.planning if investigator else None,
                 "paused": investigations.auto_paused(store, limits) if investigator else None})
             stop.wait(HEARTBEAT)
 
@@ -882,7 +1079,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     threads = [threading.Thread(target=heartbeat, daemon=True)]
     if investigator is not None:
-        threads.append(threading.Thread(target=loop, args=(investigator.chat_once, CHAT_POLL, "chat"), daemon=True))
+        # questions and fixes to prepare share a thread: both are short, and neither waits for an investigation
+        chat_or_plan = lambda: investigator.chat_once() or investigator.plan_once()  # noqa: E731
+        threads.append(threading.Thread(target=loop, args=(chat_or_plan, CHAT_POLL, "chat"), daemon=True))
     for thread in threads:
         thread.start()
     if investigator is not None:

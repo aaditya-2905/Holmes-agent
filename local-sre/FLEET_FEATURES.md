@@ -111,6 +111,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Optional SSH certificate authority (`cert-authority`), no root needed on the server | ✅ server side · 📋 signing |
 | Server host keys pinned when a server is added (checked against the fingerprint you give or confirm); `trust` re-pins after a reinstall | ✅ |
 | Each server enforces its own read-only command allow-list and file path policy | ✅ |
+| The only change the control plane can make on a server: restart an app root listed in `/etc/holmes-node/actions.json` (checked by the agent, and for containers by the Docker gateway too), after an approver approved it | ✅ |
 | The control plane names apps, log sources, evidence and tools by id; it never sends a path to read or a command to run | ✅ |
 | Every request from the control plane recorded on the server (`audit.log`) | ✅ |
 | Config changes from the control plane are validated; a server can refuse them (`"remote_changes": false`) | ✅ |
@@ -141,7 +142,11 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Uses the captured evidence plus live read-only tools on the affected servers (apps, logs, memory, disk, processes, journal, kernel, container state) | ✅ |
 | Can look across servers in one investigation (for example app server + database server) | ✅ |
 | Looks for earlier occurrences: the server's signal history and past incidents with their AI summaries | ✅ |
-| Structured report: summary, impact, root cause with confidence, timeline, evidence, recommended actions, open questions | ✅ |
+| Structured report: summary, root cause with confidence, impact, how to fix it, timeline, evidence, open questions | ✅ |
+| **Two ways to fix it** in every report: usually A stops the impact now and B removes the cause; each with steps and exact commands, risk, how to undo it and how to check it worked, plus the AI's pick. You choose, and you do it | ✅ |
+| **What was tried**: say which option you did ("I did this", optionally with a note), that you fixed it another way, or what fixed it when you resolve. The control plane watches whether it holds (30 min, and the problem coming back within a day still counts against it) and writes it on the timeline | ✅ |
+| **Let the AI do it**: the AI checks the server and turns the chosen option into steps, shown with its note (what it changes, the risk, what is left for you). Nothing runs until an approver (`./fleet user approver NAME`) approves; the steps are checked again then, and again by the agent. Steps are only: holmes-fleet alert settings, and restarting an app the server allows (`./fleet install … --allow-restarts`, root's file, off by default; one restart per app per 5 min). The rest is left to the engineer, said plainly | ✅ (agent 0.3.0+) |
+| The AI is told what was tried on this incident and on similar ones (same server and app, 30 days) and whether it held, so it does not offer a fix that failed as if it were new; a restart is never offered as the way to remove the cause | ✅ |
 | Spending limits: one automatic investigation per incident, at most 6 an hour, a daily budget ($10, chat included); 30 LLM calls and 10 minutes per investigation or answer; engineers can always re-run | ✅ |
 | The LLM key is only in the investigator container; the puller and the UI never see it | ✅ |
 | Chat about an incident, starting from its signals, evidence, report and the earlier messages; the AI can check the servers again (read-only) | ✅ |
@@ -174,7 +179,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 
 ## What the system will not do
 
-- **Change anything on a server.** It never restarts, kills, deletes or edits. Fixes are recommended to you, and you run them.
+- **Change anything on a server you didn't allow.** It never kills, deletes or edits files. Fixes are offered to you as two options, and you run them, or let the AI run them once an approver approves. The AI can then change holmes-fleet's own alert settings, and restart only the apps root allowed on that server (none unless you ran `./fleet install … --allow-restarts`). It never writes a command that runs.
 - **Run as root**, or ask for root beyond the one-time install of a user and groups.
 - **Read credentials:** `/etc/shadow`, SSH keys, `.env` files, private keys and cloud credentials are refused by the server itself.
 - **Send unmasked secrets** to the control plane or the LLM.

@@ -8,9 +8,12 @@ and records the outcome:
           applied through the agent's own checked ``config.set``
   scan    read a new server's host keys, so an engineer can compare the fingerprint
   add     pin the confirmed host key, add the server and pull it once
+  plan    the AI's steps for a fix, once an approver approved them (plans.py): each checked again,
+          then run in order through the agent (config.set, or action.run for a restart)
 
 One change at a time, oldest first. A change that was being carried out when
-the puller stopped is tried again when it starts (they can all be repeated).
+the puller stopped is tried again when it starts (they can all be repeated; a
+plan skips the steps that already ran).
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from holmes_fleet import settings
+from holmes_fleet import plans, settings
 from holmes_fleet.client import FleetError
 from holmes_fleet.puller import Puller
 from holmes_fleet.settings import ChangeError
@@ -150,6 +153,8 @@ class Applier:
                 result = self._scan(payload)
             elif row["kind"] == "add":
                 result = self._add(payload)
+            elif row["kind"] == "plan":
+                result = self._plan(int(payload["plan"]))
             else:
                 raise ChangeError(f"unknown kind of change {row['kind']!r}")
         except (ChangeError, StoreError, SshKeyError, FleetError) as e:
@@ -184,6 +189,47 @@ class Applier:
         self.store.update_server(name, **fields)
         note = saved.get("note") if isinstance(saved, dict) else None
         return {"note": str(note or "the agent applies it within one check")[:200]}
+
+    def _plan(self, plan_id: int) -> Dict[str, Any]:
+        """Run an approved plan's steps in order; the first that fails stops the rest."""
+        plan = plans.start_run(self.store, plan_id)
+        if plan is None or plan["status"] != "applying":
+            raise ChangeError(f"plan #{plan_id} is {plan['status'] if plan else 'gone'}, not approved")
+        steps = json.loads(plan["steps"])
+        error = None
+        for i, step in enumerate(steps):
+            if step.get("result"):
+                continue  # ran before a restart of the puller
+            plans.save_steps(self.store, plan_id, steps, f"step {i + 1} of {len(steps)}: {step['summary']}")
+            try:
+                step = plans.recheck(self.store, step)  # the server as it is now, not as it was at approval
+                if step["kind"] == "setting":
+                    note = self._config(step["server"], step["patch"])["note"]
+                    step["result"] = f"saved; {note}"
+                else:
+                    server = self.store.server(step["server"])
+                    with self.puller.connect(server) as conn:
+                        done = conn.call("action.run", {"action": "restart", "app": step["app"]}, timeout=120)
+                        inventory = conn.call("inventory")
+                    if isinstance(inventory, dict):
+                        self.store.update_server(server.name, inventory=inventory, inventory_at=self.clock())
+                    detail = str((done or {}).get("detail") or "restarted")[:300] if isinstance(done, dict) else ""
+                    if isinstance(done, dict) and done.get("ok") is False:
+                        raise ChangeError(detail or "it is not running after the restart")
+                    step["result"] = detail or "restarted"
+                steps[i] = step
+            except Exception as e:  # anything: recorded on the plan and its incident, and the rest is not run
+                if not isinstance(e, (ChangeError, StoreError, FleetError, plans.PlanError)):
+                    log.exception("plan #%d, step %d", plan_id, i + 1)
+                step["error"] = str(e)[:1000]
+                steps[i] = step
+                error = f"step {i + 1} ({step['summary']}): {e}"
+                break
+            plans.save_steps(self.store, plan_id, steps, None)
+        plans.finish_run(self.store, plan_id, steps, error, now=self.clock())
+        if error:
+            raise ChangeError(error)
+        return {"steps": len(steps)}
 
     def _scan(self, target: Dict[str, Any]) -> Dict[str, Any]:
         keys = self.scanner(target["host"], target["port"])

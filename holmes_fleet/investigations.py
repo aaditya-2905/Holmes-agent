@@ -101,12 +101,14 @@ def request(store: Store, incident_id: int, now: Optional[float] = None, by: Opt
 
 
 def spent(store: Store, now: Optional[float] = None) -> Tuple[int, float]:
-    """Investigations started in the last 24 h, and what they and the chat cost."""
+    """Investigations started in the last 24 h, and what they, the chat and the fixes the AI prepared cost."""
     now = now or time.time()
     row = store.query("SELECT COUNT(*) AS n, COALESCE(SUM(cost), 0) AS cost FROM investigations "
                       "WHERE started_at >= ?", (now - 86400,))[0]
     chat = store.query("SELECT COALESCE(SUM(cost), 0) AS cost FROM chat WHERE ts >= ?", (now - 86400,))[0]
-    return row["n"], row["cost"] + chat["cost"]
+    fixing = store.query("SELECT COALESCE(SUM(cost), 0) AS cost FROM plans WHERE requested_at >= ?",
+                         (now - 86400,))[0]
+    return row["n"], row["cost"] + chat["cost"] + fixing["cost"]
 
 
 def auto_paused(store: Store, limits: Limits, now: Optional[float] = None) -> Optional[str]:
@@ -256,6 +258,72 @@ def parse_report(report: str) -> Tuple[Optional[str], Optional[str]]:
         summary = " ".join(first.split())[:500] or None
     found = _CONFIDENCE.search(report)
     return summary, found.group(1).lower() if found else None
+
+
+_FIX_SECTION = ("how to fix it", "how to fix", "ways to fix it", "fix options", "options", "recommended actions",
+                "remediation")
+_OPTION = re.compile(r"^(?:#{2,4}[ \t]*|\*\*)?Option[ \t]+([A-D1-4])\b[ \t]*[:.)\-\u2013\u2014]?[ \t]*(.*?)[ \t]*"
+                     r"(?:\*\*)?[ \t]*$", re.M | re.I)
+_RISK = re.compile(r"risk\W{0,6}(low|medium|high)\b", re.I)
+_PICK = re.compile(r"^\W*(?:recommended|recommendation|my pick|which one)\b.*$", re.M | re.I)
+_PICKED = re.compile(r"option[ \t]+([A-D])\b", re.I)
+_CODE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
+
+
+def _fix_section(report: str) -> Optional[Tuple[int, int, int]]:
+    """(start of the heading, start of the body, end) of the "How to fix it" section, if there is one."""
+    sections = [m for m in _SECTION.finditer(report) if not _OPTION.match(m.group(0))]
+    for i, m in enumerate(sections):
+        if m.group(1).strip("*: ").lower() in _FIX_SECTION and m.group(0).lstrip().startswith("##"):
+            level = len(m.group(0)) - len(m.group(0).lstrip("#"))
+            end = len(report)
+            for later in sections[i + 1:]:
+                if len(later.group(0)) - len(later.group(0).lstrip("#")) <= level:
+                    end = later.start()
+                    break
+            return m.start(), m.end(), end
+    return None
+
+
+def split_report(report: str) -> Dict[str, Any]:
+    """The report around its fix options, for the UI to show the options as choices.
+
+    {"before": markdown, "options": [{"id", "title", "body", "risk", "commands"}], "pick": "A" | None,
+     "recommended": text | None, "after": markdown}. A report without two or more options (an older one, or a
+    model that ignored the format) comes back whole in "before", with no options.
+    """
+    whole = {"before": report, "options": [], "pick": None, "recommended": None, "after": ""}
+    found = _fix_section(report)
+    if found is None:
+        return whole
+    start, body_at, end = found
+    body = report[body_at:end]
+    heads = list(_OPTION.finditer(body))
+    if len(heads) < 2:
+        return whole
+    recommended = None
+    options = []
+    for i, m in enumerate(heads):
+        text = body[m.end():heads[i + 1].start() if i + 1 < len(heads) else len(body)]
+        if i == len(heads) - 1:
+            pick = _PICK.search(text)
+            if pick is not None:
+                recommended = text[pick.start():].strip()
+                text = text[:pick.start()]
+        letter = m.group(1).upper()
+        letter = "ABCD"[int(letter) - 1] if letter.isdigit() else letter
+        risk = _RISK.search(text)
+        options.append({"id": letter, "title": m.group(2).strip("*: ") or f"Option {letter}",
+                        "body": text.strip(), "risk": risk.group(1).lower() if risk else None,
+                        "commands": [c.strip() for c in _CODE.findall(text) if c.strip()]})
+    if recommended is None:
+        intro = _PICK.search(body[:heads[0].start()])
+        recommended = body[intro.start():heads[0].start()].strip() if intro else None
+    picked = _PICKED.search(recommended or "")
+    pick = picked.group(1).upper() if picked and any(o["id"] == picked.group(1).upper() for o in options) else None
+    return {"before": report[:start].rstrip(), "options": options, "pick": pick,
+            "recommended": recommended.strip() if recommended else None,
+            "after": report[end:].strip()}
 
 
 # ----------------------------------------------------------------- status

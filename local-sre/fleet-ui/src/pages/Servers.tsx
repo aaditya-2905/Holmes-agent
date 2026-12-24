@@ -1,5 +1,5 @@
 import { useState } from "preact/hooks";
-import { api, type Change, type ServerDetail, type ServerSummary } from "../api";
+import { api, type Change, type ServerDetail, type ServerSettings, type ServerSummary } from "../api";
 import { AppsTab, type Send } from "../components/Apps";
 import { Ago, Card, Command, Dot, Facts, IncidentListHead, IncidentRow, Menu, MenuItem, Notice, PageHeader, Spinner, Stat, Tabs, type Tone } from "../components/bits";
 import { Overview } from "../components/Overview";
@@ -667,6 +667,7 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
                   ["Agent", s.agent_version ? `holmes-node ${s.agent_version}` : null],
                   ["Newest agent", olderAgent(s.agent_version, s.agent_latest) ? s.agent_latest : null],
                   ["Watcher", s.watcher],
+                  ["AI may restart", restartsText(s.settings?.actions)],
                   ["Added", when(s.added_at)],
                   ["Last pull", <Ago ts={s.last_ok_at} now={now} />],
                   ["Host key", <span class="mono-text break">{s.fingerprint}</span>],
@@ -678,6 +679,17 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
       )}
     </div>
   );
+}
+
+/** What the AI may restart on the server once a fix is approved, in words. */
+function restartsText(actions: ServerSettings["actions"]) {
+  if (actions === undefined || actions === null) return "nothing (agent older than 0.3.0)";
+  if (actions.problem) return `nothing: ${actions.problem}`;
+  const parts = [
+    ...(actions.restart_containers === "all" ? ["every container"] : actions.restart_containers),
+    ...actions.restart_units,
+  ];
+  return parts.length ? parts.join(", ") : "nothing (allow with ./fleet install … --allow-restarts)";
 }
 
 function capName(name: string): string {

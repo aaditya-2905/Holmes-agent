@@ -1,7 +1,8 @@
 """UI users and their sessions. Standard library only.
 
 Users are added from the command line (``./fleet user add NAME``); the UI has no
-sign-up page. Passwords are stored as PBKDF2-SHA256 hashes. A session is a random
+sign-up page. Approvers (``./fleet user approver NAME``) are the only users who can let
+the AI carry out a fix on a server. Passwords are stored as PBKDF2-SHA256 hashes. A session is a random
 token in an HttpOnly cookie; the store keeps only its SHA-256, so a copy of the
 database can't be used to log in. Sessions end after 12 h without use, after 7
 days at most, and when the user is removed or changes password.
@@ -98,8 +99,23 @@ def remove(store: Store, name: str) -> None:
         db.execute("DELETE FROM sessions WHERE user=?", (name,))
 
 
+def set_approver(store: Store, name: str, on: bool = True) -> None:
+    """Approvers are the only users who can let the AI change a server (holmes_fleet/plans.py)."""
+    with store.tx() as db:
+        if db.execute("UPDATE users SET approver=? WHERE name=?", (1 if on else 0, name)).rowcount == 0:
+            raise StoreError(f"no user named {name!r}")
+
+
+def is_approver(store: Store, name: Optional[str]) -> bool:
+    return bool(name) and bool(store.query("SELECT 1 FROM users WHERE name=? AND approver=1", (name,)))
+
+
+def approvers(store: Store) -> List[str]:
+    return [r["name"] for r in store.query("SELECT name FROM users WHERE approver=1 ORDER BY name")]
+
+
 def listing(store: Store) -> List[Any]:
-    return store.query("SELECT u.name, u.created_at, u.last_login_at, "
+    return store.query("SELECT u.name, u.created_at, u.last_login_at, u.approver, "
                        "(SELECT COUNT(*) FROM sessions s WHERE s.user=u.name) AS sessions FROM users u ORDER BY name")
 
 

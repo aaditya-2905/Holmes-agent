@@ -57,6 +57,67 @@ export interface Run {
   progress: string | null;
   tool_calls: ToolCall[];
   report?: string;
+  parts?: ReportParts;
+}
+
+/** The report around its "How to fix it" options (holmes_fleet/investigations.py split_report). */
+export interface ReportParts {
+  before: string;
+  options: FixOption[];
+  pick: string | null;
+  recommended: string | null;
+  after: string;
+}
+
+export interface FixOption {
+  id: string; // A, B
+  title: string;
+  body: string; // markdown
+  risk: "low" | "medium" | "high" | null;
+  commands: string[];
+}
+
+/** Something done about the incident, and whether it held (holmes_fleet/fixes.py). */
+export interface Fix {
+  id: number;
+  investigation_id: number | null;
+  option: string | null;
+  title: string;
+  how: "engineer" | "ai";
+  by: string;
+  note: string | null;
+  status: "watching" | "held" | "came_back" | "replaced";
+  applied_at: number;
+  checked_at: number | null;
+  detail: string | null;
+}
+
+/** The AI carrying out an option, once approved (holmes_fleet/plans.py). */
+export interface Plan {
+  id: number;
+  investigation_id: number;
+  option: string;
+  title: string;
+  requested_by: string;
+  requested_at: number;
+  status: "queued" | "planning" | "ready" | "cannot" | "approved" | "applying" | "done" | "failed" | "cancelled" | "expired";
+  steps: { kind: "restart" | "setting"; summary: string; why: string | null; result: string | null; error: string | null }[];
+  explanation: string | null;
+  progress: string | null;
+  error: string | null;
+  cost: number;
+  ready_at: number | null;
+  expires_at: number | null;
+  decided_by: string | null;
+  decided_at: number | null;
+  finished_at: number | null;
+  fix_id: number | null;
+}
+
+export interface FixInput {
+  option?: string;
+  title?: string;
+  note?: string;
 }
 
 export interface EvidenceFile {
@@ -124,6 +185,11 @@ export interface IncidentDetail extends IncidentSummary {
   chat: ChatMessage[];
   ai: AiStatus;
   mutes: Mute[];
+  fixes: Fix[];
+  fix_watch_seconds: number;
+  plans: Plan[];
+  approvers: string[];
+  can_approve: boolean;
 }
 
 export interface Overview {
@@ -245,12 +311,14 @@ export interface ServerSettings {
   error: string | null;
   defaults: Record<string, RuleSettings>;
   at: number | null;
+  // what the AI may restart there once a fix is approved (agent 0.3.0+; null from older agents)
+  actions?: { restart_containers: "all" | string[]; restart_units: string[]; problem: string | null; file: string } | null;
 }
 
 export interface Change {
   id: number;
   server: string;
-  kind: "config" | "scan" | "add";
+  kind: "config" | "scan" | "add" | "plan";
   summary: string;
   requested_by: string;
   requested_at: number;
@@ -350,8 +418,12 @@ export const api = {
       "/api/incidents?" + new URLSearchParams(q).toString(),
     ),
   incident: (id: number) => request<IncidentDetail>("GET", `/api/incidents/${id}`),
-  action: (id: number, action: "acknowledge" | "resolve" | "investigate" | "delete" | "noise" | "unmute") =>
-    request<{ result: string }>("POST", `/api/incidents/${id}/${action}`, {}),
+  action: (id: number, action: "acknowledge" | "resolve" | "investigate" | "delete" | "noise" | "unmute", body: object = {}) =>
+    request<{ result: string }>("POST", `/api/incidents/${id}/${action}`, body),
+  fix: (id: number, fix: FixInput) => request<{ result: string }>("POST", `/api/incidents/${id}/fix`, fix),
+  plan: (id: number, option: string) => request<{ plan: number }>("POST", `/api/incidents/${id}/plan`, { option }),
+  decide: (plan: number, decision: "approve" | "cancel") =>
+    request<{ result: string }>("POST", `/api/plans/${plan}/${decision}`, {}),
   ask: (id: number, text: string) => request<{ result: string }>("POST", `/api/incidents/${id}/chat`, { text }),
   evidence: (id: number, signal: string, file: string) =>
     request<EvidenceContent>("GET", `/api/incidents/${id}/evidence/${enc(signal)}/${enc(file)}`),

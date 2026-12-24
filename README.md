@@ -144,7 +144,8 @@ alias, a jump host). See `./fleet install --help`.
 **Docker on the server**: the `docker` group is as powerful as root, so the agent's user is never in it.
 Where Docker runs, `./fleet install` sets up the **read-only Docker gateway** instead: a small service,
 `holmes-docker-gateway`, that runs as its own user and lets the agent only list containers and read
-their state and logs. Starting, stopping, `exec`, images and everything else are refused, and
+their state and logs, and restart the containers you allowed with `--allow-restarts` (none
+otherwise). Starting, stopping, `exec`, images and everything else are refused, and
 environment variables (which often hold passwords) never leave it. If the agent's user was in the
 `docker` group, the installer takes it out. Skip the gateway with `--no-docker-gateway`: the agent then
 still watches each container's memory and CPU, and names it after what runs in it ("redis-server
@@ -233,9 +234,26 @@ minutes after they open (when the logs from after the event are in). Any other i
 investigated when you ask: `./fleet investigate N`. The AI starts from the captured evidence,
 then checks the servers live with the same read-only tools the agent allows (app list, logs, memory,
 disk, processes, journal, kernel messages...), and looks for earlier occurrences. The report has a
-summary, the root cause with a confidence, the impact, a timeline, the evidence, recommended actions
-and open questions. It can't change anything, and only the investigator container holds the API key.
-Read its recommended commands before you run them: it wrote them after reading your servers' logs.
+summary, the root cause with a confidence, the impact, two ways to fix it (usually A stops the
+impact now and B removes the cause, each with its commands, risk, undo and check), a timeline, the
+evidence and open questions. You choose and do it yourself; then say which one you did ("I did
+this"), and the control plane watches whether it holds. The next investigation of this problem is
+told what was tried and how it went, so a fix that didn't hold isn't offered again as new. Only the
+investigator container holds the API key. Read its commands before you run them: it wrote them after
+reading your servers' logs.
+
+**Letting the AI do it.** On an option, **Let the AI do it**: the AI checks the server and prepares
+the steps, which you see with its note (what it changes, the risk, what is left for you). Nothing runs
+until an approver clicks **Approve and run**; then the agent runs exactly those steps, and the fix is
+watched like one you did. There are only two kinds of step: changing holmes-fleet's own alert settings
+on the server, and restarting an app the server allows. Anything else (editing a file, raising a
+limit in a compose file) the AI leaves to you and says so. Approvers: `./fleet user approver NAME`
+(`--off` to undo; `./fleet user list` shows them). Restarts are off on every server until you allow
+them there, with sudo, in a file the agent's user can't change (`/etc/holmes-node/actions.json`):
+`./fleet install NAME you@HOST --allow-restarts containers` (or names: `lawflow-queue-1,nginx.service`;
+`--no-restarts` takes it back). Containers are restarted through the Docker gateway, which checks that
+file itself; services through `systemctl`, which a polkit rule allows the agent's user for the listed
+ones only (polkit 0.106+). One restart of an app per 5 minutes, whatever is asked.
 Limits, in `fleet.env`: at most 6 automatic investigations an hour and $10 a day (the others wait
 while their incident is open), 30 LLM calls and 10 minutes per investigation or answer. What you
 ask in the UI is never held back, but its cost counts toward the $10.

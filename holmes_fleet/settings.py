@@ -233,6 +233,20 @@ def describe(patch: Dict[str, Any]) -> str:
     return str(op)
 
 
+def _actions(raw: Any) -> Optional[Dict[str, Any]]:
+    """What the server allows the AI to restart (holmes_node/actions.py); None from agents before 0.3.0."""
+    if not isinstance(raw, dict):
+        return None
+    containers = raw.get("restart_containers")
+    if containers != "all":
+        containers = [str(c)[:128] for c in containers[:200]] if isinstance(containers, list) else []
+    units = raw.get("restart_units")
+    return {"restart_containers": containers,
+            "restart_units": [str(u)[:200] for u in units[:200]] if isinstance(units, list) else [],
+            "problem": str(raw["problem"])[:500] if raw.get("problem") else None,
+            "file": str(raw.get("file") or "")[:200]}
+
+
 def clean_state(state: Any) -> Dict[str, Any]:
     """The agent's config.get answer, checked before it is stored (servers are not trusted)."""
     if not isinstance(state, dict):
@@ -246,6 +260,7 @@ def clean_state(state: Any) -> Dict[str, Any]:
         "path": str(state.get("path") or "")[:500],
         "error": str(state["error"])[:2000] if state.get("error") else None,
         "defaults": {k: v for k, v in defaults.items() if isinstance(k, str) and isinstance(v, dict)},
+        "actions": _actions(state.get("actions")),
     }
     if len(json.dumps(out, default=str)) > MAX_STATE_JSON:
         return {"config": {}, "remote_changes": False, "path": out["path"], "defaults": {},
