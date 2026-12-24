@@ -709,10 +709,12 @@ class Handler(BaseHTTPRequestHandler):
         elif name == "plan":
             if incidents.get(store, int(args[0])) is None:
                 raise HttpError(404, f"there is no incident #{args[0]} (it may have been deleted)")
+            body = self._body()
+            report_id = body.get("report") if isinstance(body.get("report"), int) else None
             try:
-                plan_id = plans.request(store, int(args[0]), str(self._body().get("option") or ""), user)
+                plan_id = plans.request(store, int(args[0]), str(body.get("option") or ""), user, report_id=report_id)
             except plans.PlanError as e:
-                raise HttpError(409 if "already" in str(e) else 400, str(e)) from None
+                raise HttpError(409 if "already" in str(e) or "newer" in str(e) else 400, str(e)) from None
             log.info("%s asked the AI to carry out a fix for #%s (plan #%d)", user, args[0], plan_id)
             self._json(200, {"plan": plan_id})
         elif name == "plan_decision":
@@ -830,6 +832,9 @@ class Handler(BaseHTTPRequestHandler):
         investigation_id = None
         if option is not None:
             report = investigations.latest_report(store, incident_id)
+            if report is not None and isinstance(body.get("report"), int) and body["report"] != report["id"]:
+                raise HttpError(409, "a newer AI report came in since the page was loaded: reload and look at "
+                                     "its options")
             parts = investigations.split_report(report["report"] or "") if report is not None else None
             chosen = next((o for o in (parts or {}).get("options", []) if o["id"] == option), None)
             if chosen is None:

@@ -108,6 +108,25 @@ def setting_step(server: Server, patch: Dict[str, Any], why: str = "") -> Dict[s
             "why": why[:500]}
 
 
+def check_all(store: Store, steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Every step checked again, and the setting steps together: each one against the config as the steps
+    before it leave it, so a plan can't pass step by step and then fail half-way through."""
+    out: List[Dict[str, Any]] = []
+    configs: Dict[str, Any] = {}
+    for step in steps:
+        step = recheck(store, step)
+        if step["kind"] == "setting":
+            state = store.server(step["server"]).config or {}
+            base = configs.get(step["server"], state.get("config") or {})
+            try:
+                configs[step["server"]] = settings.apply(base, step["patch"], state.get("defaults"))
+            except ChangeError as e:
+                raise PlanError(f"together with the steps before it, \"{step['summary']}\" would not be valid: "
+                                f"{e}") from None
+        out.append(step)
+    return out
+
+
 def recheck(store: Store, step: Dict[str, Any]) -> Dict[str, Any]:
     """A step checked again against the server as it is now."""
     server = store.server(step.get("server"))
@@ -119,18 +138,21 @@ def recheck(store: Store, step: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _kept(step: Dict[str, Any]) -> Dict[str, Any]:
-    return {k: step[k] for k in ("result", "error") if k in step}
+    return {k: step[k] for k in ("result", "error", "started", "reported") if k in step}
 
 
 # ---------------------------------------------------------------- flow
 
 
-def request(store: Store, incident_id: int, option: str, by: str, now: Optional[float] = None) -> int:
-    """The engineer asks the AI to carry out one option of the latest report."""
+def request(store: Store, incident_id: int, option: str, by: str, now: Optional[float] = None,
+            report_id: Optional[int] = None) -> int:
+    """The engineer asks the AI to carry out one option of the latest report (report_id: the one they read)."""
     now = now or time.time()
     report = investigations.latest_report(store, incident_id)
     if report is None:
         raise PlanError(f"incident #{incident_id} has no AI report to take an option from")
+    if report_id is not None and report_id != report["id"]:
+        raise PlanError("a newer AI report came in since the page was loaded: reload and look at its options")
     chosen = next((o for o in investigations.split_report(report["report"] or "")["options"] if o["id"] == option),
                   None)
     if chosen is None:
@@ -164,9 +186,11 @@ def get(store: Store, plan_id: int) -> Optional[Any]:
     return rows[0] if rows else None
 
 
-def set_progress(store: Store, plan_id: int, text: str) -> None:
+def set_progress(store: Store, plan_id: int, text: str) -> bool:
+    """False once the plan is no longer being prepared (cancelled): the AI should stop."""
     with store.tx() as db:
-        db.execute("UPDATE plans SET progress=? WHERE id=?", (text[:300], plan_id))
+        return db.execute("UPDATE plans SET progress=? WHERE id=? AND status='planning'",
+                          (text[:300], plan_id)).rowcount > 0
 
 
 def planned(store: Store, plan: Any, steps: List[Dict[str, Any]], explanation: str, model: str, cost: float = 0.0,
@@ -174,8 +198,12 @@ def planned(store: Store, plan: Any, steps: List[Dict[str, Any]], explanation: s
     now = now or time.time()
     status = "ready" if steps else "cannot"
     with store.tx() as db:
-        if db.execute("SELECT status FROM plans WHERE id=?", (plan["id"],)).fetchone()["status"] != "planning":
-            return  # cancelled meanwhile
+        row = db.execute("SELECT status FROM plans WHERE id=?", (plan["id"],)).fetchone()
+        if row is None:
+            return  # the incident was deleted meanwhile
+        if row["status"] != "planning":  # cancelled meanwhile: only what it cost is kept
+            db.execute("UPDATE plans SET cost=cost+? WHERE id=?", (cost, plan["id"]))
+            return
         db.execute("UPDATE plans SET status=?, steps=?, explanation=?, model=?, cost=?, ready_at=?, progress=NULL "
                    "WHERE id=?", (status, json.dumps(steps), explanation[:20000], model, cost, now, plan["id"]))
         _event(db, plan["incident_id"], now,
@@ -186,9 +214,11 @@ def planned(store: Store, plan: Any, steps: List[Dict[str, Any]], explanation: s
 def fail(store: Store, plan: Any, error: str, cost: float = 0.0, now: Optional[float] = None) -> None:
     now = now or time.time()
     with store.tx() as db:
-        db.execute("UPDATE plans SET status='failed', error=?, cost=cost+?, finished_at=?, progress=NULL WHERE id=?",
-                   (error[:2000], cost, now, plan["id"]))
-        _event(db, plan["incident_id"], now, f"Carrying out option {plan['option']} failed: {error[:300]}")
+        db.execute("UPDATE plans SET cost=cost+? WHERE id=?", (cost, plan["id"]))
+        if db.execute("UPDATE plans SET status='failed', error=?, finished_at=?, progress=NULL WHERE id=? "
+                      "AND status IN ('queued','planning')", (error[:2000], now, plan["id"])).rowcount == 0:
+            return  # cancelled meanwhile: that stays what it says
+        _event(db, plan["incident_id"], now, f"The AI couldn't prepare option {plan['option']}: {error[:300]}")
 
 
 def recover(store: Store, now: Optional[float] = None) -> int:
@@ -218,7 +248,7 @@ def approve(store: Store, plan_id: int, by: str, now: Optional[float] = None) ->
     if expired(plan, now):
         raise PlanError(f"this plan was prepared over {PLAN_TTL / 60:.0f} min ago and the server may have changed: "
                         "ask the AI again")
-    steps = [recheck(store, s) for s in json.loads(plan["steps"])]
+    steps = check_all(store, json.loads(plan["steps"]))
     with store.tx() as db:
         waiting = db.execute("SELECT COUNT(*) AS n FROM changes WHERE status IN ('waiting','applying')").fetchone()
         if waiting["n"] >= 50:
@@ -241,7 +271,7 @@ def cancel(store: Store, plan_id: int, by: str, now: Optional[float] = None) -> 
         plan = db.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
         if plan is None:
             return "missing"
-        if plan["status"] not in ("queued", "planning", "ready"):
+        if plan["status"] not in ("queued", "planning", "ready", "approved"):  # not once it is running
             return plan["status"]
         db.execute("UPDATE plans SET status='cancelled', decided_by=?, decided_at=?, progress=NULL WHERE id=?",
                    (by, now, plan_id))
@@ -252,10 +282,33 @@ def cancel(store: Store, plan_id: int, by: str, now: Optional[float] = None) -> 
 # --------------------------------------------------- carried out (puller)
 
 
-def start_run(store: Store, plan_id: int) -> Any:
+def start_run(store: Store, plan_id: int, now: Optional[float] = None) -> Any:
+    """The puller takes the plan. An approval it couldn't act on for over PLAN_TTL (the puller was down) is not
+    carried out: the server may have changed since it was checked."""
+    now = now or time.time()
     with store.tx() as db:
-        db.execute("UPDATE plans SET status='applying' WHERE id=? AND status IN ('approved','applying')", (plan_id,))
+        plan = db.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+        if plan is not None and plan["status"] == "approved" and now - (plan["decided_at"] or now) > PLAN_TTL:
+            error = (f"approved {(now - plan['decided_at']) / 60:.0f} min ago, but the puller wasn't running; not "
+                     "carried out, as the server may have changed since: ask the AI again")
+            db.execute("UPDATE plans SET status='failed', error=?, finished_at=? WHERE id=?", (error, now, plan_id))
+            _event(db, plan["incident_id"], now, f"Option {plan['option']} was not carried out: {error}")
+        else:
+            db.execute("UPDATE plans SET status='applying' WHERE id=? AND status IN ('approved','applying')",
+                       (plan_id,))
     return get(store, plan_id)
+
+
+def abort(store: Store, plan_id: int, error: str, now: Optional[float] = None) -> None:
+    """The puller failed outside a step (e.g. the database was busy): the plan must not stay "applying"."""
+    now = now or time.time()
+    with store.tx() as db:
+        plan = db.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+        if plan is None or plan["status"] not in ("approved", "applying"):
+            return
+        db.execute("UPDATE plans SET status='failed', error=?, finished_at=?, progress=NULL WHERE id=?",
+                   (error[:2000], now, plan_id))
+        _event(db, plan["incident_id"], now, f"Carrying out option {plan['option']} stopped: {error[:500]}")
 
 
 def save_steps(store: Store, plan_id: int, steps: List[Dict[str, Any]], progress: Optional[str]) -> None:

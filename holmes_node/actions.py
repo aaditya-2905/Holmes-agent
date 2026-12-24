@@ -28,12 +28,14 @@ from urllib.parse import quote
 
 from holmes_node.containers import ApiError, ContainerApi
 from holmes_node.models import App
+from holmes_node.systemd import systemctl_env
 
 ALLOW_FILE = "/etc/holmes-node/actions.json"
 STATE_FILE = "actions-state.json"
 COOLDOWN = 300.0
 STOP_TIMEOUT = 10        # seconds the app gets to stop before it is killed
 SETTLE = 20.0            # how long to wait for it to be running again
+UNIT_TIMEOUT = 75        # systemctl restart; with SETTLE it stays inside the control plane's 120 s
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 UNIT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:-]{0,199}\.service$")
 MAX_ALLOW_FILE = 64 * 1024
@@ -110,7 +112,7 @@ def _me() -> str:
 
 def _run(argv: List[str], timeout: float) -> subprocess.CompletedProcess:
     return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          timeout=timeout, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": ""})
+                          timeout=timeout, env=systemctl_env())
 
 
 class Restarter:
@@ -159,6 +161,9 @@ class Restarter:
             if app.unit not in allowed.units:
                 raise ActionError(f"restarting {app.unit} is not allowed on this server ({ALLOW_FILE} does not "
                                   "list it)")
+            if app.runtime == "systemd-user" and app.owner not in (None, _me()):
+                raise ActionError(f"{app.unit} is a service of the user {app.owner}: only the agent's own user "
+                                  "services can be restarted")
         else:
             raise ActionError(f"{app.id} is neither a container nor a systemd service: it can't be restarted")
         last = self._last().get(app.id)
@@ -203,11 +208,9 @@ class Restarter:
     def _restart_unit(self, app: App) -> str:
         assert app.unit is not None
         user = ["--user"] if app.runtime == "systemd-user" else []
-        if user and app.owner not in (None, _me()):
-            raise ActionError(f"{app.unit} is a service of the user {app.owner}: only the agent's own user services "
-                              "can be restarted")
         try:
-            proc = _run([self.systemctl, *(user or ["--no-ask-password"]), "restart", app.unit], timeout=120)
+            proc = _run([self.systemctl, *(user or ["--no-ask-password"]), "restart", app.unit],
+                        timeout=UNIT_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise ActionError(f"systemctl restart {app.unit}: {e}") from e
         if proc.returncode != 0:

@@ -7,7 +7,7 @@ import time
 import pytest
 
 from holmes_fleet import cli, users
-from holmes_fleet.client import Address, Connection, FleetError, explain, ssh_argv
+from holmes_fleet.client import PROTOCOL, Address, Connection, FleetError, explain, ssh_argv
 from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.puller import Puller
 from holmes_fleet.sshkeys import HostKey, known_hosts_line, parse_scan, pick
@@ -406,3 +406,58 @@ def test_user_approver(tmp_path, capsys):
     assert not users.is_approver(store, "alice")
     with pytest.raises(StoreError):
         cli.cmd_user(store, type("A", (), {"action": "approver", "name": "bob", "off": False})())
+
+
+class _SpoolAgent:
+    """An agent whose spool can be wiped, as a reinstall does."""
+
+    def __init__(self):
+        self.signals = []
+
+    def add(self, seq, rule, status, ts):
+        self.signals.append({"id": f"20261222T000000-{seq:010d}x{int(ts)}", "seq": seq, "ts": ts, "rule": rule,
+                             "status": status, "severity": "high",
+                             "subject": {"kind": "app", "id": "docker:api", "name": "api"}, "message": rule})
+
+    def __call__(self, server):
+        agent = self
+
+        class Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def call(self, method, params=None):
+                last = max([s["seq"] for s in agent.signals] or [0])
+                if method == "hello":
+                    return {"agent": "holmes-node", "protocol": PROTOCOL, "version": "x", "hostname": "h",
+                            "last_seq": last, "watcher": {"state": "running", "last_check": 0}}
+                if method == "inventory":
+                    return {"apps": []}
+                if method == "config.get":
+                    return {}
+                if method == "signals.since":
+                    return {"signals": [s for s in agent.signals if s["seq"] > params["seq"]], "more": False,
+                            "last_seq": last}
+                raise AssertionError(method)
+
+        return Conn()
+
+
+def test_a_reinstalled_agents_new_problems_are_news_not_history(tmp_path):
+    store = Store(str(tmp_path / "home"))
+    store.add_server("web-01", Address("holmes", "10.0.0.5"), f"holmes-fleet-web-01 ssh-ed25519 {ED}", "f")
+    agent, now = _SpoolAgent(), time.time()
+    for i in range(1, 51):
+        agent.add(i, "app_restarted", "event", now - 7200 + i)
+    puller = Puller(store, connect=agent)
+    assert puller.pull("web-01").ok and store.server("web-01").backlog_seq == 50
+    IncidentEngine(store).process()
+    agent.signals = []  # reinstalled: the counter starts at 1 again
+    agent.add(1, "oom_kill", "event", now)
+    result = puller.pull("web-01")
+    assert result.ok and any("starting over" in n for n in result.notes)
+    IncidentEngine(store).process()
+    assert store.query("SELECT incident_id FROM signals WHERE rule='oom_kill'")[0]["incident_id"] > 0

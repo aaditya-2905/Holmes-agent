@@ -557,7 +557,9 @@ class PlanTools(FleetTools):
 
     def _check(self, make: Callable[[], Dict[str, Any]]) -> str:
         try:
-            return self._add(make())
+            step = make()
+            plans.check_all(self.store, self.steps + [step])  # together with the steps already in the plan
+            return self._add(step)
         except plans.PlanError as e:
             raise ToolFailure(f"not added: {e}") from None
 
@@ -834,9 +836,10 @@ class Investigator:
                 cancel.set()
 
     def _run_ai(self, messages: List[Dict[str, Any]], tools: FleetTools, on_call: Callable[[str], None],
-                max_steps: Optional[int] = None, extra: Optional[List[Any]] = None) -> Any:
-        """One Holmes run with the fleet tools, stopped by stop() or after the time limit."""
-        cancel = threading.Event()
+                max_steps: Optional[int] = None, extra: Optional[List[Any]] = None,
+                cancel: Optional[threading.Event] = None) -> Any:
+        """One Holmes run with the fleet tools, stopped by stop(), after the time limit, or by setting cancel."""
+        cancel = cancel or threading.Event()
         with self._guard:
             self._cancels.append(cancel)
             if self._stopped.is_set():
@@ -854,7 +857,7 @@ class Investigator:
                 self._cancels.remove(cancel)
 
     def _final_text(self, result: Any, tools: FleetTools, on_call: Callable[[str], None], what: str,
-                    extra: Optional[List[Any]] = None) -> Tuple[str, Any]:
+                    extra: Optional[List[Any]] = None, cancel: Optional[threading.Event] = None) -> Tuple[str, Any]:
         """The run's answer; if it came back empty, ask once more for only the answer, without tools.
 
         Models that think before they answer can spend all their output tokens thinking about a long
@@ -870,7 +873,7 @@ class Investigator:
                 and not (messages[-1].get("content") or "").strip():
             messages.pop()  # the empty answer
         messages.append({"role": "user", "content": FINISH_NOW.format(what=what)})
-        again = self._run_ai(messages, tools, on_call, max_steps=1, extra=extra)
+        again = self._run_ai(messages, tools, on_call, max_steps=1, extra=extra, cancel=cancel)
         again.total_cost = (again.total_cost or 0.0) + (result.total_cost or 0.0)
         again.total_tokens = (again.total_tokens or 0) + (result.total_tokens or 0)
         again.num_llm_calls = (again.num_llm_calls or 0) + (result.num_llm_calls or 0)
@@ -1011,15 +1014,20 @@ class Investigator:
         try:
             if inc is None:
                 raise ValueError("the incident was deleted")
-            progress = lambda text: plans.set_progress(self.store, plan["id"], text)  # noqa: E731
-            result = self._run_ai(self.plan_messages(plan, tools), tools, progress, extra=extra)
+            cancel = threading.Event()
+
+            def progress(text: str) -> None:
+                if not plans.set_progress(self.store, plan["id"], text):
+                    cancel.set()  # cancelled by the engineer: stop spending on it
+
+            result = self._run_ai(self.plan_messages(plan, tools), tools, progress, extra=extra, cancel=cancel)
             cost = result.total_cost or 0.0
-            note, result = self._final_text(result, tools, progress, "note", extra=extra)
+            note, result = self._final_text(result, tools, progress, "note", extra=extra, cancel=cancel)
             plans.planned(self.store, plan, tools.steps, note, self.model, cost=result.total_cost or 0.0,
                           now=self.clock())
             log.info("incident #%d: %d step(s) ready for approval", plan["incident_id"], len(tools.steps))
         except LLMInterruptedError:
-            plans.fail(self.store, plan, self._interrupted(), cost, now=self.clock())
+            plans.fail(self.store, plan, self._interrupted(), cost, now=self.clock())  # a cancel stays a cancel
         except Exception as e:  # anything: tell the engineer, keep the loop alive
             plans.fail(self.store, plan, f"{type(e).__name__}: {e}", cost, now=self.clock())
             log.exception("incident #%d: preparing the fix failed", plan["incident_id"])

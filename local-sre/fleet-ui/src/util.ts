@@ -139,7 +139,8 @@ export interface Loaded<T> {
 export function usePoll<T>(load: () => Promise<T>, every: number | ((d: T | null) => number), deps: unknown[]): Loaded<T> {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const loop = useRef({ gen: 0, timer: 0, busy: false, again: false, alive: false, latest: null as T | null });
+  const loop = useRef({ gen: 0, timer: 0, busy: false, again: false, alive: false, latest: null as T | null,
+    waiting: [] as (() => void)[] });
   const fetchRef = useRef<() => Promise<void>>(async () => {});
 
   const schedule = () => {
@@ -153,11 +154,14 @@ export function usePoll<T>(load: () => Promise<T>, every: number | ((d: T | null
   fetchRef.current = async () => {
     const l = loop.current;
     if (l.busy) {
-      l.again = true; // asked while a load is in flight (e.g. after an action): load once more when it ends
-      return;
+      // asked while a load is in flight (e.g. after an action): load once more when it ends, and only then
+      // resolve, so the caller sees data from after its action
+      l.again = true;
+      return new Promise<void>((resolve) => l.waiting.push(resolve));
     }
     l.busy = true;
     const mine = l.gen;
+    const waiters = l.waiting.splice(0);
     try {
       if (!document.hidden) {
         const d = await load();
@@ -171,6 +175,7 @@ export function usePoll<T>(load: () => Promise<T>, every: number | ((d: T | null
       if (mine === l.gen) setError(e instanceof Error ? e.message : String(e));
     } finally {
       l.busy = false;
+      waiters.forEach((w) => w());
       if (mine === l.gen && l.again) {
         l.again = false;
         void fetchRef.current();
@@ -184,6 +189,7 @@ export function usePoll<T>(load: () => Promise<T>, every: number | ((d: T | null
     l.alive = true;
     l.busy = false;
     l.again = false;
+    l.waiting.splice(0).forEach((w) => w());
     l.latest = null;
     setData(null);
     setError(null);
@@ -195,6 +201,7 @@ export function usePoll<T>(load: () => Promise<T>, every: number | ((d: T | null
     return () => {
       l.alive = false;
       l.gen++;
+      l.waiting.splice(0).forEach((w) => w());
       window.clearTimeout(l.timer);
       document.removeEventListener("visibilitychange", onVisible);
     };

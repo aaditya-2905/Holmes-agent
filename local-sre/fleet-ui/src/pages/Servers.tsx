@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api, type Change, type ServerDetail, type ServerSettings, type ServerSummary } from "../api";
 import { AppsTab, type Send } from "../components/Apps";
 import { Ago, Card, Command, Dot, Facts, IncidentListHead, IncidentRow, Menu, MenuItem, Notice, PageHeader, Spinner, Stat, Tabs, type Tone } from "../components/bits";
@@ -27,10 +27,13 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const pending = (c: Change) => c.status === "waiting" || c.status === "applying";
 
 /** Wait for the puller to carry out a change (it looks for new ones every second). */
-async function settle(id: number): Promise<Change> {
+async function settle(id: number, alive: () => boolean = () => true): Promise<Change> {
+  const until = Date.now() + 5 * 60 * 1000;
   for (;;) {
     const change = await api.change(id);
     if (!pending(change)) return change;
+    if (!alive()) throw new Error("stopped waiting: the page was closed");
+    if (Date.now() > until) throw new Error(`still waiting for the puller after 5 min (change #${id}); is it running?`);
     await new Promise((r) => window.setTimeout(r, 1000));
   }
 }
@@ -54,13 +57,16 @@ function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
   const [name, setName] = useState("");
   const [address, setAddress] = useState("");
   const [state, setState] = useState<AddStep>({ step: "form" });
+  const mounted = useRef(true);
+  useEffect(() => () => void (mounted.current = false), []);
+  const alive = () => mounted.current;
 
   const scan = async (e: Event) => {
     e.preventDefault();
     setState({ step: "scanning" });
     try {
       const { change } = await api.addServer("scan", name.trim(), address.trim());
-      const done = await settle(change);
+      const done = await settle(change, alive);
       if (done.status === "failed") return setState({ step: "form", error: done.error ?? "failed" });
       const key = (done.result?.keys ?? [])[0];
       setState({ step: "confirm", fingerprint: done.result?.fingerprint, label: key?.label ?? "", compare: done.result?.compare });
@@ -73,7 +79,7 @@ function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
     setState({ step: "adding" });
     try {
       const { change } = await api.addServer("add", name.trim(), address.trim(), fingerprint);
-      const done = await settle(change);
+      const done = await settle(change, alive);
       if (done.status === "failed") return setState({ step: "form", error: done.error ?? "failed" });
       setState({ step: "done", result: done.result ?? {} });
       onAdded();
@@ -414,6 +420,8 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
   const now = useTick();
   const [tab, setTab] = useState<ServerTab>("overview");
   const [removing, setRemoving] = useState(false);
+  const [unmuting, setUnmuting] = useState<string | null>(null);
+  const [unmuteError, setUnmuteError] = useState<string | null>(null);
   const { data: s, error, reload } = usePoll(
     () => api.server(name),
     (d) => (d && d.changes.some(pending) ? 1500 : 15000),
@@ -444,8 +452,17 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
     await reload();
   };
   const unmute = async (fingerprint: string) => {
-    await api.unmuteOne(s.name, fingerprint);
-    await reload();
+    if (unmuting) return;
+    setUnmuting(fingerprint);
+    setUnmuteError(null);
+    try {
+      await api.unmuteOne(s.name, fingerprint);
+      await reload();
+    } catch (e) {
+      setUnmuteError(`Not unmuted: ${message(e)}`);
+    } finally {
+      setUnmuting(null);
+    }
   };
 
   return (
@@ -511,6 +528,7 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
           )}
         </Notice>
       )}
+      {unmuteError && <Notice kind="bad">{unmuteError}</Notice>}
       {lastFailed && (
         <Notice kind="bad">
           Not saved: {lastFailed.summary}. {lastFailed.error}
@@ -609,7 +627,7 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
                         ) : null}
                       </td>
                       <td class="num">
-                        <button type="button" class="btn small-btn" onClick={() => unmute(m.fingerprint)}>
+                        <button type="button" class="btn small-btn" disabled={unmuting !== null} onClick={() => unmute(m.fingerprint)}>
                           Unmute
                         </button>
                       </td>
@@ -667,7 +685,7 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
                   ["Agent", s.agent_version ? `holmes-node ${s.agent_version}` : null],
                   ["Newest agent", olderAgent(s.agent_version, s.agent_latest) ? s.agent_latest : null],
                   ["Watcher", s.watcher],
-                  ["AI may restart", restartsText(s.settings?.actions)],
+                  ["AI may restart", restartsText(s, cmd)],
                   ["Added", when(s.added_at)],
                   ["Last pull", <Ago ts={s.last_ok_at} now={now} />],
                   ["Host key", <span class="mono-text break">{s.fingerprint}</span>],
@@ -682,14 +700,20 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
 }
 
 /** What the AI may restart on the server once a fix is approved, in words. */
-function restartsText(actions: ServerSettings["actions"]) {
-  if (actions === undefined || actions === null) return "nothing (agent older than 0.3.0)";
+function restartsText(s: ServerDetail, cmd: string) {
+  const actions: ServerSettings["actions"] = s.settings?.actions;
+  const install = `${cmd} install ${s.name} you@HOST`;
+  if (!actions) {
+    const [major, minor] = (s.agent_version ?? "0.0").split(".").map(Number);
+    if (major === 0 && minor < 3) return `nothing (the agent is ${s.agent_version}: update it with ${install})`;
+    return "not known yet (read with the next settings pull)";
+  }
   if (actions.problem) return `nothing: ${actions.problem}`;
   const parts = [
     ...(actions.restart_containers === "all" ? ["every container"] : actions.restart_containers),
     ...actions.restart_units,
   ];
-  return parts.length ? parts.join(", ") : "nothing (allow with ./fleet install … --allow-restarts)";
+  return parts.length ? parts.join(", ") : `nothing (allow with ${install} --allow-restarts …)`;
 }
 
 function capName(name: string): string {

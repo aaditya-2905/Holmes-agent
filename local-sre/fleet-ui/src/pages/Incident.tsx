@@ -1,18 +1,11 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, type AiStatus, type FixInput, type IncidentDetail, type Run } from "../api";
+import { api, type FixInput, type IncidentDetail, type Run } from "../api";
 import { Ago, Card, Facts, Menu, MenuItem, Notice, PageHeader, SeverityBadge, Spinner, StatusBadge, Tabs, shortTitle } from "../components/bits";
 import { Evidence } from "../components/Evidence";
-import { FixOptions, ResolveBox, fixState } from "../components/Fixes";
+import { AiBlocked, FixOptions, ResolveBox, fixState } from "../components/Fixes";
 import { ruleLabel } from "../components/Rules";
 import { Markdown } from "../components/Markdown";
 import { CONTROL_PLANE_RULES, duration, fullTime, href, money, ruleName, useTick, usePoll, when } from "../util";
-
-/** Why queued work isn't moving, if the AI can't run (the banner at the top says how to fix it). */
-function AiBlocked({ ai }: { ai: AiStatus }) {
-  if (ai.state === "ready") return null;
-  const why = ai.state === "not_running" ? "the investigator is not running" : "AI is not set up";
-  return <Notice kind="warn">This waits: {why} (see the note at the top).</Notice>;
-}
 
 function RunFacts({ run }: { run: Run }) {
   const facts = [

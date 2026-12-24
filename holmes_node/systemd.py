@@ -30,6 +30,18 @@ _TIMEOUT = 15
 _BATCH = 100
 
 
+def systemctl_env() -> Dict[str, str]:
+    """A clean environment for systemctl that can still reach the agent's own user manager (--user).
+
+    Without XDG_RUNTIME_DIR, ``systemctl --user`` fails with "Failed to connect to bus".
+    """
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if os.path.isdir(runtime):
+        env["XDG_RUNTIME_DIR"] = runtime
+    return env
+
+
 def _run(args: List[str]) -> Optional[str]:
     try:
         proc = subprocess.run(
@@ -38,7 +50,7 @@ def _run(args: List[str]) -> Optional[str]:
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
             timeout=_TIMEOUT,
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"},
+            env=systemctl_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
