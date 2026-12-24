@@ -1,7 +1,7 @@
-# Fleet SRE: features and responsibilities (draft)
+# Holmes Fleet: features and responsibilities
 
-> **Status: draft for review.** It lists what the system will do and which part is responsible for what. The build order and technical design are in [FLEET_PLAN.md](FLEET_PLAN.md).
->
+Every feature with its status, and what each part does and never does. How to set it up and use it: [FLEET_GUIDE.md](FLEET_GUIDE.md). The design and the build phases: [FLEET_PLAN.md](FLEET_PLAN.md).
+
 > Status key: ✅ built and tested · 🚧 in progress · 📋 planned · 💤 later
 
 ## What it is
@@ -10,9 +10,9 @@ One **control plane** watches about 10 Linux servers (cloud or on-premises) and 
 
 1. pulls that evidence;
 2. has the AI investigate it;
-3. shows the result as an **organized incident** in the UI.
+3. shows the result as an **organized incident** in the UI, with two ways to fix it.
 
-Nothing runs as root, the AI can only read, and servers need no new open ports.
+The engineer chooses a fix and does it, or lets the AI do it once an approver approves. Then the control plane watches whether the fix holds. Nothing runs as root, the AI changes nothing unless someone approves it, and servers need no new open ports.
 
 ## The parts and what each one is responsible for
 
@@ -28,13 +28,14 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Part | Runs on | Responsible for | Never does |
 |---|---|---|---|
 | **Node agent: watcher** (`holmes-node watch`) | Every server, as a non-root user service | Finding apps and their logs; sampling metrics every 10 s; applying the rules; capturing evidence when a rule fires; keeping it locally until pulled; masking secrets before writing anything | Talking to an LLM; opening network ports; changing anything on the server |
-| **Node agent: server side of the connection** (`holmes-node serve`) | Every server, started by each SSH pull | Answering the control plane: inventory, new signals, evidence, log tails, allow-listed read-only commands; enforcing the server's own path policy and command allow-list | Giving a shell; reading credential files; running anything not on its allow-list, even if the control plane asks |
-| **Puller** | Control plane | Connecting to each server over SSH (pinned host key); fetching new signals and evidence; checking that servers are reachable | Accepting inbound connections |
+| **Node agent: server side of the connection** (`holmes-node serve`) | Every server, started by each SSH pull | Answering the control plane: inventory, new signals, evidence, log tails, allow-listed read-only commands; enforcing the server's own path policy and command allow-list; carrying out an approved restart only if root allowed that app | Giving a shell; reading credential files; running anything not on its allow-list, even if the control plane asks |
+| **Docker gateway** (`holmes-docker-gateway`) | Servers with Docker, as its own user `holmes-gw` | Letting the agent list containers and read their state, logs and exit codes without the `docker` group; restarting only the containers in root's allow file, once per 5 min | Starting, stopping, `exec`, images, or passing environment variables on |
+| **Puller** | Control plane | Connecting to each server over SSH (pinned host key); fetching new signals and evidence; checking that servers are reachable; carrying out changes asked for in the UI and the steps an approver approved | Accepting inbound connections; running steps nobody approved |
 | **Store** | Control plane | Keeping servers, apps, incidents, reports and evidence in one portable folder (SQLite + files), until someone deletes them | Storing unmasked secrets |
 | **Incident engine** | Control plane | Turning signals into incidents: one problem = one incident; grouping related signals; tracking status; reopening recurring problems; raising "server unreachable" | Creating a new incident for every repeat of the same problem |
-| **Investigator (AI)** | Control plane | Investigating high and critical incidents automatically, and others when an engineer asks, using the evidence plus live read-only tools on the affected servers; writing a structured report; staying within the spending limits | Running commands that change anything; reading credentials |
-| **UI** | Control plane, bound to `127.0.0.1` | Showing the fleet, the apps, the incidents and the reports; acknowledging and resolving; chatting about an incident; marking noise; asking for rule and log-source changes and new servers, which the puller carries out | Being reachable from the network (use an SSH tunnel); connecting to the servers; holding the LLM key |
-| **You (operator)** | | Adding servers; granting optional read groups; reviewing incidents; deciding and running fixes; tuning rules | |
+| **Investigator (AI)** | Control plane | Investigating high and critical incidents automatically, and others when an engineer asks, using the evidence plus live read-only tools on the affected servers; writing a structured report with two fix options; answering questions; preparing the steps for a fix when asked; staying within the spending limits | Running a command; changing anything itself; reading credentials |
+| **UI** | Control plane, bound to `127.0.0.1` | Showing the fleet, the apps, the incidents and the reports; acknowledging and resolving; chatting about an incident; recording which fix was done; approving the AI's steps (approvers only); marking noise; asking for rule and log-source changes and new servers, which the puller carries out | Being reachable from the network (use an SSH tunnel); connecting to the servers; holding the LLM key |
+| **You (operator)** | | Adding servers; granting optional read groups; allowing restarts per server; reviewing incidents; choosing fixes and doing them, or approving the AI's steps; tuning rules | |
 
 ## Features
 
@@ -145,7 +146,8 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | Structured report: summary, root cause with confidence, impact, how to fix it, timeline, evidence, open questions | ✅ |
 | **Two ways to fix it** in every report: usually A stops the impact now and B removes the cause; each with steps and exact commands, risk, how to undo it and how to check it worked, plus the AI's pick. You choose, and you do it | ✅ |
 | **What was tried**: say which option you did ("I did this", optionally with a note), that you fixed it another way, or what fixed it when you resolve. The control plane watches whether it holds (30 min, and the problem coming back within a day still counts against it) and writes it on the timeline | ✅ |
-| **Let the AI do it**: the AI checks the server and turns the chosen option into steps, shown with its note (what it changes, the risk, what is left for you). Nothing runs until an approver (`./fleet user approver NAME`) approves; the steps are checked again then, and again by the agent. Steps are only: holmes-fleet alert settings, and restarting an app the server allows (`./fleet install … --allow-restarts`, root's file, off by default; one restart per app per 5 min). The rest is left to the engineer, said plainly | ✅ (agent 0.3.0+) |
+| **Let the AI do it**: the AI checks the server and turns the chosen option into steps, shown with its note (what it changes, the risk, what is left for you). Nothing runs until an approver (`./fleet user approver NAME`) approves; the steps are checked again then, all together, and again by the agent. Steps are only: holmes-fleet alert settings, and restarting an app the server allows (`./fleet install … --allow-restarts`, root's file, off by default; one restart per app per 5 min). At most 5 steps. The rest is left to the engineer, said plainly | ✅ (agent 0.3.0+; user services 0.3.1+) |
+| Safe when things go wrong: steps not approved within an hour expire; an approval the puller couldn't act on within an hour isn't run; an approved plan can be cancelled until it runs; a restart cut short by the control plane stopping is reported, never repeated; options are only taken from the latest report | ✅ |
 | The AI is told what was tried on this incident and on similar ones (same server and app, 30 days) and whether it held, so it does not offer a fix that failed as if it were new; a restart is never offered as the way to remove the cause | ✅ |
 | Spending limits: one automatic investigation per incident, at most 6 an hour, a daily budget ($10, chat included); 30 LLM calls and 10 minutes per investigation or answer; engineers can always re-run | ✅ |
 | The LLM key is only in the investigator container; the puller and the UI never see it | ✅ |
@@ -160,11 +162,14 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | **Server overview**: CPU, memory, disk and swap now; the last hour of CPU and memory; every local disk; busiest apps; open incidents; system facts | ✅ (agent 0.2.0+) |
 | **Apps**: per server, grouped by Compose project, other containers, services and OS services; state, CPU, memory (against its limit), restarts, open incidents; search and "needs a look"; log sources and rules per app | ✅ · 📋 across servers |
 | **Incidents**: list with filters (open/resolved/all, severity, server, app) and search | ✅ · 📋 category and time filters |
-| **Incident detail**: report, timeline, charts around the trigger, logs with errors highlighted, chat | ✅ |
+| **Incident detail**: AI report with the two fix options as cards, evidence (charts around the trigger, logs with errors highlighted), activity timeline, chat | ✅ |
+| Fixes from the incident: "I did this", "fixed it another way", what fixed it when resolving; let the AI do it, with the steps, a countdown to approve, approve and cancel | ✅ |
 | Acknowledge, resolve, investigate / re-investigate, delete; who did it goes in the timeline | ✅ |
 | Mark as noise: the incident is resolved and its alerts stop opening incidents (still recorded, counted; undo any time) | ✅ |
 | Edit rules for a server and per app, stop watching an app, edit log sources; who changed what is listed | ✅ |
 | Add a server (compare its host key fingerprint first) and remove one | ✅ |
+| Each server's Agent tab: version, what it can't see and how to grant it, which apps the AI may restart | ✅ |
+| Works with the keyboard; follows the system's light or dark setting; works on a phone | ✅ |
 | Overview: open incidents, incidents per day, noisiest apps, time to resolve | 💤 |
 
 ### 9. Later
@@ -177,7 +182,7 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 | SSO login | 💤 |
 | Post-incident report export | 💤 |
 
-## What the system will not do
+## What it never does
 
 - **Change anything on a server you didn't allow.** It never kills, deletes or edits files. Fixes are offered to you as two options, and you run them, or let the AI run them once an approver approves. The AI can then change holmes-fleet's own alert settings, and restart only the apps root allowed on that server (none unless you ran `./fleet install … --allow-restarts`). It never writes a command that runs.
 - **Run as root**, or ask for root beyond the one-time install of a user and groups.
@@ -185,11 +190,13 @@ Nothing runs as root, the AI can only read, and servers need no new open ports.
 - **Send unmasked secrets** to the control plane or the LLM.
 - **Expose a network port** on the servers or the control plane.
 
-## Decisions (2026-12-22)
+## Decisions
 
 | Question | Decision |
 |---|---|
 | Detection defaults (including error burst: ≥ 10 errors/min and ≥ 5× the usual rate) | Keep the defaults above |
-| Retention on the control plane | **Incidents, reports and evidence are kept until someone deletes them.** Nothing expires automatically. The UI will offer delete. The servers' local spool is still capped (7 days / 500 MB), because it is only a buffer until the control plane pulls |
+| Retention on the control plane | **Incidents, reports and evidence are kept until someone deletes them.** Nothing expires automatically; delete is in the UI and the CLI. The servers' local spool is still capped (7 days / 500 MB), because it is only a buffer until the control plane pulls |
 | AI investigation | **Automatic only for high and critical incidents.** Medium and low incidents are recorded with their evidence, and an engineer can start an investigation on any incident with one click |
 | Where the UI runs | **Only on the control plane.** Servers run only the agent, with no UI and no web server |
+| Fixes | **The engineer decides.** Every report offers two ways; the engineer does one, or asks the AI to. The AI's steps run only after a named approver approves them (`./fleet user approver NAME`) |
+| LLM | Any LiteLLM model; free models (Gemini) are enough |

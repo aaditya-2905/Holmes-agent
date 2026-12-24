@@ -1,4 +1,4 @@
-Holmes Agent: local SRE assistant
+Holmes Fleet: an AI SRE for your Linux servers
 https://github.com/aaditya-2905/Holmes-agent
 
 This product is a modified version of HolmesGPT
@@ -29,7 +29,11 @@ Modifications to the upstream code:
   - Added:    holmes_fleet/ (fleet control plane) and tests/holmes_fleet/
   - Added:    local-sre/fleet-ui/ (fleet web UI)
   - Added:    fleet, docker-compose.fleet.yaml, local-sre/fleet.Dockerfile, fleet.env.example
-  - Added:    local-sre/FLEET_PLAN.md, local-sre/FLEET_FEATURES.md
+  - Added:    local-sre/fleet-install.sh (agent install from the control plane)
+  - Added:    local-sre/FLEET_GUIDE.md, local-sre/FLEET_PLAN.md,
+              local-sre/FLEET_FEATURES.md, local-sre/UPSTREAM.md
+  - Modified: .github/workflows/docker-dev-images.yaml (outside the upstream
+              repository, build the images without pushing them)
   - Replaced: README.md
 
 All other files are unmodified from upstream HolmesGPT.

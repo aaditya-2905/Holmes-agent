@@ -1,7 +1,11 @@
-# Holmes Local SRE
+# The local assistant (one machine)
 
-A web UI plus the Holmes agent, both in Docker, that investigates **this machine**
-(for servers, see [PRODUCTION.md](PRODUCTION.md)):
+> To watch several servers from one place, with incidents, AI reports and fixes, use
+> **Holmes Fleet**: see the [README](../README.md) and the [operator guide](FLEET_GUIDE.md).
+> This page is about the chat assistant for a single machine.
+
+A web UI plus an AI agent, both in Docker, that investigates **this machine** when you ask it
+(for one server, see [PRODUCTION.md](PRODUCTION.md)):
 processes, CPU/memory/IO pressure, disks, systemd services, the system journal, the network
 path (interfaces, DNS, gateway, traceroute, TLS, HTTP) and Docker containers. It uses
 read-only tools, and anything outside the allow list needs your approval in the UI.
@@ -16,8 +20,8 @@ cp .env.example .env            # first time only: set OPENROUTER_API_KEY (or an
 docker compose up -d --build    # later: just `docker compose up -d`
 ```
 
-Open **http://127.0.0.1:8088** (agent API on 5050). Both bind to `127.0.0.1` only. Port 8080
-is taken by Jenkins on this machine, which is why the UI defaults to 8088.
+Open **http://127.0.0.1:8088** (agent API on 5050). Both bind to `127.0.0.1` only. If 8088 is
+taken, set `UI_PORT` in `.env` and run `docker compose up -d`.
 
 `local-sre/setup.sh` is optional. On another machine it fills `DOCKER_GID` and `JOURNAL_GID`
 in `.env`, and it copies `~/.kube/config` to `local-sre/.kube/config` so the Kubernetes tools
@@ -47,12 +51,20 @@ of their listed apps (HTTP 403), so use the paid `thinkingmachines/inkling` if y
 | `config.prod.yaml` | Agent config for the production stack (same allow list, no `internet` toolset) |
 | `server-setup.sh` | Production setup: keys, UI users, group IDs, read-only kubeconfig |
 | `k8s/holmes-readonly-rbac.yaml` | Read-only Kubernetes identity (no Secrets) for the production stack |
-| `FLEET_PLAN.md` | Fleet SRE design (control plane + one node agent per server) and build phases |
-| `FLEET_FEATURES.md` | Fleet SRE features, responsibilities of each part, and status (draft) |
-| `../holmes_fleet/` | Fleet control plane: servers, SSH puller, incidents, store, AI investigator and chat, UI server and logins (`../fleet` runs it in containers; AI settings in `../fleet.env`) |
-| `fleet-ui/` | Fleet UI (Preact + Vite): incidents, incident detail with report, chat and evidence, servers and apps. Built into the fleet image; `npm run dev` for live reload against a running `holmes-fleet ui` |
-| `fleet.Dockerfile` | Image for the fleet control plane: puller, investigator and UI (used by `../docker-compose.fleet.yaml`) |
-| `../holmes_node/` | Fleet node agent: non-root discovery, detection, evidence capture and the SSH endpoint for the control plane (`python3 -m holmes_node`; install with `sh holmes_node/install.sh`) |
+| `UPSTREAM.md` | Every file this repository adds to or changes in HolmesGPT |
+
+**Holmes Fleet** files, for reference:
+
+| Path | What it is |
+|---|---|
+| `FLEET_GUIDE.md` | Operator guide: setup, adding servers, going live, daily use, AI fixes, troubleshooting |
+| `FLEET_FEATURES.md` | Features, what each part does and never does, and status |
+| `FLEET_PLAN.md` | Design and build phases |
+| `../holmes_fleet/` | Control plane: servers, SSH puller, incidents, fixes and plans, store, AI investigator and chat, UI server and logins (`../fleet` runs it in containers; AI settings in `../fleet.env`) |
+| `fleet-ui/` | Fleet UI (Preact + Vite). Built into the fleet image; `npm run dev` for live reload against a running `holmes-fleet ui` |
+| `fleet.Dockerfile` | Image for the control plane: puller, investigator and UI (used by `../docker-compose.fleet.yaml`) |
+| `fleet-install.sh` | `./fleet install`: installs or upgrades the agent on a server and adds it |
+| `../holmes_node/` | Server agent: non-root discovery, detection, evidence capture, the Docker gateway, allowed restarts and the SSH endpoint for the control plane (`python3 -m holmes_node`) |
 
 Edits to `config.yaml` or `toolsets/` take effect on `docker compose restart agent` from the repo root (they are mounted).
 UI or agent code changes need `docker compose up -d --build`.

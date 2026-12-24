@@ -9,6 +9,11 @@ machines that run real workloads.
 One agent runs **per server** and investigates the server it runs on. There's no central
 agent that reaches into other machines.
 
+> To watch many servers from one place instead, with incidents opened on their own, AI reports
+> and fixes, use **Holmes Fleet**: see the [README](../README.md) and the
+> [operator guide](FLEET_GUIDE.md). It installs a small non-root agent on each server and needs
+> no Docker there.
+
 ## What's different from the workstation stack
 
 | | Workstation (`docker-compose.yaml`) | Server (`docker-compose.prod.yaml`) |
