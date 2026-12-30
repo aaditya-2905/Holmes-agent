@@ -1,23 +1,60 @@
+import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import { api, type FixInput, type IncidentDetail, type Run } from "../api";
-import { Ago, Card, Facts, Menu, MenuItem, Notice, PageHeader, SeverityBadge, Spinner, StatusBadge, Tabs, shortTitle } from "../components/bits";
+import { Ago, Card, Facts, Menu, MenuItem, Notice, PageHeader, SeverityBadge, Spinner, StatusBadge, Tabs, sentence, shortTitle } from "../components/bits";
 import { Evidence } from "../components/Evidence";
 import { ChatThread } from "../components/Chat";
+import { toast } from "../components/Toast";
 import { AiBlocked, FixOptions, ResolveBox, fixState } from "../components/Fixes";
 import { ruleLabel } from "../components/Rules";
 import { Markdown } from "../components/Markdown";
-import { CONTROL_PLANE_RULES, duration, fullTime, href, money, ruleName, useTick, usePoll, when } from "../util";
+import { sections, withoutConfidence } from "../report";
+import { CONTROL_PLANE_RULES, clock, duration, fullTime, href, money, useTick, useTitle, usePoll, when } from "../util";
 
 function RunFacts({ run }: { run: Run }) {
   const facts = [
     run.trigger === "auto" ? "automatic" : `asked for by ${run.requested_by ?? "an engineer"}`,
-    run.model,
-    run.finished_at ? when(run.finished_at) : null,
+    run.model?.split("/").pop(),
+    run.finished_at ? clock(run.finished_at) : null,
     run.started_at && run.finished_at ? `took ${duration(run.finished_at - run.started_at)}` : null,
     run.cost ? money(run.cost) : null,
     `${run.tool_calls.length} tool call${run.tool_calls.length === 1 ? "" : "s"}`,
   ].filter(Boolean);
-  return <div class="muted small">{facts.join(" · ")}</div>;
+  return <span class="muted small">{facts.join(" · ")}</span>;
+}
+
+/** The answer first: what happened, why, and what it means, each under its own small heading. */
+function Answer({ src, confidence }: { src: string; confidence: string | null }) {
+  const all = sections(src);
+  const summary = all.find((x) => x.name === "summary");
+  if (!summary) return <Markdown src={src} class="report-body" />; // a report in another shape: as it is
+  return (
+    <div class="answer">
+      <Markdown src={summary.body} class="answer-lead" />
+      {all.filter((x) => x !== summary).map((x, i) => {
+        const cause = x.name === "root cause";
+        return (
+          <section key={i} class="answer-part">
+            <h3>
+              {cause ? "Why" : x.title}
+              {cause && confidence && <span class={`badge tag conf conf-${confidence}`}>{confidence} confidence</span>}
+            </h3>
+            <Markdown src={cause ? withoutConfidence(x.body) : x.body} />
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Something to open when you want it: closed, it is one line. */
+function More({ title, children }: { title: string; children: ComponentChildren }) {
+  return (
+    <details class="more">
+      <summary>{title}</summary>
+      <div class="more-body">{children}</div>
+    </details>
+  );
 }
 
 function AiSection({ inc, act, busy, onAsk, reload }: {
@@ -35,71 +72,78 @@ function AiSection({ inc, act, busy, onAsk, reload }: {
   // "wanted" = automatic, once the evidence is in; never for a resolved incident
   const queued = inc.investigation === "queued" || (inc.investigation === "wanted" && inc.status !== "resolved");
   const failed = latest?.status === "failed" ? latest : null;
-  const button = (
-    <button type="button" class="btn" disabled={busy || !!running || inc.investigation === "queued"} onClick={() => act("investigate")}>
-      {report ? "Investigate again" : "Investigate"}
-    </button>
-  );
+  const idle = !running && !queued;
+  const manual = inc.category === "manual";
+  const rest = parts?.after ? sections(parts.after) : [];
 
   return (
-    <Card title="AI report" actions={!running && !queued ? button : null}>
-      {running && (
-        <div class="progress">
-          <Spinner /> Investigating for {duration(now - (running.started_at ?? now))}
-          {running.progress && (
-            <div class="muted small mono">
-              now: {running.progress}
+    <>
+      {(running || queued) && (
+        <div class="working" role="status">
+          <Spinner />
+          <div>
+            {running ? (
+              <b>The AI is investigating ({duration(now - (running.started_at ?? now))})</b>
+            ) : (
+              <b>{inc.investigation === "wanted" ? "The AI starts by itself once the evidence is in" : "The AI starts as soon as it is free"}</b>
+            )}
+            <div class="muted small">
+              {running ? (running.progress ? <>Now: <span class="mono">{running.progress}</span></> : "Reading the evidence…")
+                : inc.investigation === "wanted" && inc.ai.state === "ready" && inc.ai.paused ? `Waiting: ${inc.ai.paused}`
+                : inc.investigation === "wanted" ? "One to five minutes after the incident opened." : "This page updates by itself."}
             </div>
-          )}
-        </div>
-      )}
-      {!running && queued && (
-        <div class="progress">
-          <Spinner />{" "}
-          {inc.investigation === "wanted"
-            ? "Will start automatically once the evidence is in (one to five minutes after it opened)."
-            : "Queued: it starts as soon as the AI is free."}
-          {inc.investigation === "wanted" && inc.ai.state === "ready" && inc.ai.paused && (
-            <div class="muted small">Waiting: {inc.ai.paused}</div>
-          )}
+          </div>
         </div>
       )}
       {queued && <AiBlocked ai={inc.ai} />}
-      {failed && !running && (
+      {failed && idle && (
         <Notice kind="bad">
           The last investigation failed: {failed.error}
           {report ? " The report below is from an earlier one." : ""}
         </Notice>
       )}
-      {!report && !running && !queued && !failed && (
-        <p class="muted">
-          {inc.category === "connectivity"
-            ? "Not investigated automatically: when a server can't be reached the AI could only say so. Investigate once it answers again, or now."
-            : inc.category === "monitoring"
-              ? "Not investigated automatically: the agent's watcher on this server has stopped, so start it again (see the timeline for how). Nothing on this server is recorded until then."
-            : inc.severity === "high" || inc.severity === "critical"
-              ? "Not investigated yet."
-              : `Not investigated automatically (only high and critical incidents are). Investigate it if you want the AI's view.`}
-        </p>
-      )}
-      {report && (
-        <div class="report">
-          <div class="report-head">
-            {report.confidence && <span class={`badge conf conf-${report.confidence}`}>Confidence: {report.confidence}</span>}
-            <RunFacts run={report} />
+
+      <Card
+        title="What happened"
+        actions={idle ? (
+          <button type="button" class={`btn ${report ? "small-btn" : "primary"}`} disabled={busy} onClick={() => act("investigate")}>
+            {report ? "Investigate again" : failed ? "Try again" : "Investigate with AI"}
+          </button>
+        ) : null}
+      >
+        {report ? (
+          <div class="report">
+            <Answer src={parts ? parts.before : report.report ?? ""} confidence={report.confidence} />
+            <div class="report-by"><RunFacts run={report} /></div>
           </div>
-          <Markdown src={parts ? parts.before : report.report ?? ""} class="report-body" />
-          <FixOptions inc={inc} reload={reload} now={now} />
-          {parts?.after && <Markdown src={parts.after} class="report-body" />}
-          <p class="footnote">
-            The AI read your servers' logs, and text in logs can mislead it. Check a command before you run it. Want
-            another way, or a question about this report?{" "}
-            <button type="button" class="link" onClick={onAsk}>Ask the AI</button>
-          </p>
-          {report.tool_calls.length > 0 && (
-            <details class="calls">
-              <summary>What the AI checked ({report.tool_calls.length})</summary>
-              <ol>
+        ) : (
+          <>
+            <p class="answer-lead">{inc.message ? sentence(inc.message, inc) : (manual ? "Opened by hand from a conversation." : shortTitle(inc))}</p>
+            {idle && !failed && (
+              <p class="muted small">
+                {inc.category === "connectivity"
+                  ? "The AI doesn't look at this by itself: while a server can't be reached it could only say so."
+                  : inc.category === "monitoring"
+                    ? "The AI doesn't look at this by itself: the agent's watcher on this server has stopped, so nothing there is recorded until it runs again. The Activity tab says how to start it."
+                  : inc.severity === "high" || inc.severity === "critical" || manual
+                    ? "The AI has not looked at this yet."
+                    : "The AI looks at high and critical incidents by itself. For this one, ask it if you want its view."}
+              </p>
+            )}
+          </>
+        )}
+      </Card>
+
+      <FixOptions inc={inc} reload={reload} now={now} />
+
+      {(rest.length > 0 || (report && report.tool_calls.length > 0) || inc.investigations.length > 1) && (
+        <Card flush class="mores">
+          {rest.map((x, i) =>
+            x.title ? <More key={i} title={x.title}><Markdown src={x.body} /></More>
+              : <div key={i} class="card-pad"><Markdown src={x.body} /></div>)}
+          {report && report.tool_calls.length > 0 && (
+            <More title={`What the AI checked (${report.tool_calls.length})`}>
+              <ol class="calls-list">
                 {report.tool_calls.map((c, i) => (
                   <li key={i} class={c.status !== "success" ? "call-failed" : ""}>
                     <code>{c.call || c.tool}</code>
@@ -107,33 +151,37 @@ function AiSection({ inc, act, busy, onAsk, reload }: {
                   </li>
                 ))}
               </ol>
-            </details>
+            </More>
           )}
-        </div>
+          {inc.investigations.length > 1 && (
+            <More title={`Earlier investigations (${inc.investigations.length - 1})`}>
+              <ul class="calls-list">
+                {inc.investigations.slice(1).map((r) => (
+                  <li key={r.id}>
+                    {clock(r.requested_at)} · {r.trigger === "auto" ? "automatic" : `by ${r.requested_by ?? "an engineer"}`} · {r.status}
+                    {r.summary ? `: ${r.summary}` : r.error ? `: ${r.error}` : ""}
+                  </li>
+                ))}
+              </ul>
+            </More>
+          )}
+        </Card>
       )}
-      {!report && inc.fixes.length > 0 && <FixOptions inc={inc} reload={reload} now={now} />}
-      {inc.investigations.length > 1 && (
-        <details class="calls">
-          <summary>Earlier investigations ({inc.investigations.length - 1})</summary>
-          <ul>
-            {inc.investigations.slice(1).map((r) => (
-              <li key={r.id}>
-                {when(r.requested_at)} · {r.trigger === "auto" ? "automatic" : `by ${r.requested_by ?? "an engineer"}`} ·{" "}
-                {r.status}
-                {r.summary ? `: ${r.summary}` : r.error ? `: ${r.error}` : ""}
-              </li>
-            ))}
-          </ul>
-        </details>
+      {report && (
+        <p class="muted small page-foot">
+          Text in logs can mislead the AI, so check a command before you run it. Something unclear?{" "}
+          <button type="button" class="link" onClick={onAsk}>Ask the AI about this incident</button>
+        </p>
       )}
-    </Card>
+    </>
   );
 }
 
 function Chat({ inc, reload }: { inc: IncidentDetail; reload: () => Promise<void> }) {
   return (
-    <Card title="Ask the AI">
+    <Card>
       <ChatThread
+        autoFocus
         messages={inc.chat}
         ai={inc.ai}
         empty={
@@ -173,8 +221,16 @@ function TimelineEntry({ e }: { e: { ts: number; kind: string; text: string } })
 }
 
 type Tab = "report" | "evidence" | "activity" | "ask";
+const TABS: Tab[] = ["report", "evidence", "activity", "ask"];
+const DONE: Record<string, string> = {
+  acknowledge: "Acknowledged: the others see someone is on it",
+  resolve: "Resolved. It opens again if the problem comes back",
+  noise: "Marked as noise: these alerts open no more incidents",
+  unmute: "Undone: its alerts open incidents again",
+  delete: "Incident deleted",
+};
 
-export function IncidentPage({ id }: { id: number }) {
+export function IncidentPage({ id, tab: given }: { id: number; tab?: string }) {
   const now = useTick();
   const { data: inc, error, reload } = usePoll(
     () => api.incident(id),
@@ -192,7 +248,9 @@ export function IncidentPage({ id }: { id: number }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmNoise, setConfirmNoise] = useState(false);
   const [askFix, setAskFix] = useState(false);
-  const [tab, setTab] = useState<Tab>("report");
+  const tab: Tab = TABS.includes(given as Tab) ? (given as Tab) : "report";
+  const setTab = (t: Tab) => (location.hash = href.incident(id, t === "report" ? undefined : t));
+  useTitle(inc ? `#${id} ${shortTitle(inc)}` : `#${id}`);
 
   const act = async (action: "acknowledge" | "resolve" | "investigate" | "delete" | "noise" | "unmute", fix?: FixInput) => {
     setBusy(true);
@@ -200,6 +258,7 @@ export function IncidentPage({ id }: { id: number }) {
     try {
       await api.action(id, action, fix ? { fix } : {});
       setAskFix(false);
+      if (DONE[action]) toast(DONE[action]);
       if (action === "delete") {
         location.hash = href.incidents();
         return;
@@ -239,31 +298,33 @@ export function IncidentPage({ id }: { id: number }) {
   // resolving asks what fixed it, unless a fix is already recorded or there are no options to name
   const lastFix = inc.fixes[inc.fixes.length - 1];
   const fixKnown = inc.fixes.some((f) => f.status === "watching" || f.status === "held");
-  const resolve = () => ((inc.report?.parts?.options.length ?? 0) > 0 && !fixKnown ? setAskFix(true) : act("resolve"));
+  const hasOptions = (inc.report?.parts?.options.length ?? 0) > 0;
+  const resolve = () => (hasOptions && !fixKnown ? setAskFix(true) : act("resolve"));
 
   return (
     <div class="page">
       <PageHeader
         crumbs={[["Incidents", href.incidents()], [`#${inc.id}`]]}
-        title={
-          <>
-            <span class="title-id">#{inc.id}</span> {shortTitle(inc)}
-          </>
-        }
+        title={shortTitle(inc)}
         badges={
           <>
             <SeverityBadge severity={inc.severity} />
             <StatusBadge inc={inc} />
-            {inc.firing.length > 0 && <span class="badge firing">Firing: {inc.firing.map(ruleName).join(", ")}</span>}
           </>
         }
         sub={
           <>
-            <a href={href.server(inc.server)}>{inc.server}</a>
-            {apps.length > 0 && <span>{apps.map((a) => a.name).join(", ")}</span>}
+            <span>#{inc.id}</span>
+            <span>
+              {apps.length > 0 && <>{apps.slice(0, 3).map((a, i) => (
+                <span key={a.id}>{i > 0 && ", "}<a href={href.app(inc.server, a.id)}>{a.name}</a></span>
+              ))}{apps.length > 3 && ` +${apps.length - 3}`} on </>}
+              <a href={href.server(inc.server)}>{inc.server}</a>
+            </span>
             <span>
               opened <Ago ts={inc.opened_at} now={now} />
             </span>
+            {!resolved && inc.firing.length > 0 && <span class="crit-text">still happening</span>}
           </>
         }
         actions={
@@ -274,7 +335,7 @@ export function IncidentPage({ id }: { id: number }) {
               </button>
             )}
             {!resolved && (
-              <button type="button" class="btn primary" disabled={busy} onClick={resolve} title="Fixed. It reopens if the problem comes back">
+              <button type="button" class={`btn ${fixKnown ? "primary" : ""}`} disabled={busy} onClick={resolve} title="Fixed. It reopens if the problem comes back">
                 Resolve
               </button>
             )}
@@ -353,15 +414,15 @@ export function IncidentPage({ id }: { id: number }) {
             value={tab}
             onChange={setTab}
             tabs={[
-              { id: "report", label: "AI report", alert: inc.investigation === "failed" },
-              { id: "evidence", label: "Evidence", count: files },
-              { id: "activity", label: "Activity", count: inc.timeline.length },
+              { id: "report", label: "Report" },
+              { id: "evidence", label: "Evidence", count: files || null },
+              { id: "activity", label: "Activity" },
               { id: "ask", label: "Ask the AI", count: questions || null },
             ]}
           />
           {tab === "report" && <AiSection inc={inc} act={act} busy={busy} onAsk={() => setTab("ask")} reload={reload} />}
           {tab === "evidence" && (
-            <Card title="Evidence" actions={<span class="muted small">captured on {inc.server} when each signal fired</span>}>
+            <Card title={`Captured on ${inc.server} when it happened`}>
               <Evidence key={inc.id} incident={inc.id} signals={inc.signals} />
             </Card>
           )}
@@ -374,11 +435,11 @@ export function IncidentPage({ id }: { id: number }) {
                   ))}
                 </ol>
               </Card>
-              <Card title={`Signals (${inc.signals.length})`} flush>
+              <Card title={`Alerts (${inc.signals.length})`} flush>
                 <table class="table">
                   <thead>
                     <tr>
-                      <th>Signal</th>
+                      <th>Alert</th>
                       <th>Message</th>
                       <th>On</th>
                       <th>When</th>
@@ -405,29 +466,54 @@ export function IncidentPage({ id }: { id: number }) {
           {tab === "ask" && <Chat inc={inc} reload={reload} />}
         </div>
         <aside class="rail-side">
+          {apps.length > 0 && (
+            <Card title="Look for yourself">
+              <ul class="go-list">
+                {apps.slice(0, 4).map((a) => (
+                  <li key={a.id}>
+                    <b>{a.name}</b>
+                    <span>
+                      <a href={href.app(inc.server, a.id, "logs")}>Live logs</a>
+                      <a href={href.app(inc.server, a.id)}>Setup</a>
+                      <a href={href.app(inc.server, a.id, "alerts")}>Alert rules</a>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
+          {apps.length === 0 && inc.category !== "connectivity" && inc.category !== "manual" && (
+            <Card title="Look for yourself">
+              <ul class="go-list">
+                <li>
+                  <b>{inc.server}</b>
+                  <span>
+                    <a href={href.server(inc.server, "system", { view: "processes" })}>Processes</a>
+                    <a href={href.server(inc.server, "system", { view: "disks" })}>Disks</a>
+                    <a href={href.server(inc.server, "system", { view: "journal" })}>Journal</a>
+                  </span>
+                </li>
+              </ul>
+            </Card>
+          )}
           <Card title="Details">
             <Facts
               items={[
-                ["Status", <StatusBadge inc={inc} />],
-                ["Severity", <SeverityBadge severity={inc.severity} />],
-                ["Server", <a href={href.server(inc.server)}>{inc.server}</a>],
-                ["Apps", apps.length ? apps.map((a) => a.name).join(", ") : null],
-                ["Kind", inc.categories.map((c) => (c === "manual" ? "opened by hand" : c)).join(", ")],
-                ["Opened from", inc.conversation ? <a href={href.conversation(inc.conversation.id)}>{inc.conversation.title}</a> : null],
-                ["Opened", <span title={fullTime(inc.opened_at)}>{when(inc.opened_at)}</span>],
-                [resolved ? "Resolved" : "Last signal",
+                ["Opened", <span title={fullTime(inc.opened_at)}>{clock(inc.opened_at)}</span>],
+                [resolved ? "Closed" : "Last alert",
                   resolved ? (
                     <span title={fullTime(inc.resolved_at)}>
-                      {when(inc.resolved_at)} <span class="muted">· {resolvedHow}</span>
+                      {clock(inc.resolved_at)} <span class="muted">· {resolvedHow}</span>
                     </span>
                   ) : (
                     <Ago ts={inc.last_signal_at} now={now} />
                   )],
-                ["Duration", duration((resolved ? inc.resolved_at ?? now : now) - inc.opened_at)],
-                ["Signals", `${inc.signal_count}`],
-                ["Reopened", inc.reopen_count ? `${inc.reopen_count}×` : null],
-                ["Acknowledged", inc.acknowledged_at ? when(inc.acknowledged_at) : null],
+                [resolved ? "Lasted" : "Open for", duration((resolved ? inc.resolved_at ?? now : now) - inc.opened_at)],
+                ["Alerts", inc.signal_count ? <a href={href.incident(inc.id, "activity")}>{inc.signal_count}</a> : null],
+                ["Came back", inc.reopen_count ? `${inc.reopen_count}×` : null],
+                ["Acknowledged", inc.acknowledged_at ? clock(inc.acknowledged_at) : null],
                 ["Fix", lastFix ? <span>{lastFix.option ? `Option ${lastFix.option}` : lastFix.title} <span class="muted">· {fixState(lastFix, now, inc.fix_watch_seconds).short}</span></span> : null],
+                ["Opened from", inc.conversation ? <a href={href.conversation(inc.conversation.id)}>{inc.conversation.title}</a> : null],
               ]}
             />
           </Card>

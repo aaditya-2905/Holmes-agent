@@ -1,6 +1,6 @@
 import type { ServerDetail } from "../api";
 import { duration, href, size, when } from "../util";
-import { Ago, Card, Command, Facts, Notice, SeverityBadge, StatusBadge, shortTitle } from "./bits";
+import { Card, Command, Facts, IncidentRow, Notice } from "./bits";
 import { Chart, type Point } from "./Chart";
 import { Gauge, isUp, limit, Meter, olderAgent, pct } from "./Usage";
 
@@ -25,7 +25,13 @@ function UpdateHint({ s, cmd }: { s: ServerDetail; cmd: string }) {
 export function DiskTable({ s }: { s: ServerDetail }) {
   const u = s.usage;
   const st = s.settings;
-  if (!u) return <p class="muted card-pad">Comes with the updated agent.</p>;
+  if (!u) {
+    return (
+      <p class="muted card-pad">
+        {s.watcher && s.watcher !== "running" ? "Not measured: the agent's watcher isn't running." : "Comes with a newer agent."}
+      </p>
+    );
+  }
   if (u.disks.length === 0) return <p class="muted card-pad">No local disks found.</p>;
   return (
     <table class="table">
@@ -67,7 +73,6 @@ export function Overview({ s, now, cmd }: { s: ServerDetail; now: number; cmd: s
     .sort((a, b) => (b.memory_bytes ?? 0) - (a.memory_bytes ?? 0))
     .slice(0, 6);
   const open = s.incidents.filter((i) => i.status !== "resolved");
-  const recent = (open.length ? open : s.incidents).slice(0, 5);
   const memUsed = u?.mem_total_bytes != null && u.mem_available_bytes != null ? u.mem_total_bytes - u.mem_available_bytes : null;
   const series = (values: (number | null)[]): Point[] => {
     const end = u?.at ?? now;
@@ -86,7 +91,18 @@ export function Overview({ s, now, cmd }: { s: ServerDetail; now: number; cmd: s
         </Notice>
       )}
       {stale && u?.at && (
-        <Notice kind="warn">These figures are from {when(u.at)}, the last time {s.name} could be pulled.</Notice>
+        <Notice kind="warn">These figures are from {when(u.at)}, the last time {s.name} could be read.</Notice>
+      )}
+
+      {open.length > 0 && (
+        <Card flush title={open.length === 1 ? "1 open incident" : `${open.length} open incidents`}
+          actions={open.length > 3 ? <a href={href.server(s.name, "incidents")}>All {open.length} →</a> : undefined}>
+          <div class="inc-list bare">
+            {open.slice(0, 3).map((inc) => (
+              <IncidentRow key={inc.id} inc={inc} now={now} showServer={false} />
+            ))}
+          </div>
+        </Card>
       )}
 
       {u && (
@@ -117,11 +133,11 @@ export function Overview({ s, now, cmd }: { s: ServerDetail; now: number; cmd: s
           flush
           title="Busiest apps"
           actions={
-            <a href={href.server(s.name, "apps")}>All {apps.length} apps →</a>
+            <a href={href.server(s.name, "apps")}>{apps.length > 1 ? `All ${apps.length} apps →` : "Apps →"}</a>
           }
         >
           {busiest.length === 0 ? (
-            <p class="muted card-pad">{s.inventory_at ? "No app uses anything measurable yet." : "Not pulled yet."}</p>
+            <p class="muted card-pad">{s.inventory_at ? "No app uses anything measurable yet." : "Not read yet."}</p>
           ) : (
             <table class="table">
               <thead>
@@ -148,49 +164,17 @@ export function Overview({ s, now, cmd }: { s: ServerDetail; now: number; cmd: s
           )}
         </Card>
 
-        <Card
-          flush
-          title={open.length ? `Open incidents (${open.length})` : "Recent incidents"}
-          actions={
-            s.incidents.length > 0 ? (
-              <a href={href.server(s.name, "incidents")}>All →</a>
-            ) : undefined
-          }
-        >
-          {recent.length === 0 ? (
-            <p class="muted card-pad">None so far.</p>
-          ) : (
-            <ul class="mini-list">
-              {recent.map((inc) => (
-                <li key={inc.id}>
-                  <a href={href.incident(inc.id)}>
-                    <SeverityBadge severity={inc.severity} />
-                    <span class="mini-title">
-                      <span class="inc-id">#{inc.id}</span>
-                      {shortTitle(inc)}
-                    </span>
-                    <span class="mini-meta">
-                      <StatusBadge inc={inc} />
-                      <Ago ts={inc.opened_at} now={now} />
-                    </span>
-                  </a>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
-
         </div>
         <div class="overview-side">
         <Card flush title="Disks" actions={<a href={href.server(s.name, "system", { view: "disks" })}>What takes the space →</a>}>
           <DiskTable s={s} />
         </Card>
 
-        <Card title="System">
+        <Card title="About this server">
           <Facts
             items={[
               ["Host name", s.hostname],
-              ["Operating system", s.os],
+              ["System", s.os],
               ["Kernel", [s.kernel, s.arch].filter(Boolean).join(" · ")],
               ["CPUs", s.cpus],
               ["Memory", s.memory_bytes != null ? size(s.memory_bytes) : null],
@@ -204,8 +188,7 @@ export function Overview({ s, now, cmd }: { s: ServerDetail; now: number; cmd: s
                   </>
                 ) : null,
               ],
-              ["Last pull", <Ago ts={s.last_ok_at} now={now} />],
-            ]}
+                          ]}
           />
         </Card>
         </div>

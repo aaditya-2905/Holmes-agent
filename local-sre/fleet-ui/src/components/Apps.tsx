@@ -34,6 +34,9 @@ export function shortImage(image: string): string {
 
 /** The container runtime's start time, in the browser's time zone; as given when it doesn't parse. */
 export function startedAt(value: string): string {
+  // systemd's "Wed 2026-12-30 10:22:39 IST": a zone's short name can't be converted, so it is kept, without the clutter
+  const unit = value.match(/^[A-Z][a-z]{2} (\d{4}-\d\d-\d\d \d\d:\d\d):\d\d (\S+)$/);
+  if (unit) return `${unit[1]} ${unit[2]}`;
   const t = Date.parse(value);
   return Number.isNaN(t) ? value : new Date(t).toLocaleString();
 }
@@ -279,7 +282,7 @@ function AppRow({ a, s, group }: { a: App; s: ServerDetail; group: Group }) {
           <span class="muted">–</span>
         )}
       </td>
-      <td class="num">{a.restart_count ?? <span class="muted">–</span>}</td>
+      <td class="num">{a.restart_count || <span class="muted">{a.restart_count === 0 ? 0 : "–"}</span>}</td>
       <td class="num">
         {a.open_incidents ? (
           <a class="num-link hot" href={href.incidents({ server: s.name, app: a.id })} onClick={(e) => e.stopPropagation()}>
@@ -288,6 +291,11 @@ function AppRow({ a, s, group }: { a: App; s: ServerDetail; group: Group }) {
         ) : (
           <span class="muted">0</span>
         )}
+      </td>
+      <td class="row-go">
+        <a href={href.app(s.name, a.id, "logs")} onClick={(e) => e.stopPropagation()} aria-label={`${a.name}'s logs`}>
+          Logs
+        </a>
       </td>
     </tr>
   );
@@ -307,7 +315,7 @@ function GroupRows({ g, s, collapsed, toggle }: {
     <tbody class="app-group">
       <tr class="group-row clickable" onClick={toggle} aria-expanded={!collapsed} tabIndex={0}
         onKeyDown={(e) => onKey(e, toggle)}>
-        <td colSpan={6}>
+        <td colSpan={7}>
           <div class="group-head">
             <span class={`caret ${collapsed ? "" : "open"}`} aria-hidden="true" />
             <span class="group-title">{g.title}</span>
@@ -374,7 +382,7 @@ export function AppsTab({ s }: { s: ServerDetail }) {
         <input
           type="search"
           class="search"
-          placeholder="Search name, image, project or unit"
+          placeholder="Filter by name, image, project or unit"
           value={text}
           onInput={(e) => setText((e.target as HTMLInputElement).value)}
         />
@@ -385,15 +393,14 @@ export function AppsTab({ s }: { s: ServerDetail }) {
           </label>
         )}
         <span class="toolbar-end muted small">
-          {s.inventory_at ? `Apps found ${when(s.inventory_at)}` : ""}
-          {s.usage?.at ? ` · usage ${when(s.usage.at)}` : ""}
+          {s.inventory_at ? `As of ${when(s.usage?.at ?? s.inventory_at)}` : ""}
         </span>
       </div>
 
       <Card flush>
         {groups.length === 0 ? (
           <p class="muted card-pad">
-            {!s.inventory_at ? "Not pulled yet." : show === "attention" && !q ? "Nothing needs a look." : filtered ? "No app matches." : "No apps found."}
+            {!s.inventory_at ? "Not read yet." : show === "attention" && !q ? "Nothing needs a look." : filtered ? "No app matches." : "No apps found."}
           </p>
         ) : (
           <div class="table-wrap">
@@ -405,6 +412,7 @@ export function AppsTab({ s }: { s: ServerDetail }) {
                 <col class="w-mem" />
                 <col class="w-num" />
                 <col class="w-num" />
+                <col class="w-go" />
               </colgroup>
               <thead>
                 <tr>
@@ -414,6 +422,7 @@ export function AppsTab({ s }: { s: ServerDetail }) {
                   <th>Memory</th>
                   <th class="num">Restarts</th>
                   <th class="num">Incidents</th>
+                  <th><span class="sr-only">Go to</span></th>
                 </tr>
               </thead>
               {groups.map((g) => (
@@ -423,7 +432,7 @@ export function AppsTab({ s }: { s: ServerDetail }) {
           </div>
         )}
         <p class="muted small card-foot">
-          Select an app for its details, live logs, files and alert rules. CPU is a share of the whole server.
+          CPU is a share of the whole server.
         </p>
       </Card>
     </>

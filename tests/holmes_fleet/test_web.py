@@ -311,6 +311,8 @@ def test_incident_list_and_filters(ui, fleet):
     first = body["incidents"][0]
     assert first["title"] == "web-01: api ran out of memory (OOM kill)"
     assert first["subjects"] == [{"kind": "app", "id": "docker:api", "name": "api"}]
+    fired = {s["message"] for s in incidents.signals_of(store, 1)}
+    assert first["message"] in fired  # what happened, for the row, before there is a report
 
     def ids(**q):
         qs = "&".join(f"{k}={v}" for k, v in q.items())
@@ -418,6 +420,29 @@ def test_servers(ui, fleet):
     assert c.json("GET", "/api/servers/nope")[0] == 404
     assert web01["usage"] is None and apps["docker:api"]["project"] is None  # an older agent: no usage
     assert detail["agent_latest"] == holmes_node.__version__ != "0.1.0"
+
+
+def test_the_row_says_what_fired_not_that_it_cleared(ui, fleet):
+    store, _ = fleet
+    _, c = ui
+    c.login()
+    before = c.json("GET", "/api/incidents/2")[1]["message"]
+    with store.tx() as db:
+        db.execute("INSERT INTO signals SELECT server, 'cleared-1', seq+100, ts+60, rule, 'resolved', severity, "
+                   "subject_kind, subject_id, subject_name, fingerprint, 'back to normal', repeat_of, evidence, "
+                   "evidence_synced_at, data, received_at, incident_id FROM signals WHERE incident_id=2 LIMIT 1")
+    assert before and c.json("GET", "/api/incidents/2")[1]["message"] == before
+    assert c.json("GET", "/api/servers/db-01")[1]["incidents"][-1]["message"] == before
+
+
+def test_every_app_can_be_found(ui, fleet):
+    _, c = ui
+    assert c.json("GET", "/api/apps")[0] == 401
+    c.login()
+    apps = c.json("GET", "/api/apps")[1]["apps"]
+    assert {(a["server"], a["id"], a["name"], a["state"], a["role"]) for a in apps} == {
+        ("web-01", "docker:api", "api", "running", "app"),
+        ("web-01", "systemd:system:cron.service", "cron", "running", "system")}
 
 
 def test_server_usage_and_projects(ui, fleet):

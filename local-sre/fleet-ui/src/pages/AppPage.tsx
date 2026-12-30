@@ -7,7 +7,7 @@ import { FileBrowser, parentPath } from "../components/Files";
 import { LookBar, LookFailed, LookLoading, Output, useLook } from "../components/Look";
 import { TextLines } from "../components/TextLines";
 import { isUp, limit, Meter, pct } from "../components/Usage";
-import { href, size, usePoll, useTick, when } from "../util";
+import { href, size, usePoll, useTick, useTitle, when } from "../util";
 import { lockReason } from "./Servers";
 
 type AppTab = "overview" | "logs" | "files" | "alerts" | "incidents";
@@ -173,7 +173,7 @@ function Overview({ s, a, onFiles }: { s: ServerDetail; a: App; onFiles: (path: 
           ) : null}
         </div>
         <Stat label="Restarts" value={a.restart_count ?? <span class="muted">–</span>}
-          tone={a.restart_count ? "warn" : undefined} note={a.started_at ? `running since ${startedAt(a.started_at)}` : undefined} />
+          tone={a.restart_count ? "warn" : undefined} note={a.started_at ? `since ${startedAt(a.started_at)}` : undefined} />
         <Stat label={a.oom_kills ? "Out-of-memory kills" : "Processes"} value={a.oom_kills || a.pids || <span class="muted">–</span>}
           tone={a.oom_kills ? "bad" : undefined} note={a.oom_kills ? "the kernel killed it for memory" : undefined} />
       </div>
@@ -192,18 +192,11 @@ function Overview({ s, a, onFiles }: { s: ServerDetail; a: App; onFiles: (path: 
                 ["Unit", a.unit ? <code>{a.unit}</code> : null],
                 ["About", a.description || null],
                 ["Runs as", isContainer(a) ? null : a.owner],
-                ["Exit code", a.exit_code],
+                ["Exit code", isUp(a.state) ? null : a.exit_code],
                 ["Watched", a.ignored ? "no: nothing about it opens an incident" : "yes"],
                 ["App id", <code class="break">{a.id}</code>],
               ]}
             />
-          </Card>
-          <Card title="Ask the AI">
-            <p class="muted small">How it is doing, why it is slow, what an error means, how it is set up. The AI looks with
-              the same read-only tools.</p>
-            <a class="btn" href={href.ask({ server: s.name, app: a.id })}>
-              Ask about {a.name}
-            </a>
           </Card>
         </div>
       </div>
@@ -223,7 +216,7 @@ function Logs({ s, a }: { s: ServerDetail; a: App }) {
     return (
       <Notice kind="info">
         No log sources were found for {a.name}. Add a log file or pattern under{" "}
-        <a href={href.app(s.name, a.id, "alerts")}>Alerts and logs</a>.
+        <a href={href.app(s.name, a.id, "alerts")}>Settings</a>.
       </Notice>
     );
   }
@@ -365,6 +358,8 @@ export function AppPage({ server, appId, tab, query }: { server: string; appId: 
   );
   const current: AppTab = TABS.includes(tab as AppTab) ? (tab as AppTab) : "overview";
   const crumbs: [string, string?][] = [["Servers", href.servers()], [server, href.server(server)], ["Apps", href.server(server, "apps")]];
+  const named = s?.app_list.find((x) => x.id === appId)?.name;
+  useTitle(named ? `${named} on ${server}` : server);
   if (!s) {
     return (
       <div class="page">
@@ -406,7 +401,7 @@ export function AppPage({ server, appId, tab, query }: { server: string; appId: 
               <AppState state={a.state} />
             </span>
             {a.ignored && <span class="badge plain">not watched</span>}
-            {open > 0 && <span class="badge sev-high">{open} open incident{open === 1 ? "" : "s"}</span>}
+            {open > 0 && <a class="badge sev-high" href={href.app(server, a.id, "incidents")}>{open} open incident{open === 1 ? "" : "s"}</a>}
           </>
         }
         sub={
@@ -438,8 +433,8 @@ export function AppPage({ server, appId, tab, query }: { server: string; appId: 
           { id: "overview", label: "Overview" },
           { id: "logs", label: "Logs" },
           { id: "files", label: isContainer(a) ? "Files" : "Unit file" },
-          { id: "alerts", label: "Alerts and logs" },
-          { id: "incidents", label: "Incidents", count: open || null, alert: open > 0 },
+          { id: "alerts", label: "Settings" },
+          { id: "incidents", label: "Incidents", count: open || null },
         ]}
       />
       {current === "overview" && <Overview s={s} a={a} onFiles={(path) => go("files", { path })} />}
@@ -473,7 +468,7 @@ export function AppPage({ server, appId, tab, query }: { server: string; appId: 
         </Card>
       )}
       <p class="muted small page-foot">
-        Apps found {when(s.inventory_at)} · last pulled <Ago ts={s.last_ok_at} now={now} />
+        Apps found {when(s.inventory_at)} · last read <Ago ts={s.last_ok_at} now={now} />
       </p>
     </div>
   );

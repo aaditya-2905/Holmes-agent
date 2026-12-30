@@ -173,7 +173,17 @@ def _summaries(store: Store, ids: List[int]) -> Dict[int, Any]:
     return {r["incident_id"]: r for r in rows}
 
 
-def incident_json(inc: Any, summary: Optional[Any] = None) -> Dict[str, Any]:
+def _messages(store: Store, ids: List[int]) -> Dict[int, str]:
+    """What the server said for each incident: the message of its newest alert that fired."""
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = store.query(f"SELECT incident_id, message FROM signals WHERE incident_id IN ({marks}) AND "
+                       "status != 'resolved' ORDER BY ts, seq", tuple(ids))
+    return {r["incident_id"]: r["message"] for r in rows}
+
+
+def incident_json(inc: Any, summary: Optional[Any] = None, message: Optional[str] = None) -> Dict[str, Any]:
     return {
         "id": inc["id"], "title": inc["title"], "server": inc["server"], "severity": inc["severity"],
         "category": inc["category"], "categories": _loads(inc["categories"], []), "status": inc["status"],
@@ -182,6 +192,7 @@ def incident_json(inc: Any, summary: Optional[Any] = None) -> Dict[str, Any]:
         "reopen_count": inc["reopen_count"], "signal_count": inc["signal_count"],
         "subjects": [{"kind": k, "id": i, "name": n} for k, i, n in _loads(inc["subjects"], [])],
         "firing": [f.split(":", 1)[0] for f in _loads(inc["firing"], [])],
+        "message": message,
         "summary": summary["summary"] if summary is not None else None,
         "confidence": summary["confidence"] if summary is not None else None,
     }
@@ -237,10 +248,11 @@ def list_incidents(store: Store, query: Dict[str, str]) -> Dict[str, Any]:
         raise HttpError(400, "limit is a number") from None
     sql = "SELECT * FROM incidents" + (" WHERE " + " AND ".join(where) if where else "")
     rows = store.query(f"{sql} ORDER BY {order} LIMIT ?", tuple(params) + (limit,))
-    summaries = _summaries(store, [r["id"] for r in rows])
+    ids = [r["id"] for r in rows]
+    summaries, messages = _summaries(store, ids), _messages(store, ids)
     counts = store.query(f"SELECT SUM(status IN ({','.join('?' * len(ACTIVE))})) AS open, "
                          "SUM(status='resolved') AS resolved FROM incidents", ACTIVE)[0]
-    return {"incidents": [incident_json(r, summaries.get(r["id"])) for r in rows],
+    return {"incidents": [incident_json(r, summaries.get(r["id"]), messages.get(r["id"])) for r in rows],
             "counts": {"open": counts["open"] or 0, "resolved": counts["resolved"] or 0},
             "limited": len(rows) == limit}
 
@@ -260,7 +272,7 @@ def incident_detail(store: Store, incident_id: int) -> Dict[str, Any]:
     if inc is None:
         raise HttpError(404, f"there is no incident #{incident_id} (it may have been deleted)")
     report = investigations.latest_report(store, incident_id)
-    out = incident_json(inc, report)
+    out = incident_json(inc, report, _messages(store, [incident_id]).get(incident_id))
     out["timeline"] = [{"ts": e["ts"], "kind": e["kind"], "text": e["text"]}
                        for e in incidents.timeline(store, incident_id)]
     signals = []
@@ -471,6 +483,18 @@ def list_servers(store: Store) -> Dict[str, Any]:
             "puller": puller_status(store), "agent_latest": AGENT_VERSION}
 
 
+def list_apps(store: Store) -> Dict[str, Any]:
+    """Every app on every server, just enough to find one and go to it (the UI's search)."""
+    out = []
+    for s in store.servers():
+        for a in (s.inventory or {}).get("apps", []):
+            if isinstance(a, dict) and a.get("id"):
+                out.append({"server": s.name, "id": str(a["id"]), "name": str(a.get("name") or a["id"]),
+                            "state": str(a.get("state") or "unknown"), "role": a.get("role"),
+                            "project": _opt_str(a.get("project")), "image": _opt_str(a.get("image"))})
+    return {"apps": out}
+
+
 def server_detail(store: Store, name: str) -> Dict[str, Any]:
     try:
         s = store.server(name)
@@ -493,8 +517,9 @@ def server_detail(store: Store, name: str) -> Dict[str, Any]:
     out["app_list"] = [_app_json(a, open_by_app, live.get(str(a.get("id"))))
                        for a in inv.get("apps", []) if isinstance(a, dict)]
     recent = store.query("SELECT * FROM incidents WHERE server=? ORDER BY opened_at DESC LIMIT 20", (name,))
-    summaries = _summaries(store, [r["id"] for r in recent])
-    out["incidents"] = [incident_json(r, summaries.get(r["id"])) for r in recent]
+    ids = [r["id"] for r in recent]
+    summaries, messages = _summaries(store, ids), _messages(store, ids)
+    out["incidents"] = [incident_json(r, summaries.get(r["id"]), messages.get(r["id"])) for r in recent]
     out["settings"] = ({**s.config, "at": s.config_at} if s.config else None)
     out["changes"] = changes.listing(store, name)
     out["mutes"] = [mute_json(m) for m in incidents.mutes(store, server=name)]
@@ -546,6 +571,7 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
     ("POST", re.compile(r"^/api/plans/(\d+)/(approve|cancel)$"), "plan_decision"),
     ("GET", re.compile(r"^/api/incidents/(\d+)/evidence/([^/]+)/([^/]+)$"), "evidence"),
     ("GET", re.compile(r"^/api/servers$"), "servers"),
+    ("GET", re.compile(r"^/api/apps$"), "apps"),
     ("POST", re.compile(r"^/api/servers/add$"), "add_server"),
     ("GET", re.compile(r"^/api/servers/([^/]+)$"), "server"),
     ("POST", re.compile(r"^/api/servers/([^/]+)/settings$"), "settings"),
@@ -724,6 +750,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, evidence(store, int(args[0]), args[1], args[2]))
         elif name == "servers":
             self._json(200, list_servers(store))
+        elif name == "apps":
+            self._json(200, list_apps(store))
         elif name == "server":
             self._json(200, server_detail(store, args[0]))
         elif name == "action":

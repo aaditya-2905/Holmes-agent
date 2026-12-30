@@ -102,8 +102,8 @@ function Processes({ s }: { s: ServerDetail }) {
   return (
     <>
       <ViewHead title="Processes">
-        The busiest processes{s.cpus ? ` (CPU is % of one core; ${s.cpus} cores = ${s.cpus * 100}%)` : ""}. Command lines are
-        masked by the server.
+        The busiest first{s.cpus ? `. CPU is % of one core: all ${s.cpus} busy is ${s.cpus * 100}%` : ""}. Select a row for its whole
+        command line; secrets in it are masked.
       </ViewHead>
       <LookBar state={state}>
         <Segs label="Sort by" value={sort} onChange={setSort} options={[["cpu", "By CPU"], ["memory", "By memory"]]} />
@@ -142,13 +142,12 @@ function Processes({ s }: { s: ServerDetail }) {
                     <td class={`num ${r.cpu != null && r.cpu / cpus >= limit("host_cpu", s.settings) ? "crit-text" : ""}`}>
                       {r.cpu != null ? `${r.cpu.toFixed(1)}%` : "–"}
                     </td>
-                    <td class="num nowrap">
+                    <td class="num nowrap" title={r.mem != null ? `${r.mem.toFixed(1)}% of the memory` : undefined}>
                       {r.rss_kb != null ? size(r.rss_kb * 1024) : "–"}
-                      <div class="muted small">{r.mem != null ? `${r.mem.toFixed(1)}%` : ""}</div>
                     </td>
                     <td class="nowrap muted">{elapsed(r.elapsed)}</td>
                     <td class={`cmd-cell ${open === r.pid ? "open" : ""}`} title={open === r.pid ? undefined : r.command}>
-                      <code>{r.command}</code>
+                      {r.command}
                     </td>
                   </tr>
                 ))}
@@ -160,7 +159,6 @@ function Processes({ s }: { s: ServerDetail }) {
               </tbody>
             </table>
           </div>
-          <p class="muted small card-foot">Select a row to see its whole command line.</p>
         </Card>
       )}
     </>
@@ -730,16 +728,15 @@ export function SystemTab({ s, view, query }: { s: ServerDetail; view: SystemVie
       <nav class="system-nav" aria-label={`${s.name}'s system`}>
         {SYSTEM_VIEWS.map(([id, label, hint]) => (
           <a key={id} href={href.server(s.name, "system", { view: id })} class={view === id ? "on" : ""}
-            aria-current={view === id ? "page" : undefined}>
-            <span class="system-nav-label">{label}</span>
-            <span class="system-nav-hint">{hint}</span>
+            aria-current={view === id ? "page" : undefined} title={hint}>
+            {label}
           </a>
         ))}
       </nav>
       <div class="system-main">
         {!reachable && (
           <Notice kind="warn">
-            {s.name} can't be reached right now, so nothing can be read from it. The last pull's figures are on the
+            {s.name} can't be reached right now, so nothing can be read from it. The last figures are on the
             Overview.
           </Notice>
         )}

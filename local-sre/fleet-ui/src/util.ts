@@ -16,7 +16,8 @@ export function duration(seconds: number | null | undefined): string {
   if (seconds == null) return "?";
   const s = Math.max(0, Math.round(seconds));
   if (s < 90) return `${s}s`;
-  if (s < 5400) return `${Math.floor(s / 60)} min ${s % 60}s`;
+  if (s < 600) return `${Math.floor(s / 60)} min ${s % 60}s`;
+  if (s < 5400) return `${Math.floor(s / 60)} min`;
   if (s < 172800) return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
   return `${Math.round(s / 86400)} days`;
 }
@@ -28,6 +29,15 @@ export function when(ts: number | null | undefined): string {
   const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   if (d.toDateString() === today.toDateString()) return time;
   return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+}
+
+/** Like when(), to the minute: for facts, where the second doesn't matter. */
+export function clock(ts: number | null | undefined): string {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === new Date().toDateString()) return `today ${time}`;
+  return `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
 }
 
 export function fullTime(ts: number | null | undefined): string {
@@ -56,21 +66,21 @@ export const CONTROL_PLANE_RULES = ["server_unreachable", "watcher_stopped"];
 
 // --------------------------------------------------------------- wording
 
-/** What an engineer needs to know about an incident's state, in a few words. */
+/** Where an incident stands, in a few words. */
 export function statusLabel(inc: Pick<IncidentSummary, "status" | "investigation" | "resolved_by">): string {
   switch (inc.status) {
     case "open":
-      if (inc.investigation === "wanted" || inc.investigation === "queued") return "Open · AI queued";
-      if (inc.investigation === "failed") return "Open · AI failed";
-      return "Open";
+      if (inc.investigation === "wanted" || inc.investigation === "queued") return "Waiting for the AI";
+      if (inc.investigation === "failed") return "AI couldn't finish";
+      return "New";
     case "investigating":
-      return "AI investigating";
+      return "AI is investigating";
     case "investigated":
-      return "AI report ready";
+      return "Report ready";
     case "acknowledged":
       return "Acknowledged";
     case "resolved":
-      return inc.resolved_by === "auto" ? "Resolved (auto)" : inc.resolved_by === "noise" ? "Noise" : "Resolved";
+      return inc.resolved_by === "auto" ? "Cleared by itself" : inc.resolved_by === "noise" ? "Noise" : "Resolved";
   }
 }
 
@@ -89,7 +99,7 @@ export const SERVER_STATE: Record<string, string> = {
 export interface Route {
   page: "incidents" | "incident" | "servers" | "server" | "app" | "ask" | "conversation";
   id?: string;
-  /** a server's tab (overview, apps, system, incidents, settings), or an app's */
+  /** a server's tab (overview, apps, system, incidents, settings), an app's, or an incident's */
   tab?: string;
   /** on an app's page: its id */
   app?: string;
@@ -101,7 +111,7 @@ function parse(): Route {
   const [path, qs] = hash.split("?");
   const query = new URLSearchParams(qs ?? "");
   const parts = path.split("/").filter(Boolean).map(decodeURIComponent);
-  if (parts[0] === "incidents" && parts[1]) return { page: "incident", id: parts[1], query };
+  if (parts[0] === "incidents" && parts[1]) return { page: "incident", id: parts[1], tab: parts[2], query };
   if (parts[0] === "servers" && parts[1] && parts[2] === "apps" && parts[3])
     return { page: "app", id: parts[1], app: parts[3], tab: parts[4], query };
   if (parts[0] === "servers" && parts[1]) return { page: "server", id: parts[1], tab: parts[2], query };
@@ -133,7 +143,7 @@ export const href = {
     const qs = new URLSearchParams(Object.entries(q ?? {}).filter(([, v]) => v)).toString();
     return "#/" + (qs ? `?${qs}` : "");
   },
-  incident: (id: number) => `#/incidents/${id}`,
+  incident: (id: number, tab?: string) => `#/incidents/${id}` + (tab ? `/${tab}` : ""),
   servers: () => "#/servers",
   server: (name: string, tab?: string, q?: Record<string, string | null | undefined>) => {
     const qs = new URLSearchParams(Object.entries(q ?? {}).filter(([, v]) => v) as [string, string][]).toString();
@@ -144,8 +154,8 @@ export const href = {
     return `#/servers/${encodeURIComponent(server)}/apps/${encodeURIComponent(app)}` + (tab ? `/${tab}` : "") +
       (qs ? `?${qs}` : "");
   },
-  /** Ask the AI; with a server (and an app) the new question is about it */
-  ask: (q?: { server?: string | null; app?: string | null }) => {
+  /** Ask the AI; with a server (and an app) the new question is about it, and q starts it */
+  ask: (q?: { server?: string | null; app?: string | null; q?: string }) => {
     const qs = new URLSearchParams(Object.entries(q ?? {}).filter(([, v]) => v) as [string, string][]).toString();
     return "#/ask" + (qs ? `?${qs}` : "");
   },
@@ -160,9 +170,17 @@ export interface Loaded<T> {
   reload: () => Promise<void>;
 }
 
-/** Load now, then again every `every` ms while the tab is visible. `every` may depend on the data: after a
+/** The browser tab's name: tabs of different incidents and servers can be told apart. */
+export function useTitle(title: string | null | undefined): void {
+  useEffect(() => {
+    document.title = title ? `${title} · Holmes Fleet` : "Holmes Fleet";
+  }, [title]);
+}
+
+/** Load now, then again every `every` ms while the tab is visible. With `keep`, what was loaded stays up while new
+ * deps load (a filter), instead of an empty page. `every` may depend on the data: after a
  * reload() (e.g. right after an action) the next load is scheduled from the new data, so polling speeds up at once. */
-export function usePoll<T>(load: () => Promise<T>, every: number | ((d: T | null) => number), deps: unknown[]): Loaded<T> {
+export function usePoll<T>(load: () => Promise<T>, every: number | ((d: T | null) => number), deps: unknown[], keep = false): Loaded<T> {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const loop = useRef({ gen: 0, timer: 0, busy: false, again: false, alive: false, latest: null as T | null,
@@ -217,7 +235,7 @@ export function usePoll<T>(load: () => Promise<T>, every: number | ((d: T | null
     l.again = false;
     l.waiting.splice(0).forEach((w) => w());
     l.latest = null;
-    setData(null);
+    if (!keep) setData(null);
     setError(null);
     void fetchRef.current();
     const onVisible = () => {

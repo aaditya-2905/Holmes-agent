@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { api, type Change, type ServerDetail, type ServerSettings, type ServerSummary } from "../api";
 import { AppsTab, type Send } from "../components/Apps";
 import { SYSTEM_VIEWS, SystemTab, type SystemView } from "../components/System";
-import { Ago, Card, Command, Dot, Facts, IncidentListHead, IncidentRow, Menu, MenuItem, Notice, PageHeader, Spinner, Stat, Tabs, type Tone } from "../components/bits";
+import { Ago, Card, Command, Dot, Facts, IncidentListHead, IncidentRow, Menu, MenuItem, Notice, PageHeader, Spinner, Tabs, type Tone } from "../components/bits";
 import { Overview } from "../components/Overview";
 import { ServerRules, ruleLabel } from "../components/Rules";
 import { Meter, limit, olderAgent, serverIssues } from "../components/Usage";
-import { SERVER_STATE, href, size, usePoll, useTick, when } from "../util";
+import { toast } from "../components/Toast";
+import { SERVER_STATE, clock, href, size, usePoll, useTick, useTitle, when } from "../util";
 
 export function serverTone(s: Pick<ServerSummary, "state" | "watcher">): Tone {
   if (s.state === "new") return "idle";
@@ -19,7 +20,7 @@ function StateBadge({ s }: { s: Pick<ServerSummary, "state" | "watcher"> }) {
   return (
     <span class={`badge state state-${tone}`}>
       <Dot tone={tone} />
-      {SERVER_STATE[s.state] ?? s.state}
+      {s.state === "ok" && tone === "warn" ? "Not being watched" : SERVER_STATE[s.state] ?? s.state}
     </span>
   );
 }
@@ -34,7 +35,7 @@ async function settle(id: number, alive: () => boolean = () => true): Promise<Ch
     const change = await api.change(id);
     if (!pending(change)) return change;
     if (!alive()) throw new Error("stopped waiting: the page was closed");
-    if (Date.now() > until) throw new Error(`still waiting for the puller after 5 min (change #${id}); is it running?`);
+    if (Date.now() > until) throw new Error(`still waiting after 5 min (change #${id}): is data collection running?`);
     await new Promise((r) => window.setTimeout(r, 1000));
   }
 }
@@ -106,7 +107,7 @@ function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
       </div>
       {!pullerRunning && (
         <Notice kind="warn">
-          The puller is not running, so this would wait. Start it on the control plane: <Command text={startHint} />
+          Data collection is not running, so this would wait. Start it on the control plane: <Command text={startHint} />
         </Notice>
       )}
       {(state.step === "form" || state.step === "scanning") && (
@@ -185,12 +186,12 @@ function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
                 </p>
               )}
               <p class="muted small">
-                The puller tries again every 30 s; <a href={href.server(n)}>{n}'s page</a> shows when it connects.
+                It is tried again every 30 s; <a href={href.server(n)}>{n}'s page</a> shows when it connects.
               </p>
             </>
           ) : (
             <Notice kind="warn">
-              {n} is added, but not connected yet: {state.result.error}. The puller tries again every 30 s;{" "}
+              {n} is added, but not connected yet: {state.result.error}. It is tried again every 30 s;{" "}
               <a href={href.server(n)}>{n}'s page</a> shows why it can't connect.
             </Notice>
           )}
@@ -205,7 +206,7 @@ function AddServer({ first, cmd, pullerRunning, startHint, onAdded }: {
 
 function ServerRow({ s, now, latest }: { s: ServerSummary; now: number; latest: string }) {
   const u = s.usage;
-  const issues = serverIssues(s).filter((i) => i !== SERVER_STATE[s.state]);
+  const issues = serverIssues(s).filter((i) => i !== SERVER_STATE[s.state] && !i.startsWith("watcher "));
   const old = olderAgent(s.agent_version, latest);
   return (
     <tr class="clickable" onClick={() => (location.hash = href.server(s.name))}>
@@ -213,8 +214,7 @@ function ServerRow({ s, now, latest }: { s: ServerSummary; now: number; latest: 
         <a class="row-title" href={href.server(s.name)}>
           {s.name}
         </a>
-        <div class="muted small nowrap">{s.address}</div>
-        {s.os && <div class="muted small nowrap">{s.os}</div>}
+        <div class="muted small nowrap" title={s.os ?? undefined}>{s.address}</div>
       </td>
       <td>
         <StateBadge s={s} />
@@ -251,7 +251,7 @@ function ServerRow({ s, now, latest }: { s: ServerSummary; now: number; latest: 
       ) : (
         <td colSpan={3} class="muted small">
           {s.state === "new" ? "Not pulled yet"
-            : s.watcher && s.watcher !== "running" ? "No usage: the agent's watcher isn't running"
+            : s.watcher && s.watcher !== "running" ? "Its agent isn't measuring anything right now"
             : old ? `Update the agent (${s.agent_version}) to see usage` : "No usage reported yet"}
         </td>
       )}
@@ -283,16 +283,23 @@ export function ServersPage({ cmd, startHint }: { cmd: string; startHint: string
   const servers = data?.servers ?? [];
   const total = servers.length;
   const connected = servers.filter((s) => s.state === "ok").length;
-  const needLook = servers.filter((s) => serverIssues(s).length > 0 || s.open_incidents > 0);
-  const openIncidents = servers.reduce((n, s) => n + s.open_incidents, 0);
   const apps = servers.reduce((n, s) => n + s.apps, 0);
   const outdated = servers.filter((s) => olderAgent(s.agent_version, data?.agent_latest));
   const showAdd = adding || (data != null && total === 0);
+  useTitle("Servers");
   return (
     <div class="page">
       <PageHeader
         title="Servers"
-        sub={data ? (total ? `${total} watched · ${connected} connected` : "None yet") : undefined}
+        sub={data ? (total ? (
+          <>
+            <span class={connected === total ? "" : "crit-text"}>
+              {connected === total ? `${total === 1 ? "Connected" : `All ${total} connected`}` : `${total - connected} of ${total} not connected`}
+            </span>
+            <span>{apps} apps watched</span>
+            {outdated.length > 0 && <span>{outdated.length} agent{outdated.length === 1 ? "" : "s"} can be updated to {data.agent_latest}</span>}
+          </>
+        ) : "None yet") : undefined}
         actions={
           total > 0 ? (
             <button type="button" class={`btn ${adding ? "" : "primary"}`} onClick={() => setAdding(!adding)}>
@@ -312,16 +319,6 @@ export function ServersPage({ cmd, startHint }: { cmd: string; startHint: string
       )}
       {data && total > 0 && (
         <>
-          <div class="stats">
-            <Stat label="Connected" value={<>{connected}<span class="stat-of"> / {total}</span></>}
-              tone={connected === total ? "ok" : "bad"} note={connected === total ? "all pulled in the last minute" : `${total - connected} can't be reached`} />
-            <Stat label="Need a look" value={needLook.length} tone={needLook.length ? "warn" : "ok"}
-              note={needLook.length ? needLook.map((s) => s.name).join(", ") : "nothing high, nothing open"} />
-            <Stat label="Open incidents" value={openIncidents} tone={openIncidents ? "warn" : "ok"}
-              note={openIncidents ? <a href={href.incidents()}>see them →</a> : "none"} />
-            <Stat label="Apps watched" value={apps}
-              note={outdated.length ? `${outdated.length} agent${outdated.length === 1 ? "" : "s"} to update to ${data.agent_latest}` : `agents up to date (${data.agent_latest})`} />
-          </div>
           <Card flush>
             <div class="table-wrap">
               <table class="table servers">
@@ -334,7 +331,7 @@ export function ServersPage({ cmd, startHint }: { cmd: string; startHint: string
                     <th>Fullest disk</th>
                     <th class="num">Apps</th>
                     <th class="num">Incidents</th>
-                    <th>Last pull</th>
+                    <th>Last read</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -345,7 +342,7 @@ export function ServersPage({ cmd, startHint }: { cmd: string; startHint: string
               </table>
             </div>
             <p class="muted small card-foot">
-              Usage as of each server's last pull (every 30 s). Amber within 10 points of an alert rule, red at it.
+              Read every 30 s. A bar turns amber within 10 points of its alert rule, and red at it.
             </p>
           </Card>
         </>
@@ -442,6 +439,7 @@ export function ServerPage({ name, tab: given, query, cmd, startHint }: {
     (d) => (d && d.changes.some(pending) ? 1500 : 15000),
     [name],
   );
+  useTitle(name);
   if (!s) {
     return (
       <div class="page">
@@ -461,9 +459,9 @@ export function ServerPage({ name, tab: given, query, cmd, startHint }: {
   const changedRules = Object.keys(s.settings?.config.rules ?? {}).length;
   const changedApps = Object.values(s.settings?.config.apps ?? {}).filter((a) => a.ignore || Object.keys(a.rules ?? {}).length).length;
   const openIncidents = s.incidents.filter((i) => i.status !== "resolved").length;
-  const issues = serverIssues(s, s.settings);
   const send: Send = async (patch) => {
     await api.setting(name, patch);
+    toast(`Sent to ${name}: it applies within seconds`);
     await reload();
   };
   const unmute = async (fingerprint: string) => {
@@ -485,20 +483,14 @@ export function ServerPage({ name, tab: given, query, cmd, startHint }: {
       <PageHeader
         crumbs={[["Servers", href.servers()], [s.name]]}
         title={s.name}
-        badges={
-          <>
-            <StateBadge s={s} />
-            {s.watcher && s.watcher !== "running" && <span class="badge sev-high">watcher {s.watcher}</span>}
-          </>
-        }
+        badges={<StateBadge s={s} />}
         sub={
           <>
             <span class="mono-text">{s.address}</span>
             {s.os && <span>{s.os}</span>}
-            {s.hostname && <span>{s.hostname}</span>}
             {s.last_ok_at ? (
               <span>
-                pulled <Ago ts={s.last_ok_at} now={now} />
+                read <Ago ts={s.last_ok_at} now={now} />
               </span>
             ) : null}
           </>
@@ -528,10 +520,9 @@ export function ServerPage({ name, tab: given, query, cmd, startHint }: {
       )}
       {s.watcher && s.watcher !== "running" && (
         <Notice kind="bad">
-          The agent's watcher {s.watcher === "never started" ? "has never started" : `is ${s.watcher}`}: nothing on this
-          server is being watched. On the server, as the agent's
-          user: <code>systemctl --user status holmes-node</code> (or <code>systemctl status holmes-node</code> if it was
-          installed as a system service)
+          <b>Nothing on this server is being watched:</b> its agent's watcher{" "}
+          {s.watcher === "never started" ? "has never started" : `is ${s.watcher}`}. To see why, on the server as the agent's
+          user: <Command text="systemctl --user status holmes-node" />
         </Notice>
       )}
       {s.missed_signals > 0 && (
@@ -543,7 +534,7 @@ export function ServerPage({ name, tab: given, query, cmd, startHint }: {
           {!s.puller.running && (
             <>
               {" "}
-              · it waits until the puller runs: <Command text={startHint} />
+              · it waits until data collection runs: <Command text={startHint} />
             </>
           )}
         </Notice>
@@ -559,11 +550,11 @@ export function ServerPage({ name, tab: given, query, cmd, startHint }: {
         value={tab}
         onChange={setTab}
         tabs={[
-          { id: "overview", label: "Overview", alert: issues.length > 0 },
+          { id: "overview", label: "Overview" },
           { id: "apps", label: "Apps", count: ownApps },
           { id: "system", label: "System" },
-          { id: "incidents", label: "Incidents", count: openIncidents || null, alert: openIncidents > 0 },
-          { id: "settings", label: "Settings", count: (changedRules + changedApps + s.mutes.length) || null, alert: missing.length > 0 },
+          { id: "incidents", label: "Incidents", count: openIncidents || null },
+          { id: "settings", label: "Settings", alert: missing.length > 0 },
         ]}
       />
 
@@ -719,8 +710,8 @@ export function ServerPage({ name, tab: given, query, cmd, startHint }: {
                   ["Newest agent", olderAgent(s.agent_version, s.agent_latest) ? s.agent_latest : null],
                   ["Watcher", s.watcher],
                   ["AI may restart", restartsText(s, cmd)],
-                  ["Added", when(s.added_at)],
-                  ["Last pull", <Ago ts={s.last_ok_at} now={now} />],
+                  ["Added", clock(s.added_at)],
+                  ["Last read", <Ago ts={s.last_ok_at} now={now} />],
                   ["Host key", <span class="mono-text break">{s.fingerprint}</span>],
                 ]}
               />

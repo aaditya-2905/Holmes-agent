@@ -1,8 +1,9 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { api, type AiStatus, type Fix, type FixInput, type FixOption, type IncidentDetail, type Plan } from "../api";
 import { Markdown } from "./Markdown";
 import { Notice, Spinner } from "./bits";
 import { fullTime, when } from "../util";
+import { toast } from "./Toast";
 
 /** How a fix is doing, in a few words. */
 export function fixState(fix: Fix, now: number, watch: number): { tone: "info" | "ok" | "bad" | "muted"; text: string; short: string } {
@@ -18,7 +19,7 @@ export function fixState(fix: Fix, now: number, watch: number): { tone: "info" |
 /** Why queued work isn't moving, if the AI can't run (the banner at the top says how to fix it). */
 export function AiBlocked({ ai }: { ai: AiStatus }) {
   if (ai.state === "ready") return null;
-  const why = ai.state === "not_running" ? "the investigator is not running" : "AI is not set up";
+  const why = ai.state === "not_running" ? "the AI is not running" : "the AI is not set up";
   return <Notice kind="warn">This waits: {why} (see the note at the top).</Notice>;
 }
 
@@ -47,13 +48,13 @@ function CopyCommands({ commands }: { commands: string[] }) {
 }
 
 /** "I did this": the note is optional, so it is one more click, not a form to fill. */
-function DidThis({ onSave, busy }: { onSave: (note: string) => void; busy: boolean }) {
+function DidThis({ onSave, busy, primary }: { onSave: (note: string) => void; busy: boolean; primary: boolean }) {
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState("");
   if (!open) {
     return (
-      <button type="button" class="btn primary" onClick={() => setOpen(true)}>
-        I did this
+      <button type="button" class={`btn ${primary ? "primary" : ""}`} onClick={() => setOpen(true)}>
+        I did it myself
       </button>
     );
   }
@@ -161,7 +162,7 @@ function PlanBox({ plan, inc, now, busy, decide }: {
       <div class="plan">
         <div class="plan-line">
           <Spinner /> Approved by {plan.decided_by}.{" "}
-          {plan.status === "approved" ? "Waiting for the puller to start…" : `Running${plan.progress ? `: ${plan.progress}` : "…"}`}
+          {plan.status === "approved" ? "Starting…" : `Running${plan.progress ? `: ${plan.progress}` : "…"}`}
           {plan.status === "approved" && (
             <button type="button" class="link small" disabled={busy} onClick={() => decide("cancel")}>
               Cancel
@@ -193,9 +194,10 @@ function PlanBox({ plan, inc, now, busy, decide }: {
   return null; // cancelled
 }
 
-function OptionCard({ option, picked, fix, plan, inc, now, watch, busy, onDone, onPlan, decide }: {
+function OptionCard({ option, picked, startOpen, fix, plan, inc, now, watch, busy, onDone, onPlan, decide }: {
   option: FixOption;
   picked: boolean;
+  startOpen: boolean;
   fix: Fix | undefined;
   plan: Plan | undefined;
   inc: IncidentDetail;
@@ -212,16 +214,29 @@ function OptionCard({ option, picked, fix, plan, inc, now, watch, busy, onDone, 
   const shownPlan = plan && plan.status !== "cancelled" ? plan : undefined;
   const canAsk = !fix && !aiBusy && inc.status !== "resolved" && inc.approvers.length > 0 &&
     (!shownPlan || ["failed", "cannot", "expired"].includes(shownPlan.status));
+  const offerAi = canAsk && shownPlan?.status !== "cannot";
+  const active = !!fix || !!shownPlan;
+  const [open, setOpen] = useState(startOpen || active);
+  useEffect(() => {
+    if (active) setOpen(true); // something is going on in it: never hidden
+  }, [active]);
+  const tags = (
+    <span class="fix-tags">
+      {picked && <span class="badge tag pick">Recommended</span>}
+      {option.risk && <span class={`badge tag risk-${option.risk}`}>{option.risk} risk</span>}
+    </span>
+  );
   return (
-    <section class={`fix-card ${picked ? "picked" : ""}`} aria-label={`Option ${option.id}`}>
-      <header class="fix-head">
-        <span class="fix-letter" aria-hidden="true">{option.id}</span>
-        <h3 class="fix-title">{option.title}</h3>
-        <span class="fix-tags">
-          {picked && <span class="badge tag pick">AI's pick</span>}
-          {option.risk && <span class={`badge tag risk-${option.risk}`}>{option.risk} risk</span>}
-        </span>
-      </header>
+    <section class={`fix-card ${picked ? "picked" : ""} ${open ? "" : "closed"}`} aria-label={`Option ${option.id}`}>
+      <h3 class="fix-h">
+        <button type="button" class="fix-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <span class="fix-letter" aria-hidden="true">{option.id}</span>
+          <span class="fix-title">{option.title}</span>
+          {tags}
+          <span class={`caret ${open ? "open" : ""}`} aria-hidden="true" />
+        </button>
+      </h3>
+      {open && <>
       <Markdown src={option.body} class="fix-body" />
       {shownPlan && (
         <PlanBox plan={shownPlan} inc={inc} now={now} busy={busy} decide={(d) => decide(shownPlan.id, d)} />
@@ -235,16 +250,18 @@ function OptionCard({ option, picked, fix, plan, inc, now, watch, busy, onDone, 
         )}
         <span class="fix-buttons">
           <CopyCommands commands={option.commands} />
-          {canAsk && shownPlan?.status !== "cannot" && (
-            <button type="button" class="btn" disabled={busy} onClick={() => onPlan(option.id)} title="The AI prepares the steps; nothing runs until it is approved">
+          {!fix && shownPlan?.status !== "ready" && !(shownPlan && PLAN_BUSY.includes(shownPlan.status)) && (
+            <DidThis busy={busy} primary={picked && !offerAi} onSave={(note) => void onDone({ option: option.id, note })} />
+          )}
+          {offerAi && (
+            <button type="button" class={`btn ${picked ? "primary" : ""}`} disabled={busy} onClick={() => onPlan(option.id)}
+              title="The AI prepares the steps and shows them; nothing runs until it is approved">
               {shownPlan ? "Ask the AI again" : "Let the AI do it"}
             </button>
           )}
-          {!fix && shownPlan?.status !== "ready" && !(shownPlan && PLAN_BUSY.includes(shownPlan.status)) && (
-            <DidThis busy={busy} onSave={(note) => void onDone({ option: option.id, note })} />
-          )}
         </span>
       </footer>
+      </>}
     </section>
   );
 }
@@ -357,20 +374,28 @@ export function FixOptions({ inc, reload, now }: { inc: IncidentDetail; reload: 
       setBusy(false);
     }
   };
-  const save = (input: FixInput) =>
-    run(() => api.fix(inc.id, input.option ? { ...input, report: inc.report?.id } : input));
+  const save = async (input: FixInput) => {
+    const ok = await run(() => api.fix(inc.id, input.option ? { ...input, report: inc.report?.id } : input));
+    if (ok) toast(`Noted. It is watched for ${minutes(watch)} to see if it holds`);
+    return ok;
+  };
+  // the recommended one first and open; the other one a click away. The letters stay: the report refers to them.
+  const ordered = [...options].sort((a, b) => Number(b.id === parts?.pick) - Number(a.id === parts?.pick));
   const ask = (option: string) => run(() => api.plan(inc.id, option, inc.report?.id));
   const decide = (plan: number, decision: "approve" | "cancel") => run(() => api.decide(plan, decision));
 
   if (!options.length && !inc.fixes.length && !earlier.length) return null;
   return (
-    <div class="fixes">
+    <section class="card fixes">
       {options.length > 0 && (
         <>
           <div class="fixes-head">
             <h2>How to fix it</h2>
             <span class="muted small">
-              Two ways: choose one, then do it yourself or let the AI do it (nothing runs until {inc.approvers.length ? inc.approvers.join(" or ") : "an approver"} approves). Either way it is watched for {minutes(watch)} to see if it holds.
+              {inc.approvers.length
+                ? `Do it yourself, or let the AI do it: it shows its steps first, and nothing runs until ${inc.can_approve ? "you approve" : `${inc.approvers.join(" or ")} approves`}.`
+                : "Do it yourself, then say so here."}{" "}
+              Either way it is watched for {minutes(watch)} to see if it holds.
             </span>
           </div>
           {inc.approvers.length === 0 && inc.status !== "resolved" && (
@@ -381,11 +406,12 @@ export function FixOptions({ inc, reload, now }: { inc: IncidentDetail; reload: 
           )}
           {parts?.intro && <Markdown src={parts.intro} class="fix-intro" />}
           {parts?.recommended && <Markdown src={parts.recommended} class="fix-pick" />}
-          {options.map((o) => (
+          {ordered.map((o) => (
             <OptionCard
               key={o.id}
               option={o}
               picked={parts?.pick === o.id}
+              startOpen={!parts?.pick || parts.pick === o.id}
               fix={byOption.get(o.id)}
               plan={planFor.get(o.id)}
               inc={inc}
@@ -421,7 +447,7 @@ export function FixOptions({ inc, reload, now }: { inc: IncidentDetail; reload: 
       <div class="fix-other">
         <OtherWay busy={busy} onDone={save} />
       </div>
-    </div>
+    </section>
   );
 }
 

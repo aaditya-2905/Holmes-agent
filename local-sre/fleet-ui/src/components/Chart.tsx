@@ -47,6 +47,8 @@ export function Chart({ title, points, format, max, trigger, threshold }: Props)
   const last = values.length ? values[values.length - 1] : null;
   const t0 = points[0]?.ts ?? 0;
   const t1 = Math.max(points[points.length - 1]?.ts ?? 1, trigger ?? 0, t0 + 1);
+  const early = points.slice(0, Math.ceil(points.length / 4)).map((p) => p.v).filter((v): v is number => v != null);
+  const startsAbove = threshold != null && early.some((v) => v > threshold);
   const top = max ?? niceMax(Math.max(...values, threshold ?? 0) * 1.1);
   const iw = Math.max(10, width - M.left - M.right);
   const ih = H - M.top - M.bottom;
@@ -110,11 +112,12 @@ export function Chart({ title, points, format, max, trigger, threshold }: Props)
             {threshold != null && threshold <= top && (
               <g>
                 <line class="ref" x1={M.left} x2={M.left + iw} y1={y(threshold)} y2={y(threshold)} />
-                {/* at the left end (the trigger's label is at the top right); below the line when it is near the top */}
+                {/* at the left end (the trigger's label is at the top right); below the line when it is near the top, or when
+                    the measure runs above it there */}
                 <text
                   class="ref-label"
                   x={M.left + 4}
-                  y={y(threshold) < M.top + 14 ? y(threshold) + 12 : y(threshold) - 4}
+                  y={y(threshold) < M.top + 14 || startsAbove ? y(threshold) + 12 : y(threshold) - 4}
                   text-anchor="start"
                 >
                   threshold {format(threshold)}

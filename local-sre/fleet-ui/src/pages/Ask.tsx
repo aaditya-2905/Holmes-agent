@@ -2,7 +2,8 @@ import { useEffect, useState } from "preact/hooks";
 import { api, type App, type ConversationDetail, type ConversationSummary } from "../api";
 import { Ago, Card, Menu, MenuItem, Notice, PageHeader, SeverityBadge, Spinner, StatusBadge } from "../components/bits";
 import { ChatThread, pendingQuestion } from "../components/Chat";
-import { href, usePoll, useTick } from "../util";
+import { toast } from "../components/Toast";
+import { href, usePoll, useTick, useTitle } from "../util";
 
 const SEVERITIES = ["low", "medium", "high", "critical"] as const;
 
@@ -32,13 +33,16 @@ function examples(server: string, app: App | null): string[] {
   return ["Is anything wrong right now?", "Which server has the least free disk?", "Which apps restarted today?"];
 }
 
-function NewQuestion({ servers, initialServer, initialApp }: { servers: string[]; initialServer: string; initialApp: string }) {
+function NewQuestion({ servers, initialServer, initialApp, initialText }: { servers: string[]; initialServer: string; initialApp: string; initialText: string }) {
   const [server, setServer] = useState(initialServer);
   const [app, setApp] = useState(initialApp);
   const [apps, setApps] = useState<App[] | null>(null);
-  const [text, setText] = useState("");
+  const [text, setText] = useState(initialText);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (initialText) setText(initialText);
+  }, [initialText]);
   useEffect(() => {
     setServer(initialServer);
     setApp(initialApp);
@@ -78,7 +82,7 @@ function NewQuestion({ servers, initialServer, initialApp }: { servers: string[]
   };
 
   return (
-    <Card title="New question">
+    <Card>
       <form class="ask-form" onSubmit={send}>
         <div class="ask-scope">
           <label class="field-stack">
@@ -117,6 +121,7 @@ function NewQuestion({ servers, initialServer, initialApp }: { servers: string[]
         </div>
         <textarea
           rows={3}
+          autoFocus
           aria-label="Your question"
           placeholder={examples(server, picked)[0]}
           value={text}
@@ -150,15 +155,16 @@ export function AskPage({ query, servers }: { query: URLSearchParams; servers: s
     [],
   );
   const list = data?.conversations ?? [];
+  useTitle("Ask the AI");
   return (
     <div class="page">
       <PageHeader
         title="Ask the AI"
-        sub="Ask about any server or app instead of logging in to it. The AI looks with read-only tools: nothing on the servers changes."
+        sub="About any server or app, instead of logging in to it. The AI only reads: nothing on the servers changes."
       />
-      <NewQuestion servers={servers} initialServer={query.get("server") ?? ""} initialApp={query.get("app") ?? ""} />
+      <NewQuestion servers={servers} initialServer={query.get("server") ?? ""} initialApp={query.get("app") ?? ""} initialText={query.get("q") ?? ""} />
       {error && <Notice kind="warn">Not updating: {error}</Notice>}
-      <Card title="Conversations" flush>
+      <Card title="Earlier conversations" flush>
         {!data && !error && <p class="muted card-pad"><Spinner /> Loading…</p>}
         {data && list.length === 0 && (
           <p class="muted card-pad">No conversations yet. They are kept until someone deletes them.</p>
@@ -283,6 +289,7 @@ export function ConversationPage({ id, servers }: { id: number; servers: string[
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  useTitle(c?.title ?? "Conversation");
   if (!c) {
     return (
       <div class="page">
@@ -297,6 +304,7 @@ export function ConversationPage({ id, servers }: { id: number; servers: string[
     setActionError(null);
     try {
       await api.deleteConversation(c.id);
+      toast("Conversation deleted");
       location.hash = href.ask();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));

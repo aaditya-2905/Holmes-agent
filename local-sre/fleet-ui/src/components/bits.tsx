@@ -16,7 +16,9 @@ export function SeverityBadge({ severity }: { severity: Severity }) {
 }
 
 export function StatusBadge({ inc }: { inc: Pick<IncidentSummary, "status" | "investigation" | "resolved_by"> }) {
-  return <span class={`badge st st-${inc.status} ${inc.investigation === "failed" && inc.status === "open" ? "st-failed" : ""}`}>{statusLabel(inc)}</span>;
+  const waiting = inc.status === "open" && ["wanted", "queued"].includes(inc.investigation);
+  const failed = inc.status === "open" && inc.investigation === "failed";
+  return <span class={`st st-${failed ? "failed" : waiting ? "waiting" : inc.status}`}>{statusLabel(inc)}</span>;
 }
 
 export type Tone = "ok" | "warn" | "bad" | "idle" | "info";
@@ -68,11 +70,12 @@ export function PageHeader({ crumbs, title, badges, sub, actions }: {
   sub?: ComponentChildren;
   actions?: ComponentChildren;
 }) {
+  const up = (crumbs ?? []).filter(([, link]) => link); // the page itself is the title: no need to say it twice
   return (
     <header class="page-head">
-      {crumbs && crumbs.length > 0 && (
+      {up.length > 0 && (
         <nav class="crumbs" aria-label="Breadcrumb">
-          {crumbs.map(([label, link], i) => (
+          {up.map(([label, link], i) => (
             <span key={i}>
               {i > 0 && <span class="crumb-sep">/</span>}
               {link ? <a href={link}>{label}</a> : <span>{label}</span>}
@@ -82,8 +85,10 @@ export function PageHeader({ crumbs, title, badges, sub, actions }: {
       )}
       <div class="page-head-row">
         <div class="page-head-text">
-          <h1>{title}</h1>
-          {badges && <div class="page-badges">{badges}</div>}
+          <div class="page-title">
+            <h1>{title}</h1>
+            {badges && <div class="page-badges">{badges}</div>}
+          </div>
           {sub && <div class="page-sub">{sub}</div>}
         </div>
         {actions && <div class="page-actions">{actions}</div>}
@@ -208,10 +213,17 @@ export function Card({ title, actions, children, flush, class: cls }: {
   );
 }
 
+type Named = { subjects?: IncidentSummary["subjects"] };
+
+/** A capital to start with, unless it starts with an app's own name (names are written as they are). */
+export function sentence(text: string, { subjects = [] }: Named = {}): string {
+  return subjects.some((x) => x.name && text.startsWith(x.name)) ? text : text.slice(0, 1).toUpperCase() + text.slice(1);
+}
+
 /** The incident's title without the server's name in front (it has its own column or field). */
-export function shortTitle(inc: Pick<IncidentSummary, "title" | "server">): string {
+export function shortTitle(inc: Pick<IncidentSummary, "title" | "server"> & Named): string {
   const prefix = `${inc.server}: `;
-  return inc.title.startsWith(prefix) ? inc.title.slice(prefix.length) : inc.title;
+  return sentence(inc.title.startsWith(prefix) ? inc.title.slice(prefix.length) : inc.title, inc);
 }
 
 export function IncidentListHead({ showServer = true }: { showServer?: boolean }) {
@@ -227,7 +239,7 @@ export function IncidentListHead({ showServer = true }: { showServer?: boolean }
 }
 
 export function IncidentRow({ inc, now, showServer = true }: { inc: IncidentSummary; now: number; showServer?: boolean }) {
-  const apps = inc.subjects.filter((s) => s.kind === "app").map((s) => s.name);
+  const said = inc.summary ?? (inc.message ? sentence(inc.message, inc) : null);
   return (
     <a class={`inc-row ${showServer ? "" : "no-server"} ${inc.status === "resolved" ? "is-resolved" : ""}`} href={href.incident(inc.id)}>
       <span class="inc-sev">
@@ -235,18 +247,13 @@ export function IncidentRow({ inc, now, showServer = true }: { inc: IncidentSumm
       </span>
       <span class="inc-main">
         <span class="inc-title">
-          <span class="inc-id">#{inc.id}</span>
           {shortTitle(inc)}
+          <span class="inc-id">#{inc.id}</span>
+          {inc.reopen_count > 0 && <span class="inc-again">came back {inc.reopen_count}×</span>}
         </span>
-        {inc.summary ? (
-          <span class="inc-summary" title={inc.summary}>
-            {inc.summary}
-          </span>
-        ) : (
-          <span class="inc-summary is-meta">
-            {apps.length > 0 && `${apps.slice(0, 3).join(", ")}${apps.length > 3 ? ` +${apps.length - 3}` : ""} · `}
-            {inc.signal_count} signal{inc.signal_count === 1 ? "" : "s"}
-            {inc.reopen_count > 0 ? ` · reopened ${inc.reopen_count}×` : ""}
+        {said && (
+          <span class="inc-summary" title={said}>
+            {said}
           </span>
         )}
       </span>

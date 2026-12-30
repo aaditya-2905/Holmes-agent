@@ -28,8 +28,20 @@ export interface IncidentSummary {
   signal_count: number;
   subjects: Subject[];
   firing: string[];
+  message: string | null; // what the server said when it last fired
   summary: string | null;
   confidence: string | null;
+}
+
+/** An app somewhere in the fleet: enough to find it and go to it. */
+export interface AppRef {
+  server: string;
+  id: string;
+  name: string;
+  state: string;
+  role: string | null;
+  project: string | null;
+  image: string | null;
 }
 
 export interface ToolCall {
@@ -492,6 +504,7 @@ export const api = {
   evidence: (id: number, signal: string, file: string) =>
     request<EvidenceContent>("GET", `/api/incidents/${id}/evidence/${enc(signal)}/${enc(file)}`),
   servers: () => request<{ servers: ServerSummary[]; add_hint: string; puller: PullerStatus; agent_latest: string }>("GET", "/api/servers"),
+  apps: () => request<{ apps: AppRef[] }>("GET", "/api/apps"),
   server: (name: string) => request<ServerDetail>("GET", `/api/servers/${enc(name)}`),
   change: (id: number) => request<Change>("GET", `/api/changes/${id}`),
   addServer: (step: "scan" | "add", name: string, address: string, fingerprint?: string) =>
@@ -521,6 +534,6 @@ export const api = {
       const found = await request<Look>("GET", `/api/looks/${look}?wait=1`);
       if (found.status === "done" || found.status === "failed") return found;
     }
-    throw new ApiError(504, "the server didn't answer within a few minutes; is the puller running?");
+    throw new ApiError(504, "the server didn't answer within a few minutes; is data collection running?");
   },
 };

@@ -189,6 +189,9 @@ The engineer finds out what they need about any server or app without logging in
 | Each server's **System** tab: processes (live, sort, filter), ports (who is connected, local checks), disks (what takes the space, Docker's disk use), services, timers, the journal (unit, level, search, live), files (browse, read, find) | ✅ 3l |
 | A page per app: its setup (image, command, limits, ports, mounts, health, environment variable names) or the service's status; live logs with search and errors only; its files, or its unit file and the config files it names; its alerts, log sources and incidents | ✅ 3l |
 | Every server in the sidebar with its state and open incidents; pages, tabs and views in the address (Back and links work) | ✅ 3l |
+| Search (Ctrl K): any server, app or incident; "nginx logs" and "web-01 disks" go straight there | ✅ 3m |
+| The incident page answers first: what happened, why, impact, then the recommended fix; the rest is one click away, with links to the app's live logs and setup | ✅ 3m |
+| Each incident row says what happened and where it stands; each fact in one place; a short confirmation after every action | ✅ 3m |
 | Each server's **Settings** tab: alert rules, muted alerts, changes made from the UI, the agent's version, what it can't see and how to grant it, which apps the AI may restart | ✅ |
 | Works with the keyboard; follows the system's light or dark setting; works on a phone | ✅ |
 | Overview: open incidents, incidents per day, noisiest apps, time to resolve | 💤 |

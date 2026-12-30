@@ -156,24 +156,31 @@ ssh holmes@10.0.0.5 'sh holmes_node/install.sh --key "ssh-ed25519 AAAA... holmes
 
 ## 5. Every day
 
-**Incidents** lists what's open, most severe first, with the AI's one-line summary. You can filter
-by status, severity, server and app, and search. Open an incident to see:
+**Search** (Ctrl K, or `/`) goes straight to any server, app or incident. Add a word to go further:
+`nginx logs` opens nginx's logs, `web-01 disks` opens that server's disks.
 
-- **AI report**: the AI's findings and the two ways to fix it (sections 7 to 9);
+**Incidents** lists what's open, most severe first. Each row says what happened (the AI's one-line
+summary, or what the server reported) and where it stands: *New*, *Waiting for the AI*, *AI is
+investigating*, *Report ready*, *AI couldn't finish* or *Acknowledged*. You can filter by status,
+severity, server and app. Open an incident to see:
+
+- **Report**: what happened, why and its impact, then how to fix it, with the recommended option
+  first (sections 7 to 9). The AI's timeline, evidence and checks are below, one click away;
 - **Evidence**: metrics as charts around the moment the rule fired, with the threshold, and logs
   with the errors highlighted;
 - **Activity**: the timeline, with what happened when and who did what;
 - **Ask the AI**: questions about this incident. The AI can check the servers again, read-only.
 
 You can also **Acknowledge** an incident (someone is on it), **Resolve** it, **Investigate** it
-again, mark it as noise, or delete it with its evidence.
+again, mark it as noise, or delete it with its evidence. **Look for yourself**, beside the report, goes
+to the app's live logs, setup and alert rules, or to the server's processes, disks and journal.
 
 **Servers** shows each server's state and live CPU, memory and fullest disk; every server is also
 in the sidebar, with its open incidents. Each server's page has:
 
-- **Overview**: figures, the last hour, disks, the busiest apps, open incidents and system facts;
-- **Apps**: grouped by Compose project, with search and "needs a look". Select an app to open its
-  page;
+- **Overview**: open incidents first, then figures, the last hour, the busiest apps, disks and system facts;
+- **Apps**: grouped by Compose project, with a filter and "needs a look". Select an app to open its
+  page, or **Logs** to go straight to its logs;
 - **System**: what you would otherwise SSH in for (see **See it yourself** below);
 - **Incidents**: this server's incidents;
 - **Settings**: the server's alert rules, muted alerts, the changes made from the UI, and the agent:
@@ -181,7 +188,7 @@ in the sidebar, with its open incidents. Each server's page has:
 
 Each **app's page** has its overview (CPU, memory, restarts, and the container's setup or the
 service's status), **Logs**, **Files** (a container's own files, or a service's unit file and the
-config files it names), **Alerts and logs** (its own rules and log sources) and **Incidents**.
+config files it names), **Settings** (its own alert rules and log sources) and **Incidents**.
 
 **See it yourself.** Without asking the AI, and without logging in to the server:
 
@@ -238,8 +245,8 @@ what the question is about, and ask:
 - **An app**: "Why does api restart?", "Show me api's recent errors and what they mean", "How is api set up: image,
   limits, ports, mounts?"
 
-The server page has an **Ask the AI** button, and each app under **Apps** has an **Ask the AI about it** link, so
-the question starts already scoped.
+The server page has an **Ask the AI** button, and so does each app's page. The
+question starts already scoped.
 
 The AI looks before it answers, with the same read-only tools as an investigation: the app list, logs, memory,
 disks, processes, the journal, container state, configuration files, the server's ports and connections, and the
@@ -316,7 +323,7 @@ logs are text anyone could have written.
 
 You choose a fix and do it yourself. Then tell Holmes Fleet what you did:
 
-- **I did this**, on option A or B, optionally with a note;
+- **I did it myself**, on option A or B, optionally with a note;
 - **Fixed it another way**, with what you did;
 - or say what fixed it when you **Resolve**.
 
@@ -426,7 +433,7 @@ The servers need no change, because the SSH key moves with the backup.
 | **host key changed** | If you reinstalled the server, run `./fleet trust NAME` to pin the new key. If not, find out why before you trust it |
 | **nothing is being watched** | The watcher stopped. On the server, as `holmes`: `systemctl --user status holmes-node` and `journalctl --user -u holmes-node`. If it never started, the user may not be allowed to run services at boot: `sudo loginctl enable-linger holmes` |
 | A banner says the AI isn't set up | Put `MODEL` and the key in `fleet.env`, then run `./fleet start` |
-| A banner says the puller or the investigator isn't running | `./fleet start`, then `./fleet logs fleet` or `./fleet logs investigator` |
+| A notice says nothing new is coming in from the servers, or the AI is not running | `./fleet start`, then `./fleet logs fleet` or `./fleet logs investigator` |
 | **AI failed** on an incident | The reason is shown. Free models sometimes return nothing, so click **Investigate** again or try another model. `./fleet logs investigator` has the details |
 | Automatic investigations wait | The hourly limit or the daily budget was reached. They start once there's room, or start one yourself |
 | There's no **Let the AI do it** button | Nobody can approve yet (the page says so: `./fleet user approver NAME`), the incident is resolved, or a fix is already recorded for this report |
