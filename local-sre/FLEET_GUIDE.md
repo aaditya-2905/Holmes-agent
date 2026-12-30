@@ -219,8 +219,9 @@ The server page has an **Ask the AI** button, and each app under **Apps** has an
 the question starts already scoped.
 
 The AI looks before it answers, with the same read-only tools as an investigation: the app list, logs, memory,
-disks, processes, the journal, container state, and the alert history. It can look at other servers when the
-question needs them. Under each answer, **What I checked** lists every tool call it made. Ask follow-up questions
+disks, processes, the journal, container state, configuration files, the server's ports and connections, and the
+alert history. It can look at other servers when the question needs them (see **What the AI can see on a server**
+below). Under each answer, **What I checked** lists every tool call it made. Ask follow-up questions
 in the same conversation; the AI remembers it. It answers one question at a time.
 
 **Open an incident** when the AI finds a real problem. The incident is on the conversation's server, about its
@@ -234,6 +235,20 @@ Conversations are kept, with who asked, until someone deletes one (**More → De
 opened from it is kept). What they cost counts toward the daily budget, even after a delete, but questions are never
 held back.
 
+**What the AI can see on a server.** Everything goes through the agent, which decides for itself (agent 0.4.0 or
+newer; older agents have the first two only):
+
+| | What | Never |
+|---|---|---|
+| Apps and the host | apps and their state, logs, a container's setup (image, limits, mounts, ports, health), memory, disks, processes, the journal, kernel messages, failed units, timers, installed package versions | a container's environment variables |
+| Configuration | files under `/etc`, `/opt`, `/srv`, `/home`, `/var/lib`, `/var/www`, `/usr/local`, `/tmp`, `/var/log`: nginx, systemd units with their drop-ins, compose files, an app's config. Shown with line numbers, secrets masked (`password=`, tokens, keys, `user:pass@` in URLs) | `/etc/shadow`, sudoers, SSH keys, TLS private keys, `.env` files, kubeconfigs, VPN and Wi-Fi secrets, data dumps (`.sql`, `.csv`, `.db`) |
+| Network, from the server itself | listening ports and their processes, connections to a port and from where, routes, whether a port is open, what a web page on the server answers (status, timings, headers), the TLS certificate a port presents and when it expires | another host or the internet: checks connect only to the server's own addresses, and only to a port a process on the server listens on; names aren't resolved, redirects aren't followed, and a check stops after 10 s |
+
+The agent never runs as root, so it can only read files its user can read. If the AI says a file is not readable,
+and you want it to read it, make it readable by the agent's group, for example
+`sudo chgrp holmes /opt/shop/config.yml && sudo chmod g+r /opt/shop/config.yml`. A file inside a container can't be
+read; one mounted from the server (the container's mounts list them) can, at its path on the server.
+
 ## 7. The AI investigation
 
 **When it runs.** High and critical incidents are investigated automatically, once each. This
@@ -244,7 +259,7 @@ could only repeat what they say.
 
 **What it does.** It starts from the captured evidence. Then it checks the servers live, with the
 read-only tools the agent allows: apps, logs, memory, disks, processes, the journal, kernel
-messages and container state. It can look at several servers in one investigation (an app server
+messages, container state, configuration files and the server's own ports (section 6 lists them). It can look at several servers in one investigation (an app server
 and its database, say), and it looks for earlier occurrences.
 
 **The report:**
@@ -391,6 +406,8 @@ The servers need no change, because the SSH key moves with the backup.
 | There's no **Let the AI do it** button | Nobody can approve yet (the page says so: `./fleet user approver NAME`), the incident is resolved, or a fix is already recorded for this report |
 | A restart step is refused | That app isn't in the server's allowed list (the **Agent** tab shows the list), or it was restarted less than 5 minutes ago. For services, the server needs polkit 0.106+ |
 | An agent is flagged as old | `./fleet install NAME you@HOST` |
+| The AI says a tool "needs holmes-node 0.4.0" | That server's agent is older: `./fleet install NAME you@HOST` |
+| The AI says a file isn't readable | The agent's user can't read it. Make it readable by the agent's group (section 6), or leave it private |
 | Containers show as "redis-server (1a0006948fd9)" | The Docker gateway isn't set up: run `./fleet install` again, without `--no-docker-gateway` |
 | `./fleet start` fails because port 8090 is taken | `FLEET_UI_PORT=9000 ./fleet start` |
 

@@ -163,9 +163,11 @@ The engineer finds out what they need about any server or app without logging in
 | The AI looks before it answers, with the same read-only tools as an investigation, across servers when needed; "What I checked" lists its tool calls under each answer | ✅ |
 | Conversations with follow-up questions, kept with who asked until someone deletes them; cost counts toward the daily budget (even after a delete), never held back | ✅ |
 | Open an incident from a conversation: investigated at once from what was found, two ways to fix it, approval flow; resolved by people only | ✅ |
-| Read config files (masked): the app's own config, its compose file, its unit file, config files inside a container | 📋 3k (agent 0.4.0) |
-| More views for the AI: environment variable names (never values), processes and live usage inside a container, Docker disk use, timers and cron, certificate expiry, package versions | 📋 3k |
-| Network checks from the server, to the server itself only (DNS, TCP, HTTP on its own addresses); no outbound calls | 📋 3k |
+| Read config files, masked, with line numbers: under /etc and the app folders; find a file by name; a systemd unit with its drop-ins. Never credentials, private keys, .env files, kubeconfigs, VPN secrets or data dumps | ✅ 3k (agent 0.4.0) |
+| More for the AI: systemd timers, installed package versions, listening ports with their process | ✅ 3k |
+| Network checks on the server itself: is a port open, what a web page answers (status, timings, headers, start of the body), the certificate a port presents and its expiry, connections to a port by the other end, routes. Own addresses only, names never resolved, redirects never followed | ✅ 3k |
+| A clear message when a server's agent is too old for a tool, so the AI uses the others and says to update it | ✅ 3k |
+| Through the Docker gateway (needs root on each server to update it): environment variable names, files inside a container, Docker disk use | 📋 later |
 | See it yourself, without the AI: a container's details, its config files, a live log viewer with search, a server's processes, ports, disks, services and timers | 📋 3l |
 
 ### 9. UI (control plane)

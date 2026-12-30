@@ -173,7 +173,7 @@ def test_tools(setup):
         {"tool": "service_status", "args": {"unit": "nginx; reboot"}},
         {"tool": "journal", "args": {"lines": 10 ** 9}},
         {"tool": "journal", "args": {"unit": "a.service", "user_unit": "b.service"}},
-        {"tool": "list_dir", "args": {"path": "/etc"}},
+        {"tool": "list_dir", "args": {"path": "/etc/ssl/private"}},
         {"tool": "list_dir", "args": {"path": os.path.expanduser("~/.ssh")}},
         {"tool": "dir_sizes", "args": {"path": "relative"}},
         {"tool": "container_inspect", "args": {"app": "systemd:system:billing.service"}},

@@ -303,7 +303,7 @@ def node_fleet(tmp_path, fleet):
     return store, clock, signal, connect, opened
 
 
-def test_tools_against_a_real_agent(node_fleet):
+def test_tools_against_a_real_agent(node_fleet, tmp_path):
     store, clock, signal, connect, opened = node_fleet
     sid = signal("oom_kill", "event", severity="critical",
                  evidence={"kernel.log": "Out of memory: Killed process 4242 (api)\n",
@@ -324,6 +324,20 @@ def test_tools_against_a_real_agent(node_fleet):
             tools.run_tool({"server": "web-01", "tool": "rm"})
         with pytest.raises(ToolFailure, match="web-01 refused tool.run"):
             tools.run_tool({"server": "web-01", "tool": "list_dir", "path": "/root/.ssh"})
+        config = tmp_path / "srv" / "app.conf"
+        config.parent.mkdir()
+        config.write_text("listen 8080\ndb_password = hunter2\n")
+        read = tools.run_tool({"server": "web-01", "tool": "read_file", "path": str(config), "find": "password"})
+        assert "     2  db_password = [REDACTED]" in read and "hunter2" not in read
+        assert "is closed" in tools.run_tool({"server": "web-01", "tool": "port_check", "port": 1})
+        with pytest.raises(ToolFailure, match="not an address of this server"):
+            tools.run_tool({"server": "web-01", "tool": "port_check", "port": 80, "address": "192.0.2.1"})
+        store.update_server("web-01", agent_version="0.3.1")  # an agent from before these tools
+        with pytest.raises(ToolFailure, match=r"read_file needs holmes-node 0\.4\.0 or newer, and web-01 runs 0\.3\.1"):
+            tools.run_tool({"server": "web-01", "tool": "read_file", "path": str(config)})
+        with pytest.raises(ToolFailure, match="connections needs holmes-node 0.4.0"):
+            tools.run_tool({"server": "web-01", "tool": "connections", "port": 22})
+        assert "exit code 0" in tools.run_tool({"server": "web-01", "tool": "connections"})
         with pytest.raises(ToolFailure, match="no server named 'mars'; the servers are: db-01, web-01"):
             tools.apps({"server": "mars"})
         with pytest.raises(ToolFailure, match="web-01 refused logs.tail .*; fleet_apps lists the app ids on web-01"):

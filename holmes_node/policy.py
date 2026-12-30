@@ -142,6 +142,64 @@ def is_glob_allowed(
     )
 
 
+# Configuration the AI may read (tools.py: read_file, find_files, list_dir): the folders above, plus /etc and
+# systemd's own unit folders, and where common /etc links point (os-release, resolv.conf). The OS still decides
+# too: the agent never runs as root, so it reads only what its user can read.
+CONFIG_ROOTS: Tuple[str, ...] = DEFAULT_ALLOWED_ROOTS + (
+    "/etc", "/usr/lib/systemd", "/lib/systemd", "/usr/lib/os-release", "/run/systemd/resolve")
+
+# Under /etc, on top of DENY_PATTERNS: keys and connection secrets that don't look like it by name.
+CONFIG_DENY: Tuple[str, ...] = DENY_PATTERNS + (
+    "/etc/ssh/ssh_host_*_key",
+    "/etc/ssl/private/*",
+    "/etc/pki/*/private/*",
+    "/etc/letsencrypt/accounts/*",
+    "/etc/letsencrypt/keys/*",
+    "/etc/ipsec.d/private/*",
+    "/etc/wireguard/*",
+    "/etc/openvpn/*",
+    "/etc/networkmanager/system-connections/*",  # Wi-Fi and VPN passwords (paths are matched lowercased)
+    "/etc/ppp/*",
+    "/etc/security/opasswd",
+    "/etc/rancher/*",
+    "/etc/kubernetes/*.conf",
+    "/etc/kubernetes/pki/*",
+    "/etc/mysql/debian.cnf",
+    "/var/lib/rancher/*",
+    "*.keytab",
+    "*htpasswd*",
+    "*htdigest*",
+    "*.keyring",
+    "*.keys",
+    "*sasl_passwd*",
+    "*userlist.txt",
+    "*/token",
+    "*node-token",
+    "*/smbpasswd",
+    "*/passwd.client",
+)
+
+# Read whole, these are data rather than configuration: listed, never shown.
+DATA_DENY: Tuple[str, ...] = ("*.sql", "*.dump", "*.csv", "*.tsv", "*.db", "*.sqlite", "*.sqlite3", "*.mdb",
+                              "*.ldif")
+
+
+def _password_file(path: str) -> bool:
+    """Files named like passwd hold passwords (htpasswd.users, sasl_passwd), except the world-readable user list."""
+    return any("passwd" in os.path.basename(p).lower() and p not in ("/etc/passwd", "/etc/passwd-")
+               for p in {os.path.normpath(path), os.path.realpath(path)})
+
+
+def is_config_allowed(path: str) -> bool:
+    """True if a configuration file or folder may be looked at (folders listed, files read)."""
+    return is_path_allowed(path, CONFIG_ROOTS, CONFIG_DENY) and not _password_file(path)
+
+
+def is_config_readable(path: str) -> bool:
+    """True if a file's content may be shown: configuration, not credentials or data."""
+    return is_path_allowed(path, CONFIG_ROOTS, CONFIG_DENY + DATA_DENY)
+
+
 _LOG_SUFFIXES = (".log", ".out", ".err")
 
 
