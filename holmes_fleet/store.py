@@ -1,7 +1,8 @@
 """Everything the control plane keeps, in one portable folder.
 
-    <data>/fleet.db                SQLite: servers, signals, incidents, investigations, chat, UI users,
-                                   changes waiting for a server, muted alerts, fixes tried, the AI's fix plans
+    <data>/fleet.db                SQLite: servers, signals, incidents, investigations, chat, conversations,
+                                   UI users, changes waiting for a server, muted alerts, fixes tried, the AI's
+                                   fix plans, what the AI cost (spend)
     <data>/ssh/id_ed25519(.pub)    the control plane key
     <data>/ssh/known_hosts         pinned host keys (one alias per server)
     <data>/evidence/<server>/<signal id>/<file>
@@ -30,7 +31,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from holmes_fleet.client import Address, command_name
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SIGNAL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
@@ -39,6 +40,23 @@ SEVERITIES = ("low", "medium", "high", "critical")
 MAX_SIGNAL_JSON = 64 * 1024
 USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}\$?$")  # also domain logins: jo@corp.example
 HOST = re.compile(r"^(?:\[(?P<v6>[0-9a-fA-F:.]+)\]|(?P<host>[A-Za-z0-9][A-Za-z0-9.-]{0,252}))(?::(?P<port>\d{1,5}))?$")
+
+# A message is about an incident or in a conversation: exactly one of the two ids is set.
+_CHAT = """(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER,
+    conversation_id INTEGER,
+    role TEXT NOT NULL,              -- engineer | ai
+    author TEXT NOT NULL,            -- the UI user, or the model
+    text TEXT NOT NULL,
+    ts REAL NOT NULL,
+    status TEXT NOT NULL,            -- a question: waiting | answering | answered | failed; an answer: done
+    progress TEXT,                   -- while answering: the last tool call
+    cost REAL NOT NULL DEFAULT 0,
+    tool_calls TEXT NOT NULL DEFAULT '[]',
+    error TEXT
+)"""
+_CHAT_COLUMNS = "id, incident_id, role, author, text, ts, status, progress, cost, tool_calls, error"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -137,21 +155,28 @@ CREATE TABLE IF NOT EXISTS investigations (
 );
 CREATE INDEX IF NOT EXISTS investigations_by_incident ON investigations (incident_id, id);
 CREATE INDEX IF NOT EXISTS investigations_by_status ON investigations (status, requested_at);
-CREATE TABLE IF NOT EXISTS chat (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    incident_id INTEGER NOT NULL,
-    role TEXT NOT NULL,              -- engineer | ai
-    author TEXT NOT NULL,            -- the UI user, or the model
-    text TEXT NOT NULL,
-    ts REAL NOT NULL,
-    status TEXT NOT NULL,            -- a question: waiting | answering | answered | failed; an answer: done
-    progress TEXT,                   -- while answering: the last tool call
-    cost REAL NOT NULL DEFAULT 0,
-    tool_calls TEXT NOT NULL DEFAULT '[]',
-    error TEXT
-);
+CREATE TABLE IF NOT EXISTS chat {CHAT};
 CREATE INDEX IF NOT EXISTS chat_by_incident ON chat (incident_id, id);
 CREATE INDEX IF NOT EXISTS chat_by_status ON chat (status, id);
+CREATE TABLE IF NOT EXISTS conversations (  -- Ask the AI about a server or an app, no incident needed
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,             -- the first question, cut short
+    server TEXT,                     -- what it is about: one server, one of its apps, or (NULL) the whole fleet
+    app TEXT,                        -- the app id on that server, or NULL
+    app_name TEXT,
+    created_by TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    last_at REAL NOT NULL,           -- the newest message
+    incident_id INTEGER              -- the incident opened from it, if any
+);
+CREATE INDEX IF NOT EXISTS conversations_by_time ON conversations (last_at);
+CREATE TABLE IF NOT EXISTS spend (  -- what each AI run cost; kept when what it was for is deleted
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,              -- investigation, plan or chat
+    cost REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS spend_by_time ON spend (ts);
 CREATE TABLE IF NOT EXISTS users (
     name TEXT PRIMARY KEY,
     password TEXT NOT NULL,          -- pbkdf2_sha256$iterations$salt$hash
@@ -222,13 +247,26 @@ CREATE TABLE IF NOT EXISTS plans (    -- the AI carrying out an option of its re
 );
 CREATE INDEX IF NOT EXISTS plans_by_incident ON plans (incident_id, id);
 CREATE INDEX IF NOT EXISTS plans_by_status ON plans (status, id);
+CREATE TABLE IF NOT EXISTS looks (     -- an engineer looking at a server from the UI, run by the puller (looks.py)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server TEXT NOT NULL,
+    tool TEXT NOT NULL,              -- a holmes-node tool, or logs
+    args TEXT NOT NULL,              -- JSON
+    requested_by TEXT NOT NULL,
+    requested_at REAL NOT NULL,
+    status TEXT NOT NULL,            -- waiting | running | done | failed
+    result TEXT,                     -- JSON, kept 15 minutes
+    error TEXT,
+    done_at REAL
+);
+CREATE INDEX IF NOT EXISTS looks_by_status ON looks (status, id);
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,          -- SHA-256 of the cookie; the cookie itself is never stored
     user TEXT NOT NULL,
     created_at REAL NOT NULL,
     seen_at REAL NOT NULL
 );
-"""
+""".replace("{CHAT}", _CHAT)
 
 
 class StoreError(ValueError):
@@ -387,7 +425,46 @@ class Store:
             self._add_column("servers", "backlog_seq", "INTEGER NOT NULL DEFAULT 0")  # 5 -> 6
             self._add_column("users", "approver", "INTEGER NOT NULL DEFAULT 0")  # 7 -> 8: may approve the AI's fixes
             self._db.execute("CREATE INDEX IF NOT EXISTS signals_unplaced ON signals (incident_id)")
+            self._chat_for_conversations()  # 8 -> 9
+            self._db.execute("CREATE INDEX IF NOT EXISTS chat_by_conversation ON chat (conversation_id, id)")
             self._db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+
+    def _chat_for_conversations(self) -> None:
+        """8 -> 9: a chat message is about an incident or in a conversation, so incident_id may be NULL.
+
+        SQLite can't drop a NOT NULL, so the table is rebuilt, ids and their sequence kept, and the costs so far are
+        copied to the spend ledger. Under BEGIN IMMEDIATE:
+        when the containers start together, the first one rebuilds and the others find it done.
+        """
+        if "conversation_id" in {r["name"] for r in self._db.execute("PRAGMA table_info(chat)")}:
+            return
+        if self._db.in_transaction:
+            self._db.commit()
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if "conversation_id" not in {r["name"] for r in self._db.execute("PRAGMA table_info(chat)")}:
+                seq = self._db.execute("SELECT seq FROM sqlite_sequence WHERE name='chat'").fetchone()
+                self._db.execute("DROP TABLE IF EXISTS chat_v9")
+                self._db.execute("CREATE TABLE chat_v9 " + _CHAT)
+                self._db.execute(f"INSERT INTO chat_v9 ({_CHAT_COLUMNS}) SELECT {_CHAT_COLUMNS} FROM chat")
+                self._db.execute("DROP TABLE chat")
+                self._db.execute("ALTER TABLE chat_v9 RENAME TO chat")
+                self._db.execute("CREATE INDEX IF NOT EXISTS chat_by_incident ON chat (incident_id, id)")
+                self._db.execute("CREATE INDEX IF NOT EXISTS chat_by_status ON chat (status, id)")
+                if seq is not None:  # ids of deleted messages are not given out again
+                    self._db.execute("UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='chat'", (seq["seq"],))
+                    self._db.execute("INSERT INTO sqlite_sequence (name, seq) SELECT 'chat', ? WHERE NOT EXISTS "
+                                     "(SELECT 1 FROM sqlite_sequence WHERE name='chat')", (seq["seq"],))
+                # what the AI cost so far moves to the ledger, once, so the daily budget keeps counting it
+                self._db.execute("INSERT INTO spend (ts, kind, cost) SELECT COALESCE(finished_at, started_at, "
+                                 "requested_at), 'investigation', cost FROM investigations WHERE cost > 0")
+                self._db.execute("INSERT INTO spend (ts, kind, cost) SELECT requested_at, 'plan', cost FROM plans "
+                                 "WHERE cost > 0")
+                self._db.execute("INSERT INTO spend (ts, kind, cost) SELECT ts, 'chat', cost FROM chat WHERE cost > 0")
+            self._db.commit()
+        except BaseException:
+            self._db.rollback()
+            raise
 
     def _add_column(self, table: str, column: str, decl: str) -> None:
         if column in {r["name"] for r in self._db.execute(f"PRAGMA table_info({table})")}:
@@ -634,3 +711,9 @@ def import_from(home: str, fileobj) -> int:
         return len(restored.servers())
     finally:
         restored.close()
+
+
+def record_spend(db: sqlite3.Connection, ts: float, kind: str, cost: float) -> None:
+    """Note what an AI run cost, inside the caller's transaction. The daily budget sums this ledger."""
+    if cost and cost > 0:
+        db.execute("INSERT INTO spend (ts, kind, cost) VALUES (?, ?, ?)", (ts, kind, cost))

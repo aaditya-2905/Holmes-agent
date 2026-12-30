@@ -1,4 +1,3 @@
-import { Fragment } from "preact";
 import { useState } from "preact/hooks";
 import type { App, Patch, ServerDetail } from "../api";
 import { href, size, when } from "../util";
@@ -19,7 +18,7 @@ export type Send = (patch: Patch) => Promise<void>;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-const RUNTIME: Record<string, string> = {
+export const RUNTIME: Record<string, string> = {
   docker: "Docker container",
   podman: "Podman container",
   systemd: "systemd service",
@@ -27,19 +26,22 @@ const RUNTIME: Record<string, string> = {
 };
 
 /** "registry/team/app:3f2a…" for an image named by a long digest-like tag; the full name is in the details. */
-function shortImage(image: string): string {
+export function shortImage(image: string): string {
   const name = image.split("/").pop() ?? image;
   const [repo, tag] = name.split(/[:@]/, 2);
   return tag && tag.length > 20 ? `${repo}:${tag.slice(0, 12)}…` : name;
 }
 
 /** The container runtime's start time, in the browser's time zone; as given when it doesn't parse. */
-function startedAt(value: string): string {
+export function startedAt(value: string): string {
+  // systemd's "Wed 2026-12-30 10:22:39 IST": a zone's short name can't be converted, so it is kept, without the clutter
+  const unit = value.match(/^[A-Z][a-z]{2} (\d{4}-\d\d-\d\d \d\d:\d\d):\d\d (\S+)$/);
+  if (unit) return `${unit[1]} ${unit[2]}`;
   const t = Date.parse(value);
   return Number.isNaN(t) ? value : new Date(t).toLocaleString();
 }
 
-function AppState({ state }: { state: string }) {
+export function AppState({ state }: { state: string }) {
   const tone: Tone = isUp(state) ? "ok" : state === "failed" || state === "exited" || state === "dead" ? "bad" : "idle";
   return (
     <span class={`state-text tone-${tone}`}>
@@ -98,7 +100,7 @@ function sum(values: (number | null)[]): number | null {
 
 // ------------------------------------------------------------- app details
 
-function AppAlerts({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
+export function AppAlerts({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
   const [adding, setAdding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const st = s.settings;
@@ -117,7 +119,6 @@ function AppAlerts({ a, s, locked, send }: { a: App; s: ServerDetail; locked: bo
   };
   return (
     <>
-      <h3>Alerts for {a.name}</h3>
       <label class="check">
         <input type="checkbox" checked={!a.ignored} disabled={locked} onChange={(e) => ignore(!(e.target as HTMLInputElement).checked)} />
         Watch {a.name} and open incidents for it
@@ -158,7 +159,7 @@ function AppAlerts({ a, s, locked, send }: { a: App; s: ServerDetail; locked: bo
   );
 }
 
-function LogSources({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
+export function LogSources({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
   const [path, setPath] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -182,7 +183,6 @@ function LogSources({ a, s, locked, send }: { a: App; s: ServerDetail; locked: b
   const canEdit = !locked && !busy;
   return (
     <>
-      <h3>Log sources</h3>
       {a.log_sources.length === 0 && off.length === 0 ? (
         <p class="muted small">None found.</p>
       ) : (
@@ -238,45 +238,7 @@ function LogSources({ a, s, locked, send }: { a: App; s: ServerDetail; locked: b
   );
 }
 
-function AppDetail({ a, s, locked, send }: { a: App; s: ServerDetail; locked: boolean; send: Send }) {
-  const facts: [string, string | number | null | undefined][] = [
-    ["App id", a.id],
-    ["About", a.description],
-    ["Compose", a.project ? `${a.project}${a.service ? ` / ${a.service}` : ""}` : null],
-    ["Image", a.image],
-    ["Unit", a.unit],
-    ["Runs as", a.owner],
-    ["Started", a.started_at ? startedAt(a.started_at) : null],
-    ["Exit code", a.exit_code],
-    ["Processes", a.pids],
-    ["OOM kills", a.oom_kills || null],
-  ];
-  return (
-    <div class="app-detail">
-      <dl class="kv">
-        {facts
-          .filter(([, v]) => v != null && v !== "")
-          .map(([k, v]) => (
-            <Fragment key={k}>
-              <dt>{k}</dt>
-              <dd>{k === "App id" ? <code>{v}</code> : v}</dd>
-            </Fragment>
-          ))}
-      </dl>
-      <div class="app-detail-cols">
-        <div>
-          <AppAlerts a={a} s={s} locked={locked} send={send} />
-        </div>
-        <div>
-          <LogSources a={a} s={s} locked={locked} send={send} />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function AppRow({ a, s, group, locked, send }: { a: App; s: ServerDetail; group: Group; locked: boolean; send: Send }) {
-  const [open, setOpen] = useState(false);
+function AppRow({ a, s, group }: { a: App; s: ServerDetail; group: Group }) {
   const unreadable = a.log_sources.filter((src) => !src.readable).length;
   const issues = appIssues(a, s.settings);
   const sub = [
@@ -284,69 +246,64 @@ function AppRow({ a, s, group, locked, send }: { a: App; s: ServerDetail; group:
     group.inHeader || (group.key === "services" && a.runtime === "systemd") ? null : RUNTIME[a.runtime] ?? `${a.runtime} ${a.kind}`,
     a.image ? shortImage(a.image) : a.description || (a.owner ? `user ${a.owner}` : null),
   ].filter(Boolean);
+  const to = href.app(s.name, a.id);
   return (
-    <>
-      <tr class={`clickable ${issues.length ? "has-issue" : ""}`} onClick={() => setOpen(!open)} aria-expanded={open}
-        tabIndex={0} onKeyDown={(e) => onKey(e, () => setOpen(!open))}>
-        <td>
-          <div class="app-name">
-            <span class={`caret ${open ? "open" : ""}`} aria-hidden="true" />
-            <span class="row-title">{a.name}</span>
-            {a.ignored && <span class="badge plain tag">not watched</span>}
-            {unreadable > 0 && <span class="badge plain tag warn-tag">{unreadable === 1 ? "a log" : `${unreadable} logs`} unreadable</span>}
-          </div>
-          {sub.length > 0 && <div class="muted small app-sub" title={a.image ?? a.description ?? undefined}>{sub.join(" · ")}</div>}
-        </td>
-        <td>
-          <AppState state={a.state} />
-          {issues.filter((i) => i !== a.state && !i.includes("incident")).map((i) => (
-            <div key={i} class="warn-text small">{i}</div>
-          ))}
-        </td>
-        <td class="num">
-          {a.cpu_pct == null ? (
-            <span class="muted">–</span>
-          ) : (
-            <span class={a.cpu_pct >= limit("app_cpu", s.settings) ? "crit-text" : ""}>{pct(a.cpu_pct)}</span>
-          )}
-        </td>
-        <td>
-          {a.memory_limit_bytes && a.mem_limit_pct != null ? (
-            <Meter value={a.mem_limit_pct} at={limit("app_memory_limit", s.settings)}
-              note={`${size(a.memory_bytes)} of ${size(a.memory_limit_bytes)}`} />
-          ) : a.memory_bytes != null ? (
-            size(a.memory_bytes)
-          ) : (
-            <span class="muted">–</span>
-          )}
-        </td>
-        <td class="num">{a.restart_count ?? <span class="muted">–</span>}</td>
-        <td class="num">
-          {a.open_incidents ? (
-            <a class="num-link hot" href={href.incidents({ server: s.name, app: a.id })} onClick={(e) => e.stopPropagation()}>
-              {a.open_incidents}
-            </a>
-          ) : (
-            <span class="muted">0</span>
-          )}
-        </td>
-      </tr>
-      {open && (
-        <tr class="detail-row">
-          <td colSpan={6}>
-            <AppDetail a={a} s={s} locked={locked} send={send} />
-          </td>
-        </tr>
-      )}
-    </>
+    <tr class={`clickable ${issues.length ? "has-issue" : ""}`} onClick={() => (location.hash = to)}>
+      <td>
+        <div class="app-name">
+          <a class="row-title" href={to} onClick={(e) => e.stopPropagation()}>
+            {a.name}
+          </a>
+          {a.ignored && <span class="badge plain tag">not watched</span>}
+          {unreadable > 0 && <span class="badge plain tag warn-tag">{unreadable === 1 ? "a log" : `${unreadable} logs`} unreadable</span>}
+        </div>
+        {sub.length > 0 && <div class="muted small app-sub" title={a.image ?? a.description ?? undefined}>{sub.join(" · ")}</div>}
+      </td>
+      <td>
+        <AppState state={a.state} />
+        {issues.filter((i) => i !== a.state && !i.includes("incident")).map((i) => (
+          <div key={i} class="warn-text small">{i}</div>
+        ))}
+      </td>
+      <td class="num">
+        {a.cpu_pct == null ? (
+          <span class="muted">–</span>
+        ) : (
+          <span class={a.cpu_pct >= limit("app_cpu", s.settings) ? "crit-text" : ""}>{pct(a.cpu_pct)}</span>
+        )}
+      </td>
+      <td>
+        {a.memory_limit_bytes && a.mem_limit_pct != null ? (
+          <Meter value={a.mem_limit_pct} at={limit("app_memory_limit", s.settings)}
+            note={`${size(a.memory_bytes)} of ${size(a.memory_limit_bytes)}`} />
+        ) : a.memory_bytes != null ? (
+          size(a.memory_bytes)
+        ) : (
+          <span class="muted">–</span>
+        )}
+      </td>
+      <td class="num">{a.restart_count || <span class="muted">{a.restart_count === 0 ? 0 : "–"}</span>}</td>
+      <td class="num">
+        {a.open_incidents ? (
+          <a class="num-link hot" href={href.incidents({ server: s.name, app: a.id })} onClick={(e) => e.stopPropagation()}>
+            {a.open_incidents}
+          </a>
+        ) : (
+          <span class="muted">0</span>
+        )}
+      </td>
+      <td class="row-go">
+        <a href={href.app(s.name, a.id, "logs")} onClick={(e) => e.stopPropagation()} aria-label={`${a.name}'s logs`}>
+          Logs
+        </a>
+      </td>
+    </tr>
   );
 }
 
-function GroupRows({ g, s, locked, send, collapsed, toggle }: {
+function GroupRows({ g, s, collapsed, toggle }: {
   g: Group;
   s: ServerDetail;
-  locked: boolean;
-  send: Send;
   collapsed: boolean;
   toggle: () => void;
 }) {
@@ -358,7 +315,7 @@ function GroupRows({ g, s, locked, send, collapsed, toggle }: {
     <tbody class="app-group">
       <tr class="group-row clickable" onClick={toggle} aria-expanded={!collapsed} tabIndex={0}
         onKeyDown={(e) => onKey(e, toggle)}>
-        <td colSpan={6}>
+        <td colSpan={7}>
           <div class="group-head">
             <span class={`caret ${collapsed ? "" : "open"}`} aria-hidden="true" />
             <span class="group-title">{g.title}</span>
@@ -378,7 +335,7 @@ function GroupRows({ g, s, locked, send, collapsed, toggle }: {
           </div>
         </td>
       </tr>
-      {!collapsed && g.apps.map((a) => <AppRow key={a.id} a={a} s={s} group={g} locked={locked} send={send} />)}
+      {!collapsed && g.apps.map((a) => <AppRow key={a.id} a={a} s={s} group={g} />)}
     </tbody>
   );
 }
@@ -387,7 +344,7 @@ function GroupRows({ g, s, locked, send, collapsed, toggle }: {
 
 type Show = "all" | "attention";
 
-export function AppsTab({ s, locked, send }: { s: ServerDetail; locked: boolean; send: Send }) {
+export function AppsTab({ s }: { s: ServerDetail }) {
   const [text, setText] = useState("");
   const [show, setShow] = useState<Show>("all");
   const [system, setSystem] = useState(false);
@@ -425,7 +382,7 @@ export function AppsTab({ s, locked, send }: { s: ServerDetail; locked: boolean;
         <input
           type="search"
           class="search"
-          placeholder="Search name, image, project or unit"
+          placeholder="Filter by name, image, project or unit"
           value={text}
           onInput={(e) => setText((e.target as HTMLInputElement).value)}
         />
@@ -436,15 +393,14 @@ export function AppsTab({ s, locked, send }: { s: ServerDetail; locked: boolean;
           </label>
         )}
         <span class="toolbar-end muted small">
-          {s.inventory_at ? `Apps found ${when(s.inventory_at)}` : ""}
-          {s.usage?.at ? ` · usage ${when(s.usage.at)}` : ""}
+          {s.inventory_at ? `As of ${when(s.usage?.at ?? s.inventory_at)}` : ""}
         </span>
       </div>
 
       <Card flush>
         {groups.length === 0 ? (
           <p class="muted card-pad">
-            {!s.inventory_at ? "Not pulled yet." : show === "attention" && !q ? "Nothing needs a look." : filtered ? "No app matches." : "No apps found."}
+            {!s.inventory_at ? "Not read yet." : show === "attention" && !q ? "Nothing needs a look." : filtered ? "No app matches." : "No apps found."}
           </p>
         ) : (
           <div class="table-wrap">
@@ -456,6 +412,7 @@ export function AppsTab({ s, locked, send }: { s: ServerDetail; locked: boolean;
                 <col class="w-mem" />
                 <col class="w-num" />
                 <col class="w-num" />
+                <col class="w-go" />
               </colgroup>
               <thead>
                 <tr>
@@ -465,16 +422,17 @@ export function AppsTab({ s, locked, send }: { s: ServerDetail; locked: boolean;
                   <th>Memory</th>
                   <th class="num">Restarts</th>
                   <th class="num">Incidents</th>
+                  <th><span class="sr-only">Go to</span></th>
                 </tr>
               </thead>
               {groups.map((g) => (
-                <GroupRows key={g.key} g={g} s={s} locked={locked} send={send} collapsed={collapsed.has(g.key)} toggle={() => toggle(g.key)} />
+                <GroupRows key={g.key} g={g} s={s} collapsed={collapsed.has(g.key)} toggle={() => toggle(g.key)} />
               ))}
             </table>
           </div>
         )}
         <p class="muted small card-foot">
-          Select an app for its details, its own alert rules and its log sources. CPU is a share of the whole server.
+          CPU is a share of the whole server.
         </p>
       </Card>
     </>

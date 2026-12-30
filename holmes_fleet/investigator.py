@@ -2,9 +2,9 @@
 
     python3 -m holmes_fleet.investigator      keep investigating (the container's second service)
 
-It also answers the engineers' questions about an incident from the UI's chat
-(holmes_fleet/chat.py), on its own thread, so a question isn't stuck behind a
-long investigation.
+It also answers the engineers' questions from the UI, about an incident or in a
+conversation about any server or app (holmes_fleet/chat.py, conversations.py),
+on its own thread, so a question isn't stuck behind a long investigation.
 
 It needs Holmes and an LLM: MODEL plus that provider's key (ANTHROPIC_API_KEY,
 OPENAI_API_KEY, OPENROUTER_API_KEY, ...), the same as Holmes itself. Limits are in
@@ -46,9 +46,10 @@ from holmes.core.tools import (
     ToolsetTag,
 )
 from holmes.core.tools_utils.tool_executor import ToolExecutor
-from holmes_fleet import chat, fixes, incidents, investigations, plans
+from holmes_fleet import chat, conversations, fixes, incidents, investigations, plans
 from holmes_fleet.client import Connection, FleetError, RpcError
 from holmes_fleet.investigations import Job, Limits
+from holmes_fleet.nodetools import NODE_TOOL_ARGS, NODE_TOOL_BOOLEANS, NODE_TOOL_INTEGERS, NODE_TOOLS, needs
 from holmes_fleet.puller import Puller
 from holmes_fleet.store import Server, Store, StoreError
 from holmes_node.config import DEFAULT_RULES
@@ -62,28 +63,6 @@ CHAT_POLL = 1.0
 HEARTBEAT = 15.0
 
 # What holmes-node's tool.run offers (holmes_node/tools.py); the server checks every argument itself.
-NODE_TOOLS = {
-    "uptime": "uptime and load averages",
-    "memory": "memory and swap use in MB (free -m)",
-    "disk": "space used on each filesystem (df -hT)",
-    "disk_inodes": "inodes used on each filesystem (df -i)",
-    "processes": "top processes with command lines; args: sort (cpu|memory), limit (1-200)",
-    "ports": "listening TCP and UDP ports (ss -tuln)",
-    "connections": "socket counts by state (ss -s)",
-    "network": "network interfaces and addresses (ip -br addr)",
-    "service_status": "systemctl status of one unit with its last 20 log lines; args: unit, user (true for a "
-                      "user service of the agent's user)",
-    "failed_units": "units in the failed state; args: user",
-    "journal": "journal entries, newest last; args: unit or user_unit, priority (emerg..debug), minutes "
-               "(1-10080, default 30), lines (1-5000, default 200), grep",
-    "kernel": "kernel messages (OOM killer, disk and network errors); args: minutes, lines",
-    "container_inspect": "state, health, limits, mounts and ports of a container (no environment); args: app "
-                         "(the container's app id)",
-    "list_dir": "files in a folder (names, sizes, times; never contents); args: path",
-    "dir_sizes": "size of each item in a folder, largest first; args: path",
-}
-NODE_TOOL_ARGS = ("unit", "user", "user_unit", "priority", "minutes", "lines", "grep", "sort", "limit", "app", "path")
-
 _BACKGROUND = """\
 How the data got here: an agent on each server (holmes-node) watches the apps (systemd services, Docker and Podman \
 containers) and the host. When one of its rules fired, it captured evidence at that moment: metrics from the 30 \
@@ -91,7 +70,9 @@ minutes before, logs from before and shortly after, kernel messages, top process
 plane pulled the evidence and grouped related signals into this incident.
 
 Your tools only read. On a server they go through holmes-node, which runs only its own allow-listed read-only \
-commands and refuses paths its policy does not allow. You cannot change anything yourself.
+commands and refuses paths its policy does not allow. You can read configuration files (masked), on the server and \
+inside containers, and check ports and web services on the server itself, but never reach another host from it. You \
+cannot change anything yourself.
 """
 
 _RULES = """\
@@ -213,6 +194,39 @@ incident.
 - When you suggest a command, say whether it changes anything. You never run anything that changes the servers.
 - If the engineer asks for another way to fix it, give one that differs from the options in the report and from \
 what was tried, not the same advice in other words.
+
+""" + _RULES
+
+ASK_PROMPT = """\
+You are an experienced site reliability engineer and the partner of the engineer you are talking to. They look \
+after Linux servers watched by holmes-fleet and ask you about them instead of logging in: how an app is doing, why \
+something is slow, what is filling a disk, how a container is set up, whether something is wrong.
+
+How the data gets to you: an agent on each server (holmes-node) knows its apps (systemd services, Docker and Podman \
+containers) and their logs, and records what its alert rules detect. Your tools only read. On a server they go \
+through holmes-node, which runs only its own allow-listed read-only commands and refuses paths its policy does not \
+allow. You cannot change anything yourself, and you never get a shell.
+
+What you can see on a server: its apps, their logs and state, a container's setup (container_inspect: ports, mounts, \
+limits, health and the names of its environment variables, never their values), files inside a container \
+(container_files, container_file), what Docker's images, volumes and containers take on disk (docker_disk), memory, \
+disks, processes, the journal, configuration files (read_file, find_files, service_config: nginx, systemd units, \
+compose files, app configs; secrets are masked, credential files are never shown), and the network as seen from the \
+server itself (ports, connections, routes, port_check, http_check: only the server's own addresses, so "can the \
+server reach X" elsewhere can't be tested). Find a file before reading it when you don't know where it is.
+
+How to answer:
+- Answer the question that was asked, directly, in Markdown. Lead with the answer, then the facts it rests on.
+- Look before you answer: use the tools for anything about the servers, and don't guess what a tool can tell you. \
+Say what you checked.
+- What the conversation is about is below. Use the other servers when the question needs them (an app and its \
+database, say).
+- If something can't be found out with these tools, say so and what would answer it (a permission to grant, a log \
+to turn on, a command the engineer can run).
+- When you suggest a command, say whether it changes anything, and as which user on which server it runs.
+- If you find a real problem that needs fixing, say so plainly, with the evidence, and tell the engineer they can \
+open an incident from this conversation: then you investigate it fully and offer two ways to fix it, which they \
+can carry out themselves or have approved and done.
 
 """ + _RULES
 
@@ -367,9 +381,10 @@ class Sessions:
 
 
 class FleetTools:
-    """What the AI can do, for one incident. Each method returns text, or raises ToolFailure."""
+    """What the AI can do, for one incident (or, with no incident, in a conversation). Each method returns text, or
+    raises ToolFailure."""
 
-    def __init__(self, store: Store, sessions: Sessions, incident_id: int,
+    def __init__(self, store: Store, sessions: Sessions, incident_id: Optional[int],
                  clock: Callable[[], float] = time.time) -> None:
         self.store = store
         self.sessions = sessions
@@ -397,7 +412,9 @@ class FleetTools:
 
     def evidence_manifest(self) -> List[Tuple[str, str, int]]:
         """(reference, path, bytes) of every evidence file of this incident."""
-        out = []
+        out: List[Tuple[str, str, int]] = []
+        if self.incident_id is None:
+            return out
         for sig in incidents.signals_of(self.store, self.incident_id):
             for path in incidents.evidence_files(self.store, sig):
                 out.append((f"{sig['id']}/{os.path.basename(path)}", path, os.path.getsize(path)))
@@ -494,6 +511,12 @@ class FleetTools:
         tool = _text(params, "tool", required=True)
         if tool not in NODE_TOOLS:
             raise ToolFailure(f"unknown tool {tool!r}; the tools are: {', '.join(NODE_TOOLS)}")
+        version = self.store.server(server).agent_version
+        need = needs(tool, params, version)
+        if need:
+            raise ToolFailure(f"{tool} needs holmes-node {need} or newer, and {server} runs {version}. Don't retry it "
+                              f"there; use the other tools, and tell the engineer that updating the agent on {server} "
+                              f"(./fleet install {server} ...) adds it")
         args = {k: params[k] for k in NODE_TOOL_ARGS if params.get(k) not in (None, "")}
         result = self._remote(server, "tool.run", {"tool": tool, "args": args})
         output = limit_lines(str(result.get("output", "")), MAX_LINES)
@@ -517,10 +540,11 @@ class FleetTools:
         days = _int(params, "days", 7, 1, 365)
         server = self._server(params) if _text(params, "server") else None
         sql = "SELECT * FROM incidents WHERE opened_at >= ? AND id != ?" + (" AND server=?" if server else "")
-        args: Tuple[Any, ...] = (self.clock() - days * 86400, self.incident_id) + ((server,) if server else ())
+        args: Tuple[Any, ...] = (self.clock() - days * 86400, self.incident_id or 0) + ((server,) if server else ())
         rows = self.store.query(sql + " ORDER BY opened_at DESC LIMIT 100", args)
         if not rows:
-            return f"No other incidents in the last {days} days" + (f" on {server}" if server else "") + "."
+            other = "other " if self.incident_id is not None else ""
+            return f"No {other}incidents in the last {days} days" + (f" on {server}" if server else "") + "."
         out = []
         for inc in rows:
             report = investigations.latest_report(self.store, inc["id"])
@@ -685,6 +709,15 @@ def incident_context(store: Store, incident_id: int, tools: FleetTools, now: Opt
     if repeats:
         lines.append(f"- and {repeats} repeat(s) of the signals above")
 
+    if inc["category"] == incidents.MANUAL:
+        conv = conversations.of_incident(store, incident_id)
+        lines += ["", "## How it was opened",
+                  "An engineer opened this incident by hand, from a conversation with the AI"
+                  + (f" about {conversations.describe(conv)}" if conv is not None else "")
+                  + ". Nothing fired for it: start from what they found, then check the servers."]
+        if conv is not None:
+            lines += ["", "### The conversation (the last messages)"] + conversations.transcript(store, conv["id"])
+
     tried = fixes.tried(store, inc, _when, now)
     if tried:
         lines += ["", "## What was tried (fixes the engineers did, and whether they held)"] + tried
@@ -702,6 +735,43 @@ def incident_context(store: Store, incident_id: int, tools: FleetTools, now: Opt
     if apps:
         lines += ["", f"## Affected apps (inventory pulled at {_when(server.inventory_at)})"]
         lines += [format_app(a) for a in apps]
+    return "\n".join(lines)
+
+
+def conversation_context(store: Store, conv: Any, tools: FleetTools, now: Optional[float] = None) -> str:
+    """What the AI is told about a conversation before its first answer: what it is about, and what is known."""
+    now = now or time.time()
+    lines = [f"# What we are talking about: {conversations.describe(conv)}",
+             f"Started by {conv['created_by']} at {_when(conv['created_at'])}; now: {_when(now)}.",
+             "", "## Servers", tools.servers({})]
+    if conv["server"] is None:
+        open_incidents = incidents.listing(store)
+    else:
+        try:
+            server: Optional[Server] = store.server(conv["server"])
+        except StoreError:
+            server = None
+        if server is None:
+            lines += ["", f"(The server {conv['server']} has been removed from the fleet since.)"]
+        elif conv["app"]:
+            app = next((a for a in (server.inventory or {}).get("apps", [])
+                        if isinstance(a, dict) and a.get("id") == conv["app"]), None)
+            lines += ["", f"## The app (inventory pulled at {_when(server.inventory_at)})",
+                      format_app(app) if app else f"- {conv['app']}: not in the last inventory (gone, or renamed)"]
+        open_incidents = incidents.listing(store, server=conv["server"])
+        if conv["app"]:
+            open_incidents = [i for i in open_incidents
+                              if any(s[:2] == ["app", conv["app"]] for s in json.loads(i["subjects"]))]
+        recent = store.query("SELECT rule, subject_name, COUNT(*) AS n, MAX(ts) AS last FROM signals "
+                             "WHERE server=? AND ts>=? AND status!='resolved'"
+                             + (" AND subject_kind='app' AND subject_id=?" if conv["app"] else "")
+                             + " GROUP BY rule, subject_kind, subject_id ORDER BY last DESC LIMIT 20",
+                             (conv["server"], now - 86400) + ((conv["app"],) if conv["app"] else ()))
+        lines += ["", "## Alerts in the last 24 h"]
+        lines += [f"- {r['rule']} on {r['subject_name']}: {r['n']}x, last at {_when(r['last'])}" for r in recent] \
+            or ["- none"]
+    lines += ["", "## Open incidents" + ("" if conv["server"] is None else " here")]
+    lines += [f"- #{i['id']} {i['severity']} {i['status']}: {i['title']}" for i in open_incidents[:30]] or ["- none"]
     return "\n".join(lines)
 
 
@@ -771,8 +841,8 @@ def fleet_toolset(tools: FleetTools, on_call: Optional[Callable[[str], None]] = 
              "server": server,
              "tool": _p("the tool name", required=True),
              **{name: _p(f"argument {name}, for the tools that take it",
-                         "integer" if name in ("minutes", "lines", "limit") else
-                         "boolean" if name == "user" else "string") for name in NODE_TOOL_ARGS}}),
+                         "integer" if name in NODE_TOOL_INTEGERS else
+                         "boolean" if name in NODE_TOOL_BOOLEANS else "string") for name in NODE_TOOL_ARGS}}),
         ("fleet_signal_history", "What the server's agent detected in the past hours (all apps and the host), "
          "with the incident each signal belongs to.", tools.signal_history, {
              "server": server,
@@ -783,6 +853,8 @@ def fleet_toolset(tools: FleetTools, on_call: Optional[Callable[[str], None]] = 
              "server": _p("only this server (default: all)"),
              "days": _p("how far back (default 7)", "integer")}),
     ] + list(extra or [])
+    if tools.incident_id is None:  # a conversation: no evidence of its own
+        specs = [spec for spec in specs if spec[0] != "fleet_read_evidence"]
     return Toolset(
         name="fleet", description="Incident evidence and read-only access to the servers holmes-fleet watches.",
         enabled=True, status=ToolsetStatusEnum.ENABLED, tags=[ToolsetTag.CORE],
@@ -940,6 +1012,8 @@ class Investigator:
         return True
 
     def chat_messages(self, question: Any, tools: FleetTools) -> List[Dict[str, str]]:
+        if question["conversation_id"] is not None:
+            return self.ask_messages(question, tools)
         incident_id = question["incident_id"]
         context = incident_context(self.store, incident_id, tools, self.clock())
         report = investigations.latest_report(self.store, incident_id)
@@ -953,9 +1027,23 @@ class Investigator:
         messages.append({"role": "user", "content": question["text"]})
         return messages
 
+    def ask_messages(self, question: Any, tools: FleetTools) -> List[Dict[str, str]]:
+        conv = conversations.get(self.store, question["conversation_id"])
+        if conv is None:
+            raise ValueError("the conversation was deleted")
+        messages = [{"role": "system", "content": ASK_PROMPT},
+                    {"role": "user", "content": conversation_context(self.store, conv, tools, self.clock())},
+                    {"role": "assistant", "content": "Understood. What would you like to know?"}]
+        for role, text in chat.history(self.store, question):
+            messages.append({"role": "user" if role == "engineer" else "assistant", "content": text})
+        messages.append({"role": "user", "content": question["text"]})
+        return messages
+
     def answer(self, question: Any) -> None:
+        about = (f"conversation #{question['conversation_id']}" if question["conversation_id"] is not None
+                 else f"incident #{question['incident_id']}")
         self.chatting = question["incident_id"]
-        log.info("incident #%d: answering a question from %s", question["incident_id"], question["author"])
+        log.info("%s: answering a question from %s", about, question["author"])
         sessions = Sessions(self.store, self.connect)
         tools = FleetTools(self.store, sessions, question["incident_id"], self.clock)
         try:
@@ -968,7 +1056,7 @@ class Investigator:
             chat.fail(self.store, question, self._interrupted())
         except Exception as e:  # anything: tell the engineer, keep the loop alive
             chat.fail(self.store, question, f"{type(e).__name__}: {e}")
-            log.exception("incident #%d: answering failed", question["incident_id"])
+            log.exception("%s: answering failed", about)
         finally:
             sessions.close()
             self.chatting = None

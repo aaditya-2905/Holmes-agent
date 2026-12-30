@@ -10,6 +10,10 @@ the docker group, nothing else) and offers the agent a socket of its own on whic
     GET /containers/ID/logs?stdout&stderr&tail&since  its logs, read once (never followed)
     GET /events?since&until&filters                   how given containers stopped (die, oom), over a past
                                                       window of at most an hour: type, time and exit code only
+    GET /system/df                                    disk used by images, containers, volumes and build cache
+    GET /containers/ID/files?path=P                   (this gateway's own) one file inside a container, at most
+                                                      2 MB, or the names in one of its folders; read from the
+                                                      runtime's archive API, never passed on whole
 
 And one change, only where root allowed it:
 
@@ -17,8 +21,9 @@ And one change, only where root allowed it:
                                                       (root-owned) lists, at most once per 5 minutes
 
 Without that file nothing is restarted. Anything else (starting, stopping, exec, images, volumes, following events)
-is refused. Environment variables, which often hold passwords, and labels other than the Compose project and
-service, are removed from every answer.
+is refused. Environment variables, which often hold passwords, are removed from every answer (only their names
+are kept), and so are labels other than the Compose project and service. Files that hold credentials (keys,
+.env files, /run/secrets, ...) are refused inside containers too.
 
 It is one self-contained file (standard library only, Python 3.7+), installed root-owned outside the agent's
 home so the agent's user can't change what the gateway runs. systemd starts it on the first connection
@@ -29,19 +34,24 @@ Run by hand for a test: python3 docker_gateway.py --listen /tmp/gw.sock
 from __future__ import annotations
 
 import argparse
+import base64
+import fnmatch
 import http.client
+import io
 import json
 import logging
 import os
 import re
 import socket
+import posixpath
 import sys
+import tarfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn, UnixStreamServer
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 log = logging.getLogger("holmes-docker-gateway")
 
@@ -60,6 +70,22 @@ EVENT_KINDS = ("die", "oom")
 ALLOW_FILE = "/etc/holmes-node/actions.json"  # the same file holmes_node/actions.py reads
 RESTART_COOLDOWN = 300.0
 RESTART_TIMEOUT = 60.0
+MAX_FILE = 2 * 1024 * 1024  # a file inside a container: larger ones are described, not read
+MAX_SCAN = 128 * 1024 * 1024  # how much of a folder's archive is read to list it
+MAX_ENTRIES = 2000  # names listed from one folder
+MAX_ENV_NAMES = 300
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,127}$")
+
+# Inside containers, never: the same credentials the agent's own policy refuses (holmes_node/policy.py, which
+# checks first; this is the gateway's own line), matched on the whole path and on the file name, lowercased.
+FILE_DENY = (
+    "/proc", "/proc/*", "/sys", "/sys/*", "/dev", "/dev/*", "/run/secrets", "/run/secrets/*", "/var/run/secrets",
+    "/var/run/secrets/*", "/etc/shadow*", "/etc/gshadow*", "/etc/sudoers*", "/etc/ssh/ssh_host_*_key",
+    "/etc/ssl/private/*", "*/.ssh/*", "*/.gnupg/*", "*/.aws/*", "*/.kube/*", "*/.docker/config.json",
+    "*/.netrc", "*/.pgpass", "*/.my.cnf", "*/.git-credentials", "*/.vault-token", "*.key", "*.pem", "*.p12", "*.pfx",
+    "*.jks", "*.keystore", "*.keytab", "*.kdbx", "*.keyring", "id_rsa*", "id_ed25519*", "id_ecdsa*", "*.env", ".env",
+    ".env.*", "*secret*", "*credential*", "*password*", "*htpasswd*", "*kubeconfig*", "*/token", "*node-token",
+)
 
 # The same labels the agent keeps (holmes_node.containers): the rest can carry secrets.
 LABEL_KEEP_PREFIXES = (
@@ -82,6 +108,7 @@ _TIME = re.compile(r"^[0-9]{1,12}(\.[0-9]{1,9})?$")
 ROUTES: List[Tuple["re.Pattern[str]", str, Dict[str, "re.Pattern[str]"]]] = [
     (re.compile(r"^/_ping$"), "ping", {}),
     (re.compile(r"^/version$"), "version", {}),
+    (re.compile(r"^/system/df$"), "df", {}),
     (re.compile(r"^/containers/json$"), "list", {"all": _FLAG, "limit": _COUNT}),
     (re.compile(r"^/containers/" + _ID + r"/json$"), "inspect", {}),
     (re.compile(r"^/containers/" + _ID + r"/logs$"), "logs", {
@@ -89,10 +116,12 @@ ROUTES: List[Tuple["re.Pattern[str]", str, Dict[str, "re.Pattern[str]"]]] = [
     }),
 ]
 REFUSED = ("holmes-docker-gateway allows only reading containers: GET /containers/json, "
-           "/containers/ID/json, /containers/ID/logs (no follow) and /events (die and oom of given containers, "
-           "over a past window); and POST /containers/ID/restart of the containers root allowed")
+           "/containers/ID/json, /containers/ID/logs (no follow), /containers/ID/files?path=P (a file or a folder's "
+           "names, never credentials), /system/df and /events (die and oom of given containers, over a past "
+           "window); and POST /containers/ID/restart of the containers root allowed")
 _CONTAINER_ID = re.compile("^" + _ID + "$")
 _RESTART = re.compile(r"^/containers/(" + _ID + r")/restart$")
+_FILES = re.compile(r"^/containers/(" + _ID + r")/files$")
 _STOP_SECONDS = re.compile(r"^[0-9]{1,2}$")
 
 
@@ -135,6 +164,152 @@ class Refused(Exception):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+def file_path_ok(path: str) -> bool:
+    """A path inside a container that may be asked for: absolute, one spelling, not a credential."""
+    if not isinstance(path, str) or not path.startswith("/") or "\x00" in path or len(path) > 1024:
+        return False
+    if path != "/" and (posixpath.normpath(path) != path or path.startswith("//")):
+        return False
+    lowered = path.lower()
+    for pattern in FILE_DENY:
+        if fnmatch.fnmatchcase(lowered, pattern) or fnmatch.fnmatchcase(posixpath.basename(lowered), pattern):
+            return False
+    base = posixpath.basename(lowered)
+    return "passwd" not in base or path in ("/etc/passwd", "/etc/passwd-")
+
+
+def files_target(target: str) -> Tuple[str, str]:
+    """(container id, path inside it) of a files request, or Refused."""
+    if len(target) > 2048:
+        raise Refused(414, "request target too long")
+    parts = urlsplit(target)
+    found = _FILES.match(_API_VERSION.sub("", parts.path, count=1))
+    if found is None:
+        raise Refused(403, REFUSED)
+    args = parse_qsl(parts.query, keep_blank_values=True)
+    if len(args) != 1 or args[0][0] != "path":
+        raise Refused(403, f"{REFUSED}; files take exactly one path")
+    path = args[0][1]
+    if not file_path_ok(path):
+        raise Refused(403, f"{path[:200]} is refused: credentials, secrets and /proc, /sys, /dev are never read")
+    return found.group(1), path
+
+
+class _Capped(io.RawIOBase):
+    """At most ``limit`` bytes of a stream, then the end, remembering that it was cut."""
+
+    def __init__(self, raw: Any, limit: int) -> None:
+        self.raw = raw
+        self.left = limit
+        self.cut = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buf: Any) -> int:
+        if self.left <= 0:
+            self.cut = True
+            return 0
+        data = self.raw.read(min(len(buf), self.left, 65536))
+        if not data:
+            return 0
+        n = len(data)
+        buf[:n] = data
+        self.left -= n
+        return n
+
+
+def _kind(member: tarfile.TarInfo) -> str:
+    return ("dir" if member.isdir() else "file" if member.isreg() else "link" if member.issym() or member.islnk()
+            else "other")
+
+
+def _entry(name: str, member: Optional[tarfile.TarInfo]) -> Dict[str, Any]:
+    if member is None:  # a folder known only from the paths below it
+        return {"name": name, "kind": "dir", "size": None, "mode": None, "mtime": None, "owner": None, "link": None}
+    owner = f"{member.uname or member.uid}:{member.gname or member.gid}"
+    return {"name": name, "kind": _kind(member), "size": member.size if member.isreg() else None,
+            "mode": member.mode & 0o7777, "mtime": int(member.mtime), "owner": owner,
+            "link": member.linkname[:500] if member.issym() or member.islnk() else None}
+
+
+def read_archive(stream: Any, path: str, max_file: int = MAX_FILE, max_scan: int = MAX_SCAN,
+                 max_entries: int = MAX_ENTRIES) -> Dict[str, Any]:
+    """What a runtime's archive of ``path`` (a tar stream) holds: the file and its bytes (when it is a regular file
+    of at most max_file bytes), or the names directly in the folder. Reads at most max_scan bytes."""
+    capped = _Capped(stream, max_scan)
+    base = posixpath.basename(path.rstrip("/"))
+    out: Dict[str, Any] = {"path": path, "kind": "dir", "entries": [], "cut": False, "data": None}
+    children: Dict[str, Optional[tarfile.TarInfo]] = {}
+    first = True
+    try:
+        with tarfile.open(fileobj=io.BufferedReader(capped, 65536), mode="r|") as tar:
+            for member in tar:
+                name = member.name
+                while name.startswith("./"):
+                    name = name[2:]
+                name = name.strip("/")
+                if first:
+                    first = False
+                    if base and name == base:  # the target itself: a file, a link, or the folder's own entry
+                        out.update(_entry(base, member))
+                        out["path"] = path
+                        if member.isreg() and member.size <= max_file:
+                            f = tar.extractfile(member)
+                            out["data"] = f.read(max_file + 1) if f else None
+                        if not member.isdir():
+                            out.pop("entries")
+                            return out
+                        continue
+                rel = name[len(base) + 1:] if base and name.startswith(base + "/") else name
+                if not rel:
+                    continue
+                head, _, rest = rel.partition("/")
+                if head not in children or (not rest and children[head] is None):
+                    if head not in children and len(children) >= max_entries:
+                        out["cut"] = True
+                        break
+                    children[head] = None if rest else member
+    except tarfile.TarError:
+        if not capped.cut and first:
+            raise
+        out["cut"] = True
+    out["cut"] = out["cut"] or capped.cut
+    out["entries"] = sorted((_entry(n, m) for n, m in children.items()), key=lambda e: (e["kind"] != "dir", e["name"]))
+    return out
+
+
+def env_names(env: Any) -> List[str]:
+    """The names of a container's environment variables, never their values."""
+    names: List[str] = []
+    for item in env if isinstance(env, list) else []:
+        name = str(item).split("=", 1)[0]
+        if _ENV_NAME.match(name) and name not in names:
+            names.append(name)
+        if len(names) >= MAX_ENV_NAMES:
+            break
+    return names
+
+
+def scrub_df(data: Any) -> Dict[str, Any]:
+    """Docker's disk use, without labels or mount points."""
+    data = data if isinstance(data, dict) else {}
+    usage = lambda v: v.get("UsageData") if isinstance(v.get("UsageData"), dict) else {}  # noqa: E731
+    return {
+        "LayersSize": data.get("LayersSize"),
+        "Images": [dict(_pick(i, ("Id", "Size", "SharedSize", "Containers", "Created")),
+                        RepoTags=[str(t)[:200] for t in (i.get("RepoTags") or [])[:5]])
+                   for i in data.get("Images") or [] if isinstance(i, dict)],
+        "Containers": [_pick(c, ("Id", "Names", "Image", "State", "SizeRw", "SizeRootFs"))
+                       for c in data.get("Containers") or [] if isinstance(c, dict)],
+        "Volumes": [{"Name": str(v.get("Name", ""))[:200], "Driver": v.get("Driver"),
+                     "Size": usage(v).get("Size"), "RefCount": usage(v).get("RefCount")}
+                    for v in data.get("Volumes") or [] if isinstance(v, dict)],
+        "BuildCache": [_pick(b, ("Type", "Size", "InUse", "Shared")) for b in data.get("BuildCache") or []
+                       if isinstance(b, dict)],
+    }
 
 
 def _events_query(query: str, now: float) -> str:
@@ -236,6 +411,7 @@ def scrub_inspect(data: Any) -> Dict[str, Any]:
                                              "Pid", "ExitCode", "Error", "StartedAt", "FinishedAt", "Health"))
     out["Config"] = _pick(config, ("Image", "User", "Cmd", "Entrypoint", "WorkingDir"))
     out["Config"]["Labels"] = _labels(config.get("Labels"))
+    out["Config"]["EnvNames"] = env_names(config.get("Env"))  # names only: the values often hold passwords
     out["HostConfig"] = _pick(host, ("RestartPolicy", "Memory", "MemorySwap", "NanoCpus", "CpuQuota",
                                      "CpuPeriod", "PidsLimit"))
     out["HostConfig"]["LogConfig"] = {"Type": log_config.get("Type")}  # its options can hold credentials
@@ -295,6 +471,9 @@ class Handler(BaseHTTPRequestHandler):
             self.server.slots.release()
 
     def _get(self) -> None:
+        if _FILES.match(_API_VERSION.sub("", urlsplit(self.path).path, count=1)):
+            self._files()
+            return
         try:
             name, path = route(self.path)
         except Refused as e:
@@ -319,9 +498,10 @@ class Handler(BaseHTTPRequestHandler):
                 if len(body) > MAX_JSON:
                     self._send(502, json.dumps({"message": f"answer over {MAX_JSON} bytes"}).encode())
                     return
-                if name in ("list", "inspect"):
+                if name in ("list", "inspect", "df"):
                     data = json.loads(body)
-                    body = json.dumps(scrub_list(data) if name == "list" else scrub_inspect(data)).encode()
+                    scrub = scrub_list if name == "list" else scrub_inspect if name == "inspect" else scrub_df
+                    body = json.dumps(scrub(data)).encode()
                 self._send(200, body, resp.getheader("Content-Type", "application/json"))
         except (OSError, http.client.HTTPException, ValueError) as e:
             log.warning("GET %s on %s failed: %s", path, self.server.upstream, e)
@@ -331,6 +511,39 @@ class Handler(BaseHTTPRequestHandler):
                 pass  # the agent went away
         finally:
             conn.close()
+
+    def _files(self) -> None:
+        """One file inside a container, or the names in one of its folders, as JSON (never the archive itself)."""
+        try:
+            cid, path = files_target(self.path)
+        except Refused as e:
+            self._refuse(e.status, str(e))
+            return
+        conn = _UnixConnection(self.server.upstream)
+        upstream = f"/containers/{cid}/archive?path={quote(path, safe='/')}"
+        try:
+            conn.request("GET", upstream, headers={"Host": "docker"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                self._send(resp.status, resp.read(MAX_ERROR), resp.getheader("Content-Type", "application/json"))
+                return
+            found = read_archive(resp, path)
+        except (OSError, http.client.HTTPException, tarfile.TarError) as e:
+            log.warning("GET %s on %s failed: %s", upstream, self.server.upstream, e)
+            try:
+                self._send(502, json.dumps({"message": f"reading {path} in {cid}: {e}"}).encode())
+            except OSError:
+                pass
+            return
+        finally:
+            conn.close()
+        if found["kind"] == "dir" and not file_path_ok(path.rstrip("/") + "/x"):
+            self._refuse(403, f"{path} holds credentials: not listed")
+            return
+        data = found.pop("data")
+        if data is not None:
+            found["data"] = base64.b64encode(data).decode()
+        self._send(200, json.dumps(found).encode())
 
     def _stream(self, resp: http.client.HTTPResponse) -> None:
         self.send_response(200)

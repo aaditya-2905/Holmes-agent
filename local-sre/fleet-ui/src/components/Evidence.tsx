@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { api, type EvidenceContent, type Signal } from "../api";
 import { ruleName, size, when } from "../util";
 import { Chart, type Point } from "./Chart";
 import { Notice, Spinner } from "./bits";
+import { TextLines } from "./TextLines";
 
 const pct = (v: number) => `${Math.round(v * 10) / 10}%`;
 const bytes = (v: number) => size(v);
@@ -95,64 +96,6 @@ function Metrics({ content, signal }: { content: EvidenceContent; signal: Signal
   );
 }
 
-const ERROR = /\b(error|err|fatal|panic|exception|traceback|critical|crit|emerg|alert|failed|failure|oom|out of memory|killed|segfault|refused|denied|timeout|timed out)\b/i;
-const WARN = /\b(warn|warning|deprecated|retry|retrying|slow)\b/i;
-
-function LogView({ text }: { text: string }) {
-  const [filter, setFilter] = useState("");
-  const [errorsOnly, setErrorsOnly] = useState(false);
-  const lines = useMemo(() => text.replace(/\n$/, "").split("\n"), [text]);
-  const shown = useMemo(() => {
-    let match: (l: string) => boolean = () => true;
-    if (filter) {
-      try {
-        const re = new RegExp(filter, "i");
-        match = (l) => re.test(l);
-      } catch {
-        const f = filter.toLowerCase();
-        match = (l) => l.toLowerCase().includes(f);
-      }
-    }
-    return lines
-      .map((l, i) => ({ l, i, level: ERROR.test(l) ? "err" : WARN.test(l) ? "warn" : "" }))
-      .filter((x) => match(x.l) && (!errorsOnly || x.level === "err"));
-  }, [lines, filter, errorsOnly]);
-  const errors = useMemo(() => lines.filter((l) => ERROR.test(l)).length, [lines]);
-  // Logs are read from the end: the newest lines, around the incident, are there.
-  const box = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (box.current) box.current.scrollTop = box.current.scrollHeight;
-  }, [text, filter, errorsOnly]);
-  return (
-    <div>
-      <div class="log-tools">
-        <input
-          type="search"
-          placeholder="Filter lines (text or regular expression)"
-          value={filter}
-          onInput={(e) => setFilter((e.target as HTMLInputElement).value)}
-        />
-        <label class="check">
-          <input type="checkbox" checked={errorsOnly} onChange={(e) => setErrorsOnly((e.target as HTMLInputElement).checked)} />
-          Errors only ({errors})
-        </label>
-        <span class="muted small">
-          {shown.length} of {lines.length} lines
-        </span>
-      </div>
-      <div class="log" role="log" ref={box}>
-        {shown.slice(-5000).map(({ l, i, level }) => (
-          <div key={i} class={`log-line ${level}`}>
-            <span class="ln">{i + 1}</span>
-            <span class="lt">{l || " "}</span>
-          </div>
-        ))}
-        {!shown.length && <div class="muted log-empty">No lines match.</div>}
-      </div>
-    </div>
-  );
-}
-
 function Viewer({ incident, signal, file }: { incident: number; signal: Signal; file: string }) {
   const [content, setContent] = useState<EvidenceContent | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -189,7 +132,7 @@ function Viewer({ incident, signal, file }: { incident: number; signal: Signal; 
       ) : content.kind === "metrics" ? (
         <MetricsTable samples={content.samples ?? []} />
       ) : content.kind === "log" ? (
-        <LogView text={content.text ?? ""} />
+        <TextLines text={content.text ?? ""} tail />
       ) : (
         <pre class="pre">{content.text}</pre>
       )}

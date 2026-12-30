@@ -4,8 +4,8 @@
 
 It serves the page (local-sre/fleet-ui, built) and a JSON API over the same store
 the command line uses. It never connects to the servers and never sees the LLM
-key: an engineer's "investigate" or chat question is a row in the store that the
-investigator picks up, like ``./fleet investigate N``; a rule change or a new
+key: an engineer's "investigate", chat question or conversation (Ask the AI) is a
+row in the store that the investigator picks up, like ``./fleet investigate N``; a rule change or a new
 server is a row the puller carries out (it holds the SSH key, see changes.py).
 
 Security:
@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from holmes_fleet import __version__, changes, chat, fixes, incidents, investigations, plans, users
+from holmes_fleet import __version__, changes, chat, conversations, fixes, incidents, investigations, looks, plans, users
 from holmes_fleet.incidents import ACTIVE
 from holmes_fleet.settings import ChangeError
 from holmes_fleet.store import NAME, SIGNAL_ID, Server, Store, StoreError
@@ -122,6 +122,11 @@ def _loads(text: Optional[str], default: Any) -> Any:
         return default
 
 
+def _opt_str(value: Any) -> Optional[str]:
+    """A name the page sent, or None: only strings count."""
+    return value[:200] if isinstance(value, str) and value.strip() else None
+
+
 def _server_state(s: Server) -> str:
     if s.last_attempt_at is None:
         return "new"
@@ -168,7 +173,17 @@ def _summaries(store: Store, ids: List[int]) -> Dict[int, Any]:
     return {r["incident_id"]: r for r in rows}
 
 
-def incident_json(inc: Any, summary: Optional[Any] = None) -> Dict[str, Any]:
+def _messages(store: Store, ids: List[int]) -> Dict[int, str]:
+    """What the server said for each incident: the message of its newest alert that fired."""
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = store.query(f"SELECT incident_id, message FROM signals WHERE incident_id IN ({marks}) AND "
+                       "status != 'resolved' ORDER BY ts, seq", tuple(ids))
+    return {r["incident_id"]: r["message"] for r in rows}
+
+
+def incident_json(inc: Any, summary: Optional[Any] = None, message: Optional[str] = None) -> Dict[str, Any]:
     return {
         "id": inc["id"], "title": inc["title"], "server": inc["server"], "severity": inc["severity"],
         "category": inc["category"], "categories": _loads(inc["categories"], []), "status": inc["status"],
@@ -177,6 +192,7 @@ def incident_json(inc: Any, summary: Optional[Any] = None) -> Dict[str, Any]:
         "reopen_count": inc["reopen_count"], "signal_count": inc["signal_count"],
         "subjects": [{"kind": k, "id": i, "name": n} for k, i, n in _loads(inc["subjects"], [])],
         "firing": [f.split(":", 1)[0] for f in _loads(inc["firing"], [])],
+        "message": message,
         "summary": summary["summary"] if summary is not None else None,
         "confidence": summary["confidence"] if summary is not None else None,
     }
@@ -232,10 +248,11 @@ def list_incidents(store: Store, query: Dict[str, str]) -> Dict[str, Any]:
         raise HttpError(400, "limit is a number") from None
     sql = "SELECT * FROM incidents" + (" WHERE " + " AND ".join(where) if where else "")
     rows = store.query(f"{sql} ORDER BY {order} LIMIT ?", tuple(params) + (limit,))
-    summaries = _summaries(store, [r["id"] for r in rows])
+    ids = [r["id"] for r in rows]
+    summaries, messages = _summaries(store, ids), _messages(store, ids)
     counts = store.query(f"SELECT SUM(status IN ({','.join('?' * len(ACTIVE))})) AS open, "
                          "SUM(status='resolved') AS resolved FROM incidents", ACTIVE)[0]
-    return {"incidents": [incident_json(r, summaries.get(r["id"])) for r in rows],
+    return {"incidents": [incident_json(r, summaries.get(r["id"]), messages.get(r["id"])) for r in rows],
             "counts": {"open": counts["open"] or 0, "resolved": counts["resolved"] or 0},
             "limited": len(rows) == limit}
 
@@ -255,7 +272,7 @@ def incident_detail(store: Store, incident_id: int) -> Dict[str, Any]:
     if inc is None:
         raise HttpError(404, f"there is no incident #{incident_id} (it may have been deleted)")
     report = investigations.latest_report(store, incident_id)
-    out = incident_json(inc, report)
+    out = incident_json(inc, report, _messages(store, [incident_id]).get(incident_id))
     out["timeline"] = [{"ts": e["ts"], "kind": e["kind"], "text": e["text"]}
                        for e in incidents.timeline(store, incident_id)]
     signals = []
@@ -278,9 +295,25 @@ def incident_detail(store: Store, incident_id: int) -> Dict[str, Any]:
     out["fix_watch_seconds"] = fixes.WATCH_FOR
     out["plans"] = [plans.plan_json(p) for p in plans.of_incident(store, incident_id)]
     out["approvers"] = users.approvers(store)
-    out["chat"] = [{k: m[k] for k in ("id", "role", "author", "text", "ts", "status", "progress", "error", "cost")}
-                   for m in chat.conversation(store, incident_id)]
+    out["chat"] = [chat.message_json(m) for m in chat.conversation(store, incident_id)]
+    conv = conversations.of_incident(store, incident_id)
+    out["conversation"] = {"id": conv["id"], "title": conv["title"]} if conv is not None else None
     out["mutes"] = [mute_json(m) for m in incidents.mutes(store, incident_id=incident_id)]
+    out["ai"] = ai_status(store)
+    return out
+
+
+def conversation_detail(store: Store, conversation_id: int) -> Dict[str, Any]:
+    conv = conversations.get(store, conversation_id)
+    if conv is None:
+        raise HttpError(404, f"there is no conversation #{conversation_id} (it may have been deleted)")
+    out = conversations.summary_json(conv)
+    inc = incidents.get(store, conv["incident_id"]) if conv["incident_id"] is not None else None
+    out["incident"] = {k: inc[k] for k in ("id", "title", "status", "severity", "investigation", "resolved_by")} \
+        if inc is not None else None
+    out["open_here"] = [{k: r[k] for k in ("id", "title", "status", "severity")}
+                        for r in conversations.same_scope(store, conv)]
+    out["messages"] = [chat.message_json(m) for m in chat.messages_of(store, conversation_id)]
     out["ai"] = ai_status(store)
     return out
 
@@ -450,6 +483,18 @@ def list_servers(store: Store) -> Dict[str, Any]:
             "puller": puller_status(store), "agent_latest": AGENT_VERSION}
 
 
+def list_apps(store: Store) -> Dict[str, Any]:
+    """Every app on every server, just enough to find one and go to it (the UI's search)."""
+    out = []
+    for s in store.servers():
+        for a in (s.inventory or {}).get("apps", []):
+            if isinstance(a, dict) and a.get("id"):
+                out.append({"server": s.name, "id": str(a["id"]), "name": str(a.get("name") or a["id"]),
+                            "state": str(a.get("state") or "unknown"), "role": a.get("role"),
+                            "project": _opt_str(a.get("project")), "image": _opt_str(a.get("image"))})
+    return {"apps": out}
+
+
 def server_detail(store: Store, name: str) -> Dict[str, Any]:
     try:
         s = store.server(name)
@@ -472,8 +517,9 @@ def server_detail(store: Store, name: str) -> Dict[str, Any]:
     out["app_list"] = [_app_json(a, open_by_app, live.get(str(a.get("id"))))
                        for a in inv.get("apps", []) if isinstance(a, dict)]
     recent = store.query("SELECT * FROM incidents WHERE server=? ORDER BY opened_at DESC LIMIT 20", (name,))
-    summaries = _summaries(store, [r["id"] for r in recent])
-    out["incidents"] = [incident_json(r, summaries.get(r["id"])) for r in recent]
+    ids = [r["id"] for r in recent]
+    summaries, messages = _summaries(store, ids), _messages(store, ids)
+    out["incidents"] = [incident_json(r, summaries.get(r["id"]), messages.get(r["id"])) for r in recent]
     out["settings"] = ({**s.config, "at": s.config_at} if s.config else None)
     out["changes"] = changes.listing(store, name)
     out["mutes"] = [mute_json(m) for m in incidents.mutes(store, server=name)]
@@ -525,12 +571,19 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
     ("POST", re.compile(r"^/api/plans/(\d+)/(approve|cancel)$"), "plan_decision"),
     ("GET", re.compile(r"^/api/incidents/(\d+)/evidence/([^/]+)/([^/]+)$"), "evidence"),
     ("GET", re.compile(r"^/api/servers$"), "servers"),
+    ("GET", re.compile(r"^/api/apps$"), "apps"),
     ("POST", re.compile(r"^/api/servers/add$"), "add_server"),
     ("GET", re.compile(r"^/api/servers/([^/]+)$"), "server"),
     ("POST", re.compile(r"^/api/servers/([^/]+)/settings$"), "settings"),
     ("POST", re.compile(r"^/api/servers/([^/]+)/unmute$"), "unmute_one"),
     ("POST", re.compile(r"^/api/servers/([^/]+)/remove$"), "remove_server"),
     ("GET", re.compile(r"^/api/changes/(\d+)$"), "change"),
+    ("POST", re.compile(r"^/api/servers/([^/]+)/look$"), "look"),
+    ("GET", re.compile(r"^/api/looks/(\d+)$"), "look_result"),
+    ("GET", re.compile(r"^/api/conversations$"), "conversations"),
+    ("POST", re.compile(r"^/api/conversations$"), "start_conversation"),
+    ("GET", re.compile(r"^/api/conversations/(\d+)$"), "conversation"),
+    ("POST", re.compile(r"^/api/conversations/(\d+)/(ask|incident|delete)$"), "conversation_action"),
 ]
 
 
@@ -697,6 +750,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, evidence(store, int(args[0]), args[1], args[2]))
         elif name == "servers":
             self._json(200, list_servers(store))
+        elif name == "apps":
+            self._json(200, list_apps(store))
         elif name == "server":
             self._json(200, server_detail(store, args[0]))
         elif name == "action":
@@ -719,11 +774,45 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"plan": plan_id})
         elif name == "plan_decision":
             self._plan_decision(user, int(args[0]), args[1])
+        elif name == "conversations":
+            rows = conversations.listing(store, server=query.get("server") or None, app=query.get("app") or None)
+            self._json(200, {"conversations": [conversations.summary_json(r) for r in rows]})
+        elif name == "start_conversation":
+            body = self._body()
+            try:
+                conversation_id = conversations.start(store, user, str(body.get("text") or ""),
+                                                      server=_opt_str(body.get("server")), app=_opt_str(body.get("app")))
+            except conversations.ConversationError as e:
+                raise HttpError(400, str(e)) from None
+            log.info("%s started conversation #%d", user, conversation_id)
+            self._json(200, {"conversation": conversation_id})
+        elif name == "conversation":
+            self._json(200, conversation_detail(store, int(args[0])))
+        elif name == "conversation_action":
+            self._conversation_action(user, int(args[0]), args[1])
         elif name == "change":
             change = changes.get(store, int(args[0]))
             if change is None:
                 raise HttpError(404, "no such change")
             self._json(200, change)
+        elif name == "look":
+            body = self._body()
+            try:
+                store.server(args[0])
+            except StoreError:
+                raise HttpError(404, f"there is no server named {args[0]!r}") from None
+            try:
+                look_id = looks.request(store, args[0], str(body.get("tool") or ""), body.get("args"), user,
+                                        cmd=os.environ.get("HOLMES_FLEET_CMD", "holmes-fleet"))
+            except looks.LookError as e:
+                raise HttpError(400, str(e)) from None
+            self._json(200, {"look": look_id})
+        elif name == "look_result":
+            # waits until it is done (at most 20 s), so the page needn't ask again and again
+            look = looks.wait(store, int(args[0]), timeout=20.0 if query.get("wait") else 0.0)
+            if look is None:
+                raise HttpError(404, "no such look (they are kept a day)")
+            self._json(200, look)
         else:
             self._server_change(user, name, args)
 
@@ -768,6 +857,8 @@ class Handler(BaseHTTPRequestHandler):
             if result == "connectivity":
                 raise HttpError(400, "a server that can't be reached, or isn't being watched, is never noise: "
                                      "fix the connection or start the watcher again, or remove the server")
+            if result == "nothing":
+                raise HttpError(400, "this incident was opened by hand and has no alerts to mute: resolve it instead")
         elif action == "unmute":
             result = incidents.unmute(store, incident_id, by=user)
         else:
@@ -858,6 +949,32 @@ class Handler(BaseHTTPRequestHandler):
                 "empty": "type a question", "too long": f"keep it under {chat.MAX_QUESTION} characters"}[result])
         log.info("%s asked about #%d", user, incident_id)
         self._json(200, {"result": result})
+
+    def _conversation_action(self, user: str, conversation_id: int, action: str) -> None:
+        store = self.server.store
+        if conversations.get(store, conversation_id) is None:
+            raise HttpError(404, f"there is no conversation #{conversation_id} (it may have been deleted)")
+        body = self._body()
+        if action == "ask":
+            result = conversations.ask(store, conversation_id, str(body.get("text") or ""), user)
+            if result != "asked":
+                raise HttpError(409 if result == "busy" else 404 if result == "missing" else 400, {
+                    "busy": "wait for the answer to the last question first", "missing": "the conversation was deleted",
+                    "empty": "type a question", "too long": f"keep it under {chat.MAX_QUESTION} characters"}[result])
+            self._json(200, {"result": result})
+        elif action == "incident":
+            try:
+                incident_id = conversations.open_incident(
+                    store, conversation_id, user, str(body.get("title") or ""),
+                    severity=str(body.get("severity") or "medium"), server=_opt_str(body.get("server")))
+            except conversations.ConversationError as e:
+                raise HttpError(409 if "already open" in str(e) else 400, str(e)) from None
+            log.info("%s opened incident #%d from conversation #%d", user, incident_id, conversation_id)
+            self._json(200, {"incident": incident_id})
+        else:
+            conversations.delete(store, [conversation_id])
+            log.info("%s deleted conversation #%d", user, conversation_id)
+            self._json(200, {"result": "deleted"})
 
     # the page ------------------------------------------------------------
 

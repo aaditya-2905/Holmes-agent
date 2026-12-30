@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional
 
 from holmes_fleet import fixes, investigations, settings, users
 from holmes_fleet.settings import ChangeError
-from holmes_fleet.store import Server, Store
+from holmes_fleet.store import Server, Store, record_spend
 
 PLAN_TTL = 3600.0
 MAX_STEPS = 5
@@ -198,6 +198,7 @@ def planned(store: Store, plan: Any, steps: List[Dict[str, Any]], explanation: s
     now = now or time.time()
     status = "ready" if steps else "cannot"
     with store.tx() as db:
+        record_spend(db, now, "plan", cost)
         row = db.execute("SELECT status FROM plans WHERE id=?", (plan["id"],)).fetchone()
         if row is None:
             return  # the incident was deleted meanwhile
@@ -214,6 +215,7 @@ def planned(store: Store, plan: Any, steps: List[Dict[str, Any]], explanation: s
 def fail(store: Store, plan: Any, error: str, cost: float = 0.0, now: Optional[float] = None) -> None:
     now = now or time.time()
     with store.tx() as db:
+        record_spend(db, now, "plan", cost)
         db.execute("UPDATE plans SET cost=cost+? WHERE id=?", (cost, plan["id"]))
         if db.execute("UPDATE plans SET status='failed', error=?, finished_at=?, progress=NULL WHERE id=? "
                       "AND status IN ('queued','planning')", (error[:2000], now, plan["id"])).rowcount == 0:

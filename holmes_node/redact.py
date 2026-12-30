@@ -46,3 +46,31 @@ def redact_text(text: str) -> str:
     for pattern, replacement in _RULES:
         text = pattern.sub(replacement, text)
     return text
+
+
+# A private key block, BEGIN to END (or to the end of the text): PEM, OpenSSH and PGP.
+_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|\Z)",
+                        re.S)
+# Configuration only (too eager for logs, where "password" is often just a word): a secret directive followed by its
+# value, as redis, keepalived, BIND, LDAP, snmpd, msmtp, netrc, wpa_supplicant and ceph write them.
+_CONFIG_WORDS = (r"(?:requirepass|masterauth|auth_pass|secret|password|passwd|passphrase|rootpw|bindpw|psk|"
+                 r"rocommunity|rwcommunity|community|key|token)")
+_CONFIG_RULES: List[Tuple[Pattern[str], str]] = [
+    (re.compile(r"(?im)^(\s*(?:[#;]\s*)?[\w.-]*?" + _CONFIG_WORDS + r"\s*(?:[=:]\s*|\s+))(?=\S)(.*?)(;?\s*)$"),
+     r"\1" + MASK + r"\3"),
+    (re.compile(r"(?i)\b(password|passwd)(\s+)(\"[^\"]*\"|'[^']*'|[^\s;]+)"), r"\1\2" + MASK),  # netrc: mid-line
+    (re.compile(r"(?i)\b(stats\s+auth\s+)(\S+)"), r"\1" + MASK),  # haproxy
+    (re.compile(r"(?i)\b(Basic|Bearer|Digest)\s+[A-Za-z0-9+/=._~-]{8,}"), r"\1 " + MASK),  # e.g. nginx headers
+]
+
+
+def redact_config(text: str) -> str:
+    """Mask a configuration file as a whole, keeping its line count, before any part of it is chosen to be shown.
+
+    A key block becomes one [REDACTED] line per line it had, so a page from its middle shows nothing of it and the
+    line numbers of everything after it stay true.
+    """
+    text = _KEY_BLOCK.sub(lambda m: "\n".join([MASK] * (m.group(0).count("\n") + 1)), text)
+    for pattern, replacement in _CONFIG_RULES:
+        text = pattern.sub(replacement, text)
+    return redact_text(text)

@@ -173,7 +173,7 @@ def test_tools(setup):
         {"tool": "service_status", "args": {"unit": "nginx; reboot"}},
         {"tool": "journal", "args": {"lines": 10 ** 9}},
         {"tool": "journal", "args": {"unit": "a.service", "user_unit": "b.service"}},
-        {"tool": "list_dir", "args": {"path": "/etc"}},
+        {"tool": "list_dir", "args": {"path": "/etc/ssl/private"}},
         {"tool": "list_dir", "args": {"path": os.path.expanduser("~/.ssh")}},
         {"tool": "dir_sizes", "args": {"path": "relative"}},
         {"tool": "container_inspect", "args": {"app": "systemd:system:billing.service"}},
@@ -192,15 +192,17 @@ def test_list_dir_and_dir_sizes(setup):
     assert "logs" in sizes["output"] and "KB" in sizes["output"]
 
 
-def test_container_summary_drops_environment():
-    data = {"Name": "/api", "Id": "a" * 64, "Config": {"Image": "api:1", "Env": ["DB_PASSWORD=x"], "Labels": {"k": "v"},
+def test_container_summary_keeps_only_environment_names():
+    data = {"Name": "/api", "Id": "a" * 64, "Config": {"Image": "api:1", "Env": ["DB_PASSWORD=hunter2"], "Labels": {"k": "v"},
                                                          "Cmd": ["serve"]},
             "State": {"Status": "exited", "OOMKilled": True, "ExitCode": 137,
                       "Health": {"Status": "unhealthy", "FailingStreak": 3, "Log": [{"ExitCode": 1, "Output": "boom"}]}},
             "HostConfig": {"Memory": 64 << 20}, "Mounts": [{"Type": "volume", "Source": "/v", "Destination": "/d", "RW": True}]}
     out = json.dumps(container_summary(data))
-    assert "DB_PASSWORD" not in out and '"k"' not in out
+    assert "hunter2" not in out and '"k"' not in out
     s = container_summary(data)
+    assert s["env_names"] == ["DB_PASSWORD"]
+    assert container_summary({"Config": {"EnvNames": ["A", "B=x"]}})["env_names"] == ["A", "B"]  # through the gateway
     assert s["name"] == "api" and s["state"]["OOMKilled"] and s["health"]["last_checks"][0]["output"] == "boom"
     assert s["limits"]["Memory"] == 64 << 20 and s["command"] == "serve"
 

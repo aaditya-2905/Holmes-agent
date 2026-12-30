@@ -54,7 +54,8 @@ so a silent server never looks healthy. Nothing is deleted until you delete it.
 
 **4. Investigates with AI.** High and critical incidents are investigated automatically, and any
 other incident is investigated when you ask. The AI starts from the evidence. It checks the server
-live with read-only tools (logs, memory, disks, processes, journal, containers) and looks for
+live with read-only tools (logs, memory, disks, processes, journal, containers, config files, its own
+ports) and looks for
 earlier occurrences. Then it writes a report:
 
 - a summary;
@@ -74,6 +75,13 @@ You can also ask the AI questions about the incident in a chat.
 
 Either way, the control plane then watches whether the fix held. The next investigation of the same
 problem is told what was tried and how it went, so a fix that failed isn't offered again as new.
+
+**6. Answers your questions about any server or app.** No incident, and no SSH login, needed. Ask about the
+whole fleet, a server or one app: "why does api restart?", "what fills the disk on web-01?", "how is api set
+up?", "what does nginx proxy /api to?", "does api answer on its health page?". The AI looks with read-only tools
+before it answers: logs, container setup, config files (secrets masked), and the server's own ports, web pages and
+certificates. It lists what it checked. When it finds a real problem, open an incident from the conversation and
+the AI investigates it fully.
 
 ## How it works
 
@@ -95,7 +103,8 @@ problem is told what was tried and how it went, so a fix that failed isn't offer
   one command (`restrict,command="holmes-node serve"`): no shell, no forwarding.
 - **Each server trusts no one.** The agent applies its own read-only allow-list and its own file
   policy. A compromised control plane still can't read `/etc/shadow`, SSH keys or `.env` files, or
-  run anything off that list.
+  run anything off that list. Its network checks only connect to the server's own addresses, so it
+  can't be used to reach other hosts.
 - **The agent is a plain non-root install, not a container.** To see every app, a container would
   need the host's processes and the Docker socket, which is root on the server.
 - **Docker without root.** The `docker` group is root-equivalent, so the agent's user is never in
@@ -165,6 +174,7 @@ without sudo, and troubleshooting.
   it as noise or delete it.
 - **Servers** shows each server's live CPU, memory and disks, and its apps grouped by Compose
   project, with their alert rules and log sources.
+- **Ask the AI** answers questions about any server or app, in conversations that are kept.
 
 **From the command line:**
 
@@ -211,9 +221,10 @@ muted alerts are changed in the UI, per server or per app.
 
 ## Status
 
-Holmes Fleet runs on real servers today (server agent 0.3.1). Slack and email
-notifications, an mTLS transport where SSH isn't allowed, Kubernetes clusters and SSO logins are
-planned.
+Holmes Fleet runs on real servers today (server agent 0.5.0). The UI shows each server's processes,
+ports, disks, services, journal and files, and each app's setup, live logs and files, without asking the AI
+and without an SSH login. Slack and email notifications, an mTLS transport where SSH isn't allowed,
+Kubernetes clusters and SSO logins are planned.
 
 ## Also in this repository: the local assistant
 

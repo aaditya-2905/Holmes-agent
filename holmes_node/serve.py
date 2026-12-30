@@ -149,6 +149,9 @@ class Session(Context):
             self._inventory = (now, inv, config)
         return self._inventory[1], self._inventory[2]
 
+    def apps(self) -> List[App]:
+        return list(self._current()[0].apps)
+
     def app(self, app_id: str) -> App:
         inv, _ = self._current()
         for app in inv.apps:

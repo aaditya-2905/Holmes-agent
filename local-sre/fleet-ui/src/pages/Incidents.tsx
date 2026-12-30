@@ -1,7 +1,26 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Overview } from "../api";
-import { Command, IncidentListHead, IncidentRow, Notice, PageHeader, Spinner, Stat } from "../components/bits";
-import { href, usePoll, useTick } from "../util";
+import { Command, IncidentListHead, IncidentRow, Notice, PageHeader, Spinner } from "../components/bits";
+import { href, usePoll, useTick, useTitle } from "../util";
+
+/** The state of things in one sentence. */
+function Now({ o }: { o: Overview }) {
+  const urgent = o.incidents.critical + o.incidents.high;
+  if (!o.servers.total) return <span>What your servers report shows up here.</span>;
+  return (
+    <>
+      <span>
+        {o.incidents.open === 0 ? "Nothing is open"
+          : <>{o.incidents.open} open{urgent > 0 ? <>, <b class="crit-text">{urgent} high or critical</b></> : ", none of them urgent"}</>}
+      </span>
+      <span>
+        {o.servers.problems ? (
+          <a href={href.servers()} class="crit-text">{o.servers.problems} of {o.servers.total} servers can't be reached</a>
+        ) : `${o.servers.total === 1 ? "the server is" : `all ${o.servers.total} servers are`} connected`}
+      </span>
+    </>
+  );
+}
 
 const VIEWS = [
   ["open", "Open"],
@@ -24,7 +43,9 @@ export function IncidentsPage({ query, overview, servers }: { query: URLSearchPa
     () => api.incidents(Object.fromEntries(Object.entries(params).filter(([, v]) => v))),
     10000,
     [view, severity, server, app, q],
+    true,
   );
+  useTitle(overview?.incidents.open ? `(${overview.incidents.open}) Incidents` : "Incidents");
   const go = (change: Record<string, string>) => {
     location.hash = href.incidents({ ...params, view: params.view === "open" ? "" : params.view, ...change });
   };
@@ -41,35 +62,7 @@ export function IncidentsPage({ query, overview, servers }: { query: URLSearchPa
   const o = overview;
   return (
     <div class="page">
-      <PageHeader title="Incidents" sub="What your servers reported, most severe first. One problem is one incident." />
-      {o && o.servers.total > 0 && (
-        <div class="stats">
-          <Stat label="Open" value={o.incidents.open} tone={o.incidents.open ? "warn" : "ok"} note={o.incidents.open ? "need a look" : "all quiet"} />
-          <Stat
-            label="High or critical"
-            value={o.incidents.critical + o.incidents.high}
-            tone={o.incidents.critical + o.incidents.high ? "bad" : "ok"}
-            note={o.incidents.critical ? `${o.incidents.critical} critical` : "investigated by the AI"}
-          />
-          <Stat
-            label="Servers"
-            value={
-              <>
-                {o.servers.total - o.servers.problems}
-                <span class="stat-of"> / {o.servers.total}</span>
-              </>
-            }
-            tone={o.servers.problems ? "bad" : "ok"}
-            note={o.servers.problems ? `${o.servers.problems} with a problem` : "all connected"}
-          />
-          <Stat
-            label="AI reports, 24 h"
-            value={o.ai.investigations_24h}
-            tone={o.ai.state === "ready" ? "ok" : "warn"}
-            note={o.ai.state === "ready" ? (o.ai.model ?? "").split("/").pop() : "AI is off"}
-          />
-        </div>
-      )}
+      <PageHeader title="Incidents" sub={o ? <Now o={o} /> : undefined} />
       <div class="toolbar">
         <div class="segs" role="tablist">
           {VIEWS.map(([v, label]) => (
@@ -89,7 +82,8 @@ export function IncidentsPage({ query, overview, servers }: { query: URLSearchPa
         <input
           type="search"
           class="search"
-          placeholder="Search title, server, app or #number"
+          placeholder="Filter by app, server or #number"
+          aria-label="Filter incidents"
           value={text}
           onInput={(e) => setText((e.target as HTMLInputElement).value)}
         />

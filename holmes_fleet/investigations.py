@@ -23,7 +23,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from holmes_fleet.store import Store
+from holmes_fleet.store import Store, record_spend
 
 log = logging.getLogger("holmes_fleet.investigations")
 
@@ -101,14 +101,15 @@ def request(store: Store, incident_id: int, now: Optional[float] = None, by: Opt
 
 
 def spent(store: Store, now: Optional[float] = None) -> Tuple[int, float]:
-    """Investigations started in the last 24 h, and what they, the chat and the fixes the AI prepared cost."""
+    """Investigations started in the last 24 h, and what the AI cost in that time.
+
+    The cost comes from the spend ledger (investigations, questions and the fixes the AI prepared), so deleting an
+    incident or a conversation doesn't give its money back to the budget.
+    """
     now = now or time.time()
-    row = store.query("SELECT COUNT(*) AS n, COALESCE(SUM(cost), 0) AS cost FROM investigations "
-                      "WHERE started_at >= ?", (now - 86400,))[0]
-    chat = store.query("SELECT COALESCE(SUM(cost), 0) AS cost FROM chat WHERE ts >= ?", (now - 86400,))[0]
-    fixing = store.query("SELECT COALESCE(SUM(cost), 0) AS cost FROM plans WHERE requested_at >= ?",
-                         (now - 86400,))[0]
-    return row["n"], row["cost"] + chat["cost"] + fixing["cost"]
+    row = store.query("SELECT COUNT(*) AS n FROM investigations WHERE started_at >= ?", (now - 86400,))[0]
+    cost = store.query("SELECT COALESCE(SUM(cost), 0) AS cost FROM spend WHERE ts >= ?", (now - 86400,))[0]
+    return row["n"], cost["cost"]
 
 
 def auto_paused(store: Store, limits: Limits, now: Optional[float] = None) -> Optional[str]:
@@ -182,6 +183,7 @@ def finish(store: Store, job: Job, report: str, model: str, cost: float = 0.0, t
     now = now or time.time()
     summary, confidence = parse_report(report)
     with store.tx() as db:
+        record_spend(db, now, "investigation", cost)
         if not _exists(db, job.incident_id):  # deleted while the AI was on it
             return
         db.execute("UPDATE investigations SET status='done', finished_at=?, model=?, report=?, summary=?, "
@@ -197,6 +199,7 @@ def fail(store: Store, job: Job, error: str, model: Optional[str] = None, cost: 
          now: Optional[float] = None) -> None:
     now = now or time.time()
     with store.tx() as db:
+        record_spend(db, now, "investigation", cost)
         if not _exists(db, job.incident_id):
             return
         db.execute("UPDATE investigations SET status='failed', finished_at=?, model=?, error=?, cost=? WHERE id=?",

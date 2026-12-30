@@ -9,13 +9,14 @@ the control plane.
 - [3. Add servers](#3-add-servers)
 - [4. Going live: checklist](#4-going-live-checklist)
 - [5. Every day](#5-every-day)
-- [6. The AI investigation](#6-the-ai-investigation)
-- [7. Fixing a problem](#7-fixing-a-problem)
-- [8. Letting the AI do it](#8-letting-the-ai-do-it)
-- [9. Tuning alerts](#9-tuning-alerts)
-- [10. Backups, upgrades and moving](#10-backups-upgrades-and-moving)
-- [11. Troubleshooting](#11-troubleshooting)
-- [12. Without Docker](#12-without-docker)
+- [6. Ask the AI about anything](#6-ask-the-ai-about-anything)
+- [7. The AI investigation](#7-the-ai-investigation)
+- [8. Fixing a problem](#8-fixing-a-problem)
+- [9. Letting the AI do it](#9-letting-the-ai-do-it)
+- [10. Tuning alerts](#10-tuning-alerts)
+- [11. Backups, upgrades and moving](#11-backups-upgrades-and-moving)
+- [12. Troubleshooting](#12-troubleshooting)
+- [13. Without Docker](#13-without-docker)
 
 ## 1. What you need
 
@@ -27,7 +28,7 @@ evidence, which is kept until you delete it. It needs:
 - outgoing HTTPS to your LLM provider.
 
 Nothing connects to the control plane, so it can sit behind NAT. Everything it keeps is in one
-Docker volume, so it can move to another machine later (see [section 10](#10-backups-upgrades-and-moving)).
+Docker volume, so it can move to another machine later (see [section 11](#11-backups-upgrades-and-moving)).
 
 **Each server** needs:
 
@@ -99,7 +100,7 @@ Run the same command again to **upgrade** the agent. Its settings, data and pinn
 | `--from 203.0.113.7` | Accept the control plane's key only from this address |
 | `--no-groups` | Don't add the agent's user to `systemd-journal` and `adm` |
 | `--no-docker-gateway` | Don't set up the Docker gateway |
-| `--allow-restarts WHAT` | Which apps the AI may restart once you approve a fix (see [section 8](#8-letting-the-ai-do-it)) |
+| `--allow-restarts WHAT` | Which apps the AI may restart once you approve a fix (see [section 9](#9-letting-the-ai-do-it)) |
 | `--no-restarts` | Nothing may be restarted any more |
 
 `./fleet install --help` shows them all.
@@ -155,27 +156,57 @@ ssh holmes@10.0.0.5 'sh holmes_node/install.sh --key "ssh-ed25519 AAAA... holmes
 
 ## 5. Every day
 
-**Incidents** lists what's open, most severe first, with the AI's one-line summary. You can filter
-by status, severity, server and app, and search. Open an incident to see:
+**Search** (Ctrl K, or `/`) goes straight to any server, app or incident. Add a word to go further:
+`nginx logs` opens nginx's logs, `web-01 disks` opens that server's disks.
 
-- **AI report**: the AI's findings and the two ways to fix it (sections 6 to 8);
+**Incidents** lists what's open, most severe first. Each row says what happened (the AI's one-line
+summary, or what the server reported) and where it stands: *New*, *Waiting for the AI*, *AI is
+investigating*, *Report ready*, *AI couldn't finish* or *Acknowledged*. You can filter by status,
+severity, server and app. Open an incident to see:
+
+- **Report**: what happened, why and its impact, then how to fix it, with the recommended option
+  first (sections 7 to 9). The AI's timeline, evidence and checks are below, one click away;
 - **Evidence**: metrics as charts around the moment the rule fired, with the threshold, and logs
   with the errors highlighted;
 - **Activity**: the timeline, with what happened when and who did what;
 - **Ask the AI**: questions about this incident. The AI can check the servers again, read-only.
 
 You can also **Acknowledge** an incident (someone is on it), **Resolve** it, **Investigate** it
-again, mark it as noise, or delete it with its evidence.
+again, mark it as noise, or delete it with its evidence. **Look for yourself**, beside the report, goes
+to the app's live logs, setup and alert rules, or to the server's processes, disks and journal.
 
-**Servers** shows each server's state and live CPU, memory and fullest disk. Each server's page
-has:
+**Servers** shows each server's state and live CPU, memory and fullest disk; every server is also
+in the sidebar, with its open incidents. Each server's page has:
 
-- **Overview**: figures, the last hour, disks, the busiest apps, open incidents and system facts;
-- **Apps**: grouped by Compose project, with search and "needs a look". Select an app for its log
-  sources and its own rules;
+- **Overview**: open incidents first, then figures, the last hour, the busiest apps, disks and system facts;
+- **Apps**: grouped by Compose project, with a filter and "needs a look". Select an app to open its
+  page, or **Logs** to go straight to its logs;
+- **System**: what you would otherwise SSH in for (see **See it yourself** below);
 - **Incidents**: this server's incidents;
-- **Alert rules**: the server's rules, the apps with their own rules, and muted alerts;
-- **Agent**: its version, what it can't see and how to grant it, and which apps the AI may restart.
+- **Settings**: the server's alert rules, muted alerts, the changes made from the UI, and the agent:
+  its version, what it can't see and how to grant it, and which apps the AI may restart.
+
+Each **app's page** has its overview (CPU, memory, restarts, and the container's setup or the
+service's status), **Logs**, **Files** (a container's own files, or a service's unit file and the
+config files it names), **Settings** (its own alert rules and log sources) and **Incidents**.
+
+**See it yourself.** Without asking the AI, and without logging in to the server:
+
+| Where | What |
+|---|---|
+| System → Processes | the busiest processes by CPU or memory; select one for its whole command line; **Live** reads again every 5 s |
+| System → Ports | what listens, on which addresses, and which process; select a port for who is connected and to check it from the server itself (open? what does it answer over HTTP or HTTPS? its certificate) |
+| System → Disks | every file system; **What takes the space**, folder by folder; Docker's disk use (largest images, volumes and containers, what nothing uses) |
+| System → Services, Timers | services and their state (select one for its page), failed units, scheduled jobs and when they last and next run |
+| System → Journal | the system journal or kernel messages, by service, level and time, searched on the server; **Live** |
+| System → Files | configuration under `/etc` and the app folders: browse, read with line numbers and search, find a file by name |
+| An app → Overview | a container's image, command, working folder, user, health checks, restart policy, limits, ports, mounts (open them) and environment variable *names* |
+| An app → Logs | its logs as they come (**Live**, every 5 s): filter by text or regular expression, errors only, wrap |
+| An app → Files | the files inside its container (agent 0.5.0), or its unit file and the config files it names |
+
+Everything is read by the agent, under the same rules as for the AI (the table in section 6):
+secrets are masked, credential files are refused, and nothing can be changed. A view that needs a
+newer agent says so, with the command to update it.
 
 **How incidents behave:**
 
@@ -204,7 +235,53 @@ has:
 ./fleet help             # every command
 ```
 
-## 6. The AI investigation
+## 6. Ask the AI about anything
+
+You don't need an incident, or an SSH login, to find something out. Open **Ask the AI** in the sidebar, choose
+what the question is about, and ask:
+
+- **Every server**: "Is anything wrong right now?", "Which server has the least free disk?"
+- **A server**: "What uses the most memory on web-01?", "Why is web-01 slow?"
+- **An app**: "Why does api restart?", "Show me api's recent errors and what they mean", "How is api set up: image,
+  limits, ports, mounts?"
+
+The server page has an **Ask the AI** button, and so does each app's page. The
+question starts already scoped.
+
+The AI looks before it answers, with the same read-only tools as an investigation: the app list, logs, memory,
+disks, processes, the journal, container state, configuration files, the server's ports and connections, and the
+alert history. It can look at other servers when the question needs them (see **What the AI can see on a server**
+below). Under each answer, **What I checked** lists every tool call it made. Ask follow-up questions
+in the same conversation; the AI remembers it. It answers one question at a time.
+
+**Open an incident** when the AI finds a real problem. The incident is on the conversation's server, about its
+app (or the server), with the title and severity you give it. The AI investigates it at once, starting from what
+the conversation found, and writes the usual report with two ways to fix it (sections 7 to 9). An incident opened
+this way never closes on its own, because nothing fired for it: resolve it when it's fixed. Alerts don't join it;
+they open incidents of their own as usual. Before you open one, the form lists the incidents already open about the
+same server or app: if one of them is the same problem, ask the AI on that incident instead.
+
+Conversations are kept, with who asked, until someone deletes one (**More → Delete conversation**; an incident
+opened from it is kept). What they cost counts toward the daily budget, even after a delete, but questions are never
+held back.
+
+**What the AI can see on a server.** Everything goes through the agent, which decides for itself (agent 0.4.0 or
+newer; older agents have the first two only):
+
+| | What | Never |
+|---|---|---|
+| Apps and the host | apps and their state, logs, a container's setup (image, limits, mounts, ports, health, environment variable names), memory, disks, processes, the journal, kernel messages, failed units, timers, installed package versions, Docker's disk use | a container's environment variable values |
+| Inside containers (agent 0.5.0) | the container's own files, by the same rules as configuration below: a folder listing, or a file with line numbers, secrets masked | `/proc`, `/sys`, `/dev`, `/run/secrets`, and the files refused below |
+| Configuration | files under `/etc`, `/opt`, `/srv`, `/home`, `/var/lib`, `/var/www`, `/usr/local`, `/tmp`, `/var/log`: nginx, systemd units with their drop-ins, compose files, an app's config. Shown with line numbers, secrets masked (`password=`, tokens, keys, `user:pass@` in URLs) | `/etc/shadow`, sudoers, SSH keys, TLS private keys, `.env` files, kubeconfigs, VPN and Wi-Fi secrets, data dumps (`.sql`, `.csv`, `.db`) |
+| Network, from the server itself | listening ports and their processes, connections to a port and from where, routes, whether a port is open, what a web page on the server answers (status, timings, headers), the TLS certificate a port presents and when it expires | another host or the internet: checks connect only to the server's own addresses, and only to a port a process on the server listens on; names aren't resolved, redirects aren't followed, and a check stops after 10 s |
+
+The agent never runs as root, so it can only read files its user can read. If the AI says a file is not readable,
+and you want it to read it, make it readable by the agent's group, for example
+`sudo chgrp holmes /opt/shop/config.yml && sudo chmod g+r /opt/shop/config.yml`. Files inside a container are read
+through the Docker gateway (agent 0.5.0); with an older agent, read one mounted from the server (the container's
+mounts list them) at its path on the server.
+
+## 7. The AI investigation
 
 **When it runs.** High and critical incidents are investigated automatically, once each. This
 happens a few minutes after the incident opens, once the logs from after the event are in. Any
@@ -214,7 +291,7 @@ could only repeat what they say.
 
 **What it does.** It starts from the captured evidence. Then it checks the servers live, with the
 read-only tools the agent allows: apps, logs, memory, disks, processes, the journal, kernel
-messages and container state. It can look at several servers in one investigation (an app server
+messages, container state, configuration files and the server's own ports (section 6 lists them). It can look at several servers in one investigation (an app server
 and its database, say), and it looks for earlier occurrences.
 
 **The report:**
@@ -242,11 +319,11 @@ budget.
 **Read the commands before you run them.** The AI wrote them after reading your servers' logs, and
 logs are text anyone could have written.
 
-## 7. Fixing a problem
+## 8. Fixing a problem
 
 You choose a fix and do it yourself. Then tell Holmes Fleet what you did:
 
-- **I did this**, on option A or B, optionally with a note;
+- **I did it myself**, on option A or B, optionally with a note;
 - **Fixed it another way**, with what you did;
 - or say what fixed it when you **Resolve**.
 
@@ -260,7 +337,7 @@ The result goes on the incident's timeline. The next investigation of the same p
 server and app within 30 days, is told what was tried and how it went. A fix that failed isn't
 offered again as if it were new, and a restart is never offered as the way to remove the cause.
 
-## 8. Letting the AI do it
+## 9. Letting the AI do it
 
 On an option, click **Let the AI do it**. The AI checks the server and prepares the steps. You see
 each step with the AI's note: what it changes, the risk, and what is left for you to do.
@@ -270,7 +347,7 @@ each step with the AI's note: what it changes, the risk, and what is left for yo
 - The steps are checked when they're prepared, again when they're approved, and again by the agent
   on the server.
 - You can **Cancel** before the steps run, including after approving them.
-- After the steps run, the fix is watched like one you did yourself (section 7).
+- After the steps run, the fix is watched like one you did yourself (section 8).
 
 **Only two kinds of step** exist, and a plan has at most five:
 
@@ -295,7 +372,7 @@ restarted through the Docker gateway, which checks the file itself. Services are
 ones. Each app can be restarted at most once every 5 minutes, whatever is asked. The server's
 **Agent** tab shows what the AI may restart.
 
-## 9. Tuning alerts
+## 10. Tuning alerts
 
 All of these are done in the UI:
 
@@ -312,7 +389,7 @@ The puller sends each change to the server within seconds. The server checks it 
 own policy, and the server's page lists who changed what. To refuse every change from the control
 plane on a server, set `"remote_changes": false` in `~/.config/holmes-node/config.json` there.
 
-## 10. Backups, upgrades and moving
+## 11. Backups, upgrades and moving
 
 ```bash
 ./fleet backup                         # everything, as holmes-fleet-backup-DATE.tar.gz
@@ -331,7 +408,8 @@ The servers need no change, because the SSH key moves with the backup.
 
 - the control plane: `git pull`, then `./fleet start`. Data is migrated automatically;
 - the agents: `./fleet install NAME you@HOST` once per server. The UI flags agents older than the
-  control plane expects.
+  control plane expects. It asks for sudo on the server when the Docker gateway changes too, as it
+  does from agent 0.5.0 (files inside containers, environment variable names, Docker's disk use).
 
 **Removing:**
 
@@ -344,7 +422,7 @@ The servers need no change, because the SSH key moves with the backup.
   delete `/etc/systemd/system/holmes-docker-gateway.*`, `/usr/local/lib/holmes-docker-gateway` and
   the user `holmes-gw`.
 
-## 11. Troubleshooting
+## 12. Troubleshooting
 
 `./fleet` and the UI give the reason a server can't be pulled, and since when.
 
@@ -355,12 +433,15 @@ The servers need no change, because the SSH key moves with the backup.
 | **host key changed** | If you reinstalled the server, run `./fleet trust NAME` to pin the new key. If not, find out why before you trust it |
 | **nothing is being watched** | The watcher stopped. On the server, as `holmes`: `systemctl --user status holmes-node` and `journalctl --user -u holmes-node`. If it never started, the user may not be allowed to run services at boot: `sudo loginctl enable-linger holmes` |
 | A banner says the AI isn't set up | Put `MODEL` and the key in `fleet.env`, then run `./fleet start` |
-| A banner says the puller or the investigator isn't running | `./fleet start`, then `./fleet logs fleet` or `./fleet logs investigator` |
+| A notice says nothing new is coming in from the servers, or the AI is not running | `./fleet start`, then `./fleet logs fleet` or `./fleet logs investigator` |
 | **AI failed** on an incident | The reason is shown. Free models sometimes return nothing, so click **Investigate** again or try another model. `./fleet logs investigator` has the details |
 | Automatic investigations wait | The hourly limit or the daily budget was reached. They start once there's room, or start one yourself |
 | There's no **Let the AI do it** button | Nobody can approve yet (the page says so: `./fleet user approver NAME`), the incident is resolved, or a fix is already recorded for this report |
 | A restart step is refused | That app isn't in the server's allowed list (the **Agent** tab shows the list), or it was restarted less than 5 minutes ago. For services, the server needs polkit 0.106+ |
 | An agent is flagged as old | `./fleet install NAME you@HOST` |
+| The AI or a page says something "needs holmes-node 0.4.0" (or 0.5.0) | That server's agent is older: `./fleet install NAME you@HOST` |
+| "The Docker gateway on this server is older than its agent" | Run `./fleet install NAME you@HOST` again: it updates the gateway too, and asks for sudo on the server once |
+| The AI says a file isn't readable | The agent's user can't read it. Make it readable by the agent's group (section 6), or leave it private |
 | Containers show as "redis-server (1a0006948fd9)" | The Docker gateway isn't set up: run `./fleet install` again, without `--no-docker-gateway` |
 | `./fleet start` fails because port 8090 is taken | `FLEET_UI_PORT=9000 ./fleet start` |
 
@@ -368,7 +449,7 @@ On a server, `python3 -m holmes_node` shows what the agent sees, `inventory` lis
 `signals` shows what it detected. Every request from the control plane is in
 `~/.local/state/holmes-node/audit.log`.
 
-## 12. Without Docker
+## 13. Without Docker
 
 The same commands work as `python3 -m holmes_fleet ...`, with data in `~/.local/share/holmes-fleet`:
 

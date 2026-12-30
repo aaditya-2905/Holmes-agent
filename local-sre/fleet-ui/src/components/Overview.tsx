@@ -1,6 +1,6 @@
 import type { ServerDetail } from "../api";
 import { duration, href, size, when } from "../util";
-import { Ago, Card, Command, Facts, Notice, SeverityBadge, StatusBadge, shortTitle } from "./bits";
+import { Card, Command, Facts, IncidentRow, Notice } from "./bits";
 import { Chart, type Point } from "./Chart";
 import { Gauge, isUp, limit, Meter, olderAgent, pct } from "./Usage";
 
@@ -21,13 +21,49 @@ function UpdateHint({ s, cmd }: { s: ServerDetail; cmd: string }) {
   );
 }
 
-export function Overview({ s, now, cmd, onApps, onIncidents }: {
-  s: ServerDetail;
-  now: number;
-  cmd: string;
-  onApps: () => void;
-  onIncidents: () => void;
-}) {
+/** The server's local file systems as its watcher last reported them. */
+export function DiskTable({ s }: { s: ServerDetail }) {
+  const u = s.usage;
+  const st = s.settings;
+  if (!u) {
+    return (
+      <p class="muted card-pad">
+        {s.watcher && s.watcher !== "running" ? "Not measured: the agent's watcher isn't running." : "Comes with a newer agent."}
+      </p>
+    );
+  }
+  if (u.disks.length === 0) return <p class="muted card-pad">No local disks found.</p>;
+  return (
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Mount</th>
+          <th>Used</th>
+          <th class="num">Free</th>
+        </tr>
+      </thead>
+      <tbody>
+        {u.disks.map((d) => (
+          <tr key={d.mount}>
+            <td>
+              <span class="row-title mono-text">{d.mount}</span>
+              <div class="muted small">
+                {d.device} · {d.fstype}
+              </div>
+            </td>
+            <td class="meter-cell">
+              <Meter value={d.used_pct} at={limit("disk_space", st)} stale={u.stale}
+                note={d.inodes_used_pct != null && d.inodes_used_pct >= 50 ? `inodes ${pct(d.inodes_used_pct)}` : undefined} />
+            </td>
+            <td class="num">{size(d.free_bytes)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+export function Overview({ s, now, cmd }: { s: ServerDetail; now: number; cmd: string }) {
   const u = s.usage;
   const st = s.settings;
   const old = olderAgent(s.agent_version, s.agent_latest);
@@ -37,7 +73,6 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
     .sort((a, b) => (b.memory_bytes ?? 0) - (a.memory_bytes ?? 0))
     .slice(0, 6);
   const open = s.incidents.filter((i) => i.status !== "resolved");
-  const recent = (open.length ? open : s.incidents).slice(0, 5);
   const memUsed = u?.mem_total_bytes != null && u.mem_available_bytes != null ? u.mem_total_bytes - u.mem_available_bytes : null;
   const series = (values: (number | null)[]): Point[] => {
     const end = u?.at ?? now;
@@ -49,14 +84,25 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
 
   return (
     <>
-      {!u && s.state === "ok" && (
+      {!u && s.state === "ok" && old && (
         <Notice kind="info">
-          {old ? `${s.name} runs agent ${s.agent_version}; ${s.agent_latest} adds` : "Update the agent for"} live CPU, memory and
+          {`${s.name} runs agent ${s.agent_version}; ${s.agent_latest} adds`} live CPU, memory and
           disk use, per-app CPU and the last hour's trend. <UpdateHint s={s} cmd={cmd} />
         </Notice>
       )}
       {stale && u?.at && (
-        <Notice kind="warn">These figures are from {when(u.at)}, the last time {s.name} could be pulled.</Notice>
+        <Notice kind="warn">These figures are from {when(u.at)}, the last time {s.name} could be read.</Notice>
+      )}
+
+      {open.length > 0 && (
+        <Card flush title={open.length === 1 ? "1 open incident" : `${open.length} open incidents`}
+          actions={open.length > 3 ? <a href={href.server(s.name, "incidents")}>All {open.length} →</a> : undefined}>
+          <div class="inc-list bare">
+            {open.slice(0, 3).map((inc) => (
+              <IncidentRow key={inc.id} inc={inc} now={now} showServer={false} />
+            ))}
+          </div>
+        </Card>
       )}
 
       {u && (
@@ -87,13 +133,11 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
           flush
           title="Busiest apps"
           actions={
-            <button type="button" class="link" onClick={onApps}>
-              All {apps.length} apps →
-            </button>
+            <a href={href.server(s.name, "apps")}>{apps.length > 1 ? `All ${apps.length} apps →` : "Apps →"}</a>
           }
         >
           {busiest.length === 0 ? (
-            <p class="muted card-pad">{s.inventory_at ? "No app uses anything measurable yet." : "Not pulled yet."}</p>
+            <p class="muted card-pad">{s.inventory_at ? "No app uses anything measurable yet." : "Not read yet."}</p>
           ) : (
             <table class="table">
               <thead>
@@ -105,9 +149,9 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
               </thead>
               <tbody>
                 {busiest.map((a) => (
-                  <tr key={a.id}>
+                  <tr key={a.id} class="clickable" onClick={() => (location.hash = href.app(s.name, a.id))}>
                     <td>
-                      <span class="row-title">{a.name}</span>
+                      <a class="row-title" href={href.app(s.name, a.id)}>{a.name}</a>
                       {!isUp(a.state) && <span class="warn-text small"> · {a.state}</span>}
                       {a.project && <div class="muted small">{a.project}</div>}
                     </td>
@@ -120,82 +164,17 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
           )}
         </Card>
 
-        <Card
-          flush
-          title={open.length ? `Open incidents (${open.length})` : "Recent incidents"}
-          actions={
-            s.incidents.length > 0 ? (
-              <button type="button" class="link" onClick={onIncidents}>
-                All →
-              </button>
-            ) : undefined
-          }
-        >
-          {recent.length === 0 ? (
-            <p class="muted card-pad">None so far.</p>
-          ) : (
-            <ul class="mini-list">
-              {recent.map((inc) => (
-                <li key={inc.id}>
-                  <a href={href.incident(inc.id)}>
-                    <SeverityBadge severity={inc.severity} />
-                    <span class="mini-title">
-                      <span class="inc-id">#{inc.id}</span>
-                      {shortTitle(inc)}
-                    </span>
-                    <span class="mini-meta">
-                      <StatusBadge inc={inc} />
-                      <Ago ts={inc.opened_at} now={now} />
-                    </span>
-                  </a>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
-
         </div>
         <div class="overview-side">
-        <Card flush title="Disks" actions={u?.disks.length ? <span class="muted small">local file systems</span> : undefined}>
-          {!u ? (
-            <p class="muted card-pad">Comes with the updated agent.</p>
-          ) : u.disks.length === 0 ? (
-            <p class="muted card-pad">No local disks found.</p>
-          ) : (
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>Mount</th>
-                  <th>Used</th>
-                  <th class="num">Free</th>
-                </tr>
-              </thead>
-              <tbody>
-                {u.disks.map((d) => (
-                  <tr key={d.mount}>
-                    <td>
-                      <span class="row-title mono-text">{d.mount}</span>
-                      <div class="muted small">
-                        {d.device} · {d.fstype}
-                      </div>
-                    </td>
-                    <td class="meter-cell">
-                      <Meter value={d.used_pct} at={limit("disk_space", st)} stale={stale}
-                        note={d.inodes_used_pct != null && d.inodes_used_pct >= 50 ? `inodes ${pct(d.inodes_used_pct)}` : undefined} />
-                    </td>
-                    <td class="num">{size(d.free_bytes)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+        <Card flush title="Disks" actions={<a href={href.server(s.name, "system", { view: "disks" })}>What takes the space →</a>}>
+          <DiskTable s={s} />
         </Card>
 
-        <Card title="System">
+        <Card title="About this server">
           <Facts
             items={[
               ["Host name", s.hostname],
-              ["Operating system", s.os],
+              ["System", s.os],
               ["Kernel", [s.kernel, s.arch].filter(Boolean).join(" · ")],
               ["CPUs", s.cpus],
               ["Memory", s.memory_bytes != null ? size(s.memory_bytes) : null],
@@ -209,8 +188,7 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
                   </>
                 ) : null,
               ],
-              ["Last pull", <Ago ts={s.last_ok_at} now={now} />],
-            ]}
+                          ]}
           />
         </Card>
         </div>
