@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import posixpath
 from typing import Iterable, Sequence, Tuple
 
 DEFAULT_ALLOWED_ROOTS: Tuple[str, ...] = (
@@ -198,6 +199,28 @@ def is_config_allowed(path: str) -> bool:
 def is_config_readable(path: str) -> bool:
     """True if a file's content may be shown: configuration, not credentials or data."""
     return is_path_allowed(path, CONFIG_ROOTS, CONFIG_DENY + DATA_DENY)
+
+
+# Inside a container (tools.py: container_files, container_file), read through the runtime's archive API. A
+# container's files are its own, so any folder may be listed, but the same credentials stay refused, plus where
+# orchestrators put secrets. These paths are the container's: they are never resolved on the server.
+CONTAINER_DENY: Tuple[str, ...] = CONFIG_DENY + (
+    "/run/secrets", "/run/secrets/*", "/var/run/secrets", "/var/run/secrets/*", "/proc", "/sys", "/dev",
+)
+
+
+def is_container_path_allowed(path: str, content: bool = False, folder: bool = False) -> bool:
+    """True if a path inside a container may be listed (or, with content, shown). ``folder``: also refuse a folder
+    whose files would all be refused (like ~/.ssh)."""
+    if not isinstance(path, str) or not path.startswith("/") or "\x00" in path or len(path) > 1024:
+        return False
+    if path != "/" and (posixpath.normpath(path) != path or path.startswith("//")):
+        return False  # "..", "//", "/./" or a trailing slash: one spelling per path, so the patterns can't be dodged
+    deny = CONTAINER_DENY + (DATA_DENY if content else ())
+    if _denied(path, deny) or (folder and _denied(path.rstrip("/") + "/x", deny)):
+        return False
+    base = posixpath.basename(path).lower()
+    return "passwd" not in base or path in ("/etc/passwd", "/etc/passwd-")
 
 
 _LOG_SUFFIXES = (".log", ".out", ".err")

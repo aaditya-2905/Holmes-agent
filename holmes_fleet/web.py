@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from holmes_fleet import __version__, changes, chat, conversations, fixes, incidents, investigations, plans, users
+from holmes_fleet import __version__, changes, chat, conversations, fixes, incidents, investigations, looks, plans, users
 from holmes_fleet.incidents import ACTIVE
 from holmes_fleet.settings import ChangeError
 from holmes_fleet.store import NAME, SIGNAL_ID, Server, Store, StoreError
@@ -552,6 +552,8 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
     ("POST", re.compile(r"^/api/servers/([^/]+)/unmute$"), "unmute_one"),
     ("POST", re.compile(r"^/api/servers/([^/]+)/remove$"), "remove_server"),
     ("GET", re.compile(r"^/api/changes/(\d+)$"), "change"),
+    ("POST", re.compile(r"^/api/servers/([^/]+)/look$"), "look"),
+    ("GET", re.compile(r"^/api/looks/(\d+)$"), "look_result"),
     ("GET", re.compile(r"^/api/conversations$"), "conversations"),
     ("POST", re.compile(r"^/api/conversations$"), "start_conversation"),
     ("GET", re.compile(r"^/api/conversations/(\d+)$"), "conversation"),
@@ -765,6 +767,24 @@ class Handler(BaseHTTPRequestHandler):
             if change is None:
                 raise HttpError(404, "no such change")
             self._json(200, change)
+        elif name == "look":
+            body = self._body()
+            try:
+                store.server(args[0])
+            except StoreError:
+                raise HttpError(404, f"there is no server named {args[0]!r}") from None
+            try:
+                look_id = looks.request(store, args[0], str(body.get("tool") or ""), body.get("args"), user,
+                                        cmd=os.environ.get("HOLMES_FLEET_CMD", "holmes-fleet"))
+            except looks.LookError as e:
+                raise HttpError(400, str(e)) from None
+            self._json(200, {"look": look_id})
+        elif name == "look_result":
+            # waits until it is done (at most 20 s), so the page needn't ask again and again
+            look = looks.wait(store, int(args[0]), timeout=20.0 if query.get("wait") else 0.0)
+            if look is None:
+                raise HttpError(404, "no such look (they are kept a day)")
+            self._json(200, look)
         else:
             self._server_change(user, name, args)
 

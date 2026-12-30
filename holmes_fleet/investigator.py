@@ -49,6 +49,7 @@ from holmes.core.tools_utils.tool_executor import ToolExecutor
 from holmes_fleet import chat, conversations, fixes, incidents, investigations, plans
 from holmes_fleet.client import Connection, FleetError, RpcError
 from holmes_fleet.investigations import Job, Limits
+from holmes_fleet.nodetools import NODE_TOOL_ARGS, NODE_TOOL_BOOLEANS, NODE_TOOL_INTEGERS, NODE_TOOLS, needs
 from holmes_fleet.puller import Puller
 from holmes_fleet.store import Server, Store, StoreError
 from holmes_node.config import DEFAULT_RULES
@@ -62,52 +63,6 @@ CHAT_POLL = 1.0
 HEARTBEAT = 15.0
 
 # What holmes-node's tool.run offers (holmes_node/tools.py); the server checks every argument itself.
-NODE_TOOLS = {
-    "uptime": "uptime and load averages",
-    "memory": "memory and swap use in MB (free -m)",
-    "disk": "space used on each filesystem (df -hT)",
-    "disk_inodes": "inodes used on each filesystem (df -i)",
-    "processes": "top processes with command lines; args: sort (cpu|memory), limit (1-200)",
-    "ports": "listening TCP and UDP ports, with the process where visible (ss -tulnp)",
-    "connections": "socket counts by state (ss -s); args: port, to see the TCP connections to or from that port by "
-                   "state and by the other end (who is connected to the database?)",
-    "network": "network interfaces and addresses (ip -br addr)",
-    "routes": "the routing table (ip route)",
-    "port_check": "is a TCP port open on the server; args: port, address (default 127.0.0.1; only the server's own "
-                  "addresses: checks never leave the server)",
-    "http_check": "GET a page of a web service on the server: status, timings, headers, the start of the body; args: "
-                  "port, path (default /, no query string), https, vhost (Host header), address (own addresses only); "
-                  "redirects are shown, not followed",
-    "cert_check": "the TLS certificate a port on the server presents: names, issuer, dates, days left; args: port, "
-                  "vhost (the name to ask for), address",
-    "timers": "systemd timers, when each last ran and runs next; args: user",
-    "package": "installed version of a package; args: name (e.g. nginx, openssl*)",
-    "service_status": "systemctl status of one unit with its last 20 log lines; args: unit, user (true for a "
-                      "user service of the agent's user)",
-    "failed_units": "units in the failed state; args: user",
-    "journal": "journal entries, newest last; args: unit or user_unit, priority (emerg..debug), minutes "
-               "(1-10080, default 30), lines (1-5000, default 200), grep",
-    "kernel": "kernel messages (OOM killer, disk and network errors); args: minutes, lines",
-    "container_inspect": "state, health, limits, mounts and ports of a container (no environment); args: app "
-                         "(the container's app id)",
-    "list_dir": "files in a folder (names, sizes, owners, times; never contents); args: path (also under /etc)",
-    "dir_sizes": "size of each item in a folder, largest first; args: path",
-    "read_file": "a configuration or text file with line numbers, secrets masked (never credentials, keys, .env files "
-                 "or data dumps); args: path (under /etc, /opt, /srv, /home, /var/lib, /var/www, /usr/local, /tmp, "
-                 "/var/log), from_line, lines (1-2000, default 400), find (only lines containing this text)",
-    "find_files": "files whose name matches a pattern, in a folder and below; args: path, pattern (e.g. *.conf, "
-                  "docker-compose*), depth (1-8, default 4)",
-    "service_config": "a systemd unit's files as systemd reads them, drop-ins included (systemctl cat); args: unit, "
-                      "user",
-}
-NODE_TOOL_ARGS = ("unit", "user", "user_unit", "priority", "minutes", "lines", "grep", "sort", "limit", "app", "path",
-                  "from_line", "find", "pattern", "depth", "port", "address", "https", "vhost", "name")
-NODE_TOOL_INTEGERS = ("minutes", "lines", "limit", "from_line", "depth", "port")
-NODE_TOOL_BOOLEANS = ("user", "https")
-# Tools added after the first agents, and the agent version that has them: an older agent is told apart from a refusal.
-NODE_TOOL_SINCE = {name: (0, 4, 0) for name in ("routes", "port_check", "http_check", "cert_check", "timers",
-                                                 "package", "read_file", "find_files", "service_config")}
-
 _BACKGROUND = """\
 How the data got here: an agent on each server (holmes-node) watches the apps (systemd services, Docker and Podman \
 containers) and the host. When one of its rules fired, it captured evidence at that moment: metrics from the 30 \
@@ -115,8 +70,9 @@ minutes before, logs from before and shortly after, kernel messages, top process
 plane pulled the evidence and grouped related signals into this incident.
 
 Your tools only read. On a server they go through holmes-node, which runs only its own allow-listed read-only \
-commands and refuses paths its policy does not allow. You can read configuration files (masked) and check ports and \
-web services on the server itself, but never reach another host from it. You cannot change anything yourself.
+commands and refuses paths its policy does not allow. You can read configuration files (masked), on the server and \
+inside containers, and check ports and web services on the server itself, but never reach another host from it. You \
+cannot change anything yourself.
 """
 
 _RULES = """\
@@ -251,7 +207,9 @@ containers) and their logs, and records what its alert rules detect. Your tools 
 through holmes-node, which runs only its own allow-listed read-only commands and refuses paths its policy does not \
 allow. You cannot change anything yourself, and you never get a shell.
 
-What you can see on a server: its apps, their logs and state, a container's setup (container_inspect), memory, \
+What you can see on a server: its apps, their logs and state, a container's setup (container_inspect: ports, mounts, \
+limits, health and the names of its environment variables, never their values), files inside a container \
+(container_files, container_file), what Docker's images, volumes and containers take on disk (docker_disk), memory, \
 disks, processes, the journal, configuration files (read_file, find_files, service_config: nginx, systemd units, \
 compose files, app configs; secrets are masked, credential files are never shown), and the network as seen from the \
 server itself (ports, connections, routes, port_check, http_check: only the server's own addresses, so "can the \
@@ -300,12 +258,6 @@ def _int(params: Dict[str, Any], key: str, default: int, low: int, high: int) ->
     except (TypeError, ValueError):
         raise ToolFailure(f"{key} must be a whole number, got {value!r}") from None
     return max(low, min(high, number))
-
-
-def _version(text: str) -> Tuple[int, ...]:
-    """0.3.1 -> (0, 3, 1); anything that isn't a number counts as 0."""
-    parts = [int(p) if p.isdigit() else 0 for p in text.split(".")[:3]]
-    return tuple(parts + [0] * (3 - len(parts)))
 
 
 def _text(params: Dict[str, Any], key: str, required: bool = False) -> Optional[str]:
@@ -559,14 +511,12 @@ class FleetTools:
         tool = _text(params, "tool", required=True)
         if tool not in NODE_TOOLS:
             raise ToolFailure(f"unknown tool {tool!r}; the tools are: {', '.join(NODE_TOOLS)}")
-        need = NODE_TOOL_SINCE.get(tool)
-        if tool == "connections" and params.get("port") not in (None, ""):
-            need = (0, 4, 0)  # before, it only counted sockets
         version = self.store.server(server).agent_version
-        if need and version and _version(version) < need:
-            raise ToolFailure(f"{tool} needs holmes-node {'.'.join(map(str, need))} or newer, and {server} runs "
-                              f"{version}. Don't retry it there; use the other tools, and tell the engineer that "
-                              f"updating the agent on {server} (./fleet install {server} ...) adds it")
+        need = needs(tool, params, version)
+        if need:
+            raise ToolFailure(f"{tool} needs holmes-node {need} or newer, and {server} runs {version}. Don't retry it "
+                              f"there; use the other tools, and tell the engineer that updating the agent on {server} "
+                              f"(./fleet install {server} ...) adds it")
         args = {k: params[k] for k in NODE_TOOL_ARGS if params.get(k) not in (None, "")}
         result = self._remote(server, "tool.run", {"tool": tool, "args": args})
         output = limit_lines(str(result.get("output", "")), MAX_LINES)

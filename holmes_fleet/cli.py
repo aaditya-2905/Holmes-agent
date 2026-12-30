@@ -33,7 +33,7 @@ import time
 from typing import List, Optional
 
 from holmes_fleet import __version__
-from holmes_fleet import changes, incidents, investigations, users, web
+from holmes_fleet import changes, incidents, investigations, looks, users, web
 from holmes_fleet.client import Address, FleetError, command_name
 from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.puller import Puller, PullResult
@@ -398,8 +398,12 @@ def cmd_run(store: Store, args: argparse.Namespace) -> int:
         log.warning("%s", e)
     applier = threading.Thread(target=changes.Applier(store, puller).run, args=(stop,), name="changes", daemon=True)
     applier.start()
+    # the UI's looks have their own thread and sessions: a plan's restart (up to 2 min) doesn't hold them up
+    looker = threading.Thread(target=looks.Looker(store, puller).run, args=(stop,), name="looks", daemon=True)
+    looker.start()
     puller.run(stop, interval=interval, on_cycle=after_round)
     applier.join(timeout=30)
+    looker.join(timeout=10)
     return 0
 
 

@@ -31,7 +31,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from holmes_fleet.client import Address, command_name
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SIGNAL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
@@ -247,6 +247,19 @@ CREATE TABLE IF NOT EXISTS plans (    -- the AI carrying out an option of its re
 );
 CREATE INDEX IF NOT EXISTS plans_by_incident ON plans (incident_id, id);
 CREATE INDEX IF NOT EXISTS plans_by_status ON plans (status, id);
+CREATE TABLE IF NOT EXISTS looks (     -- an engineer looking at a server from the UI, run by the puller (looks.py)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server TEXT NOT NULL,
+    tool TEXT NOT NULL,              -- a holmes-node tool, or logs
+    args TEXT NOT NULL,              -- JSON
+    requested_by TEXT NOT NULL,
+    requested_at REAL NOT NULL,
+    status TEXT NOT NULL,            -- waiting | running | done | failed
+    result TEXT,                     -- JSON, kept 15 minutes
+    error TEXT,
+    done_at REAL
+);
+CREATE INDEX IF NOT EXISTS looks_by_status ON looks (status, id);
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,          -- SHA-256 of the cookie; the cookie itself is never stored
     user TEXT NOT NULL,

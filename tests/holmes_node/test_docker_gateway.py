@@ -1,6 +1,9 @@
+import base64
 import http.client
+import io
 import json
 import shutil
+import tarfile
 import socket
 import struct
 import tempfile
@@ -14,7 +17,9 @@ from holmes_node import containers, docker_gateway
 from holmes_node.cgroups import CgroupReader
 from holmes_node.containers import ContainerApi
 from holmes_node.discovery import Discovery
-from holmes_node.docker_gateway import Gateway, Refused, route, scrub_events, scrub_inspect, scrub_list
+from holmes_node import tools
+from holmes_node.docker_gateway import Gateway, Refused, files_target, read_archive, route, scrub_df, scrub_events, scrub_inspect, scrub_list
+from holmes_node.models import App, LogSource
 from holmes_node.logwatch import demux_docker_stream
 from holmes_node.procfs import ProcReader
 
@@ -61,6 +66,50 @@ EVENTS = [
     {"Type": "container", "Action": "die", "Actor": {"ID": CID, "Attributes": {"exitCode": "137"}}, "time": 1797999998},
 ]
 UPSTREAM["/events?" + EVENTS_QUERY] = ("\n".join(json.dumps(e) for e in EVENTS).encode() + b"\n", "application/json")
+
+
+def _tar(members):
+    """A runtime's archive: (name, text or None for a folder, link target)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, text, *link in members:
+            info = tarfile.TarInfo(name)
+            info.mtime, info.uname, info.gname = 1797000000, "root", "root"
+            if link:
+                info.type, info.linkname = tarfile.SYMTYPE, link[0]
+                tar.addfile(info)
+            elif text is None:
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(info)
+            else:
+                data = text.encode()
+                info.size, info.mode = len(data), 0o644
+                tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+NGINX_CONF = "user nginx;\nworker_processes auto;\nauth_basic_user_file /etc/nginx/htpasswd;\npassword hunter2\n"
+UPSTREAM[f"/containers/{CID}/archive?path=/etc/nginx"] = (_tar([
+    ("nginx", None), ("nginx/conf.d", None), ("nginx/conf.d/default.conf", "server { listen 80; }\n"),
+    ("nginx/nginx.conf", NGINX_CONF), ("nginx/htpasswd", "admin:$apr1$hunter2\n"),
+    ("nginx/modules", None, "/usr/lib/nginx/modules")]), "application/x-tar")
+UPSTREAM[f"/containers/{CID}/archive?path=/etc/nginx/nginx.conf"] = (_tar([("nginx.conf", NGINX_CONF)]),
+                                                                     "application/x-tar")
+UPSTREAM[f"/containers/{CID}/archive?path=/"] = (_tar([
+    ("bin", None), ("bin/sh", "#!"), ("etc", None), ("etc/hostname", "web\n"), ("usr/lib/x", "deep")]),
+    "application/x-tar")
+UPSTREAM["/system/df"] = ({
+    "LayersSize": 900, "Images": [{"Id": "sha256:" + "a" * 64, "RepoTags": ["redis:7"], "Size": 500, "SharedSize": 0,
+                                   "Containers": 1, "Labels": {"secret": "x"}},
+                                  {"Id": "sha256:" + "b" * 64, "RepoTags": None, "Size": 400, "SharedSize": 100,
+                                   "Containers": 0}],
+    "Containers": [{"Id": CID, "Names": ["/lawflow-redis-1"], "Image": "redis:7", "State": "running", "SizeRw": 30,
+                    "Labels": {"secret": "x"}, "Mounts": [{"Source": "/srv"}]}],
+    "Volumes": [{"Name": "lawflow_data", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/x",
+                 "UsageData": {"Size": 70, "RefCount": 1}, "Labels": {"secret": "x"}},
+                {"Name": "old", "Driver": "local", "UsageData": {"Size": 20, "RefCount": 0}}],
+    "BuildCache": [{"Type": "regular", "Size": 15, "InUse": False, "Shared": False, "Description": "x"}],
+}, None)
 
 
 class _Server(ThreadingMixIn, UnixStreamServer):
@@ -320,3 +369,137 @@ def test_discovery_explains_a_gateway_that_is_down(tmp_path):
                      gateways=[missing], journal_readable=True, own_uid=999)
     _, caps = disc._containers()
     assert not caps[0].available and "holmes-docker-gateway" in caps[0].hint
+
+
+# ---------------------------------------------------------- 3k+: env names, files inside containers, disk use
+
+
+def test_env_names_without_values():
+    data = UPSTREAM[f"/containers/{CID}/json"][0]
+    data = dict(data, Config=dict(data["Config"], Env=["REDIS_PASSWORD=hunter2", "PATH=/usr/bin", "bad name=x", "LANG"]))
+    out = scrub_inspect(data)
+    assert out["Config"]["EnvNames"] == ["REDIS_PASSWORD", "PATH", "LANG"]
+    assert "hunter2" not in json.dumps(out) and "Env" not in out["Config"]
+
+
+@pytest.mark.parametrize("target", [
+    f"/containers/{CID}/files?path=/app/.env",
+    f"/containers/{CID}/files?path=/run/secrets/db",
+    f"/containers/{CID}/files?path=/etc/ssl/private/site.key",
+    f"/containers/{CID}/files?path=/home/app/.ssh/id_ed25519",
+    f"/containers/{CID}/files?path=/etc/nginx/../shadow",
+    f"/containers/{CID}/files?path=/etc//shadow",
+    f"/containers/{CID}/files?path=etc/nginx",
+    f"/containers/{CID}/files?path=/etc/nginx&path=/etc/shadow",
+    f"/containers/{CID}/files",
+    f"/containers/{CID}/archive?path=/etc",  # the archive itself is never passed on
+    f"/containers/{CID}/export",
+])
+def test_files_refuse_credentials_and_odd_paths(target):
+    with pytest.raises(Refused):
+        if "/files" in target:
+            files_target(target)
+        else:
+            route(target)
+
+
+def test_read_archive_lists_one_level_and_reads_one_file():
+    listing = read_archive(io.BytesIO(UPSTREAM[f"/containers/{CID}/archive?path=/etc/nginx"][0]), "/etc/nginx")
+    assert [(e["name"], e["kind"]) for e in listing["entries"]] == [
+        ("conf.d", "dir"), ("htpasswd", "file"), ("modules", "link"), ("nginx.conf", "file")]
+    assert listing["kind"] == "dir" and listing["data"] is None and not listing["cut"]
+    assert listing["entries"][2]["link"] == "/usr/lib/nginx/modules"
+    one = read_archive(io.BytesIO(UPSTREAM[f"/containers/{CID}/archive?path=/etc/nginx/nginx.conf"][0]),
+                       "/etc/nginx/nginx.conf")
+    assert one["kind"] == "file" and one["data"] == NGINX_CONF.encode() and one["size"] == len(NGINX_CONF)
+    assert one["owner"] == "root:root" and one["mode"] == 0o644
+    root = read_archive(io.BytesIO(UPSTREAM[f"/containers/{CID}/archive?path=/"][0]), "/")
+    assert [e["name"] for e in root["entries"]] == ["bin", "etc", "usr"]  # usr only known from a path below it
+    big = read_archive(io.BytesIO(UPSTREAM[f"/containers/{CID}/archive?path=/etc/nginx/nginx.conf"][0]),
+                       "/etc/nginx/nginx.conf", max_file=10)
+    assert big["kind"] == "file" and big["data"] is None and big["size"] == len(NGINX_CONF)
+    few = read_archive(io.BytesIO(UPSTREAM[f"/containers/{CID}/archive?path=/etc/nginx"][0]), "/etc/nginx",
+                       max_entries=2)
+    assert len(few["entries"]) == 2 and few["cut"]
+
+
+def test_files_through_the_gateway(gateway):
+    gw, _, seen = gateway
+    status, body = _request(gw, "GET", f"/containers/{CID}/files?path=/etc/nginx")
+    listing = json.loads(body)
+    assert status == 200 and [e["name"] for e in listing["entries"]] == ["conf.d", "htpasswd", "modules", "nginx.conf"]
+    assert "hunter2" not in body.decode()  # names only, never what is in them
+    status, body = _request(gw, "GET", f"/containers/{CID}/files?path=/etc/nginx/nginx.conf")
+    assert status == 200 and base64.b64decode(json.loads(body)["data"]).decode() == NGINX_CONF
+    before = len(seen)
+    assert _request(gw, "GET", f"/containers/{CID}/files?path=/app/.env")[0] == 403
+    assert _request(gw, "GET", f"/containers/{CID}/files?path=/etc/missing")[0] == 404
+    assert seen[before:] == [("GET", f"/containers/{CID}/archive?path=/etc/missing")]  # the .env never reached Docker
+
+
+def test_docker_disk_use_through_the_gateway(gateway):
+    gw, _, _ = gateway
+    status, body = _request(gw, "GET", "/system/df")
+    data = json.loads(body)
+    assert status == 200 and "secret" not in body.decode() and "Mountpoint" not in body.decode()
+    assert data["Volumes"][0] == {"Name": "lawflow_data", "Driver": "local", "Size": 70, "RefCount": 1}
+    summary = tools.disk_summary(gw, data)
+    assert summary["images"] == {"count": 2, "bytes": 900, "unused": 1, "unused_bytes": 300}
+    assert summary["volumes"] == {"count": 2, "bytes": 90, "unused": 1, "unused_bytes": 20}
+    assert summary["containers"]["bytes"] == 30 and summary["build_cache"]["unused_bytes"] == 15
+    assert summary["largest_images"][0]["name"] == "redis:7"
+    assert scrub_df(None) == {"LayersSize": None, "Images": [], "Containers": [], "Volumes": [], "BuildCache": []}
+
+
+class _Ctx(tools.Context):
+    def __init__(self, sock):
+        self._app = App(id="docker:web", name="web", kind="container", runtime="docker", container_id=CID,
+                        log_sources=[LogSource("container", f"docker:{sock}:{CID}", "container_runtime", True)])
+
+    def app(self, app_id):
+        if app_id != self._app.id:
+            raise KeyError(app_id)
+        return self._app
+
+    def apps(self):
+        return [self._app]
+
+
+@pytest.mark.parametrize("through", ["gateway", "docker"])
+def test_agent_reads_files_in_a_container(gateway, monkeypatch, through):
+    gw, up, seen = gateway
+    sock = gw if through == "gateway" else up  # a socket of the agent's own (rootless Podman): read here
+    monkeypatch.setattr(containers, "GATEWAY_SOCKETS", (gw,))
+    ctx = _Ctx(sock)
+    listing = tools.run_tool("container_files", {"app": "docker:web", "path": "/etc/nginx"}, ctx)
+    assert "dir  rwxr-xr-x  root:root  -  " in listing.output and listing.output.rstrip().endswith(
+        "nginx.conf")
+    read = tools.run_tool("container_file", {"app": "docker:web", "path": "/etc/nginx/nginx.conf"}, ctx)
+    assert "     1  user nginx;" in read.output and "     4  password [REDACTED]" in read.output
+    assert "hunter2" not in read.output and read.output.startswith("/etc/nginx/nginx.conf in web  ")
+    found = tools.run_tool("container_file", {"app": "docker:web", "path": "/etc/nginx/nginx.conf", "find": "worker"}, ctx)
+    assert "     2  worker_processes auto;" in found.output and "user nginx" not in found.output
+    for bad in ("/app/.env", "/etc/nginx/htpasswd", "/run/secrets/db", "/srv/dump.sql", "/etc/../etc/shadow"):
+        with pytest.raises(tools.ToolError, match="refused by this server's policy"):
+            tools.run_tool("container_file", {"app": "docker:web", "path": bad}, ctx)
+    with pytest.raises(tools.ToolError, match="is a folder"):
+        tools.run_tool("container_file", {"app": "docker:web", "path": "/etc/nginx"}, ctx)
+    with pytest.raises(tools.ToolError, match="does not exist in web"):
+        tools.run_tool("container_files", {"app": "docker:web", "path": "/etc/missing"}, ctx)
+    disk = tools.run_tool("docker_disk", {}, ctx)
+    assert json.loads(disk.output)[0]["volumes"]["count"] == 2
+
+
+def test_an_older_gateway_is_named(short_dir, monkeypatch):
+    """Agent 0.5.0 with a gateway from before: say to update it, not a bare 403."""
+    old = "holmes-docker-gateway allows only reading containers: GET /containers/json, /containers/ID/json"
+
+    def refuse(self, path, max_bytes=0):
+        raise containers.ApiError(f"GET {path} on gw: HTTP 403 {json.dumps({'message': old})}")
+    monkeypatch.setattr(containers.ContainerApi, "get_raw", refuse)
+    monkeypatch.setattr(containers.ContainerApi, "disk_use", lambda self: refuse(self, "/system/df"))
+    monkeypatch.setattr(containers, "GATEWAY_SOCKETS", ("/gw.sock",))
+    ctx = _Ctx("/gw.sock")
+    with pytest.raises(tools.ToolError, match="Docker gateway on this server is older"):
+        tools.run_tool("container_files", {"app": "docker:web", "path": "/etc"}, ctx)
+    assert "gateway on this server is older" in tools.run_tool("docker_disk", {}, ctx).output

@@ -155,7 +155,7 @@ def test_schema_8_chat_is_rebuilt_with_its_messages(tmp_path):
     columns = {r["name"]: r for r in store.query("PRAGMA table_info(chat)")}
     assert "conversation_id" in columns and columns["incident_id"]["notnull"] == 0
     assert [(m["id"], m["text"], m["cost"]) for m in chat.conversation(store, 4)] == [(1, "q", 0.0), (2, "x", 0.5)]
-    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "9"
+    assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "10"
     assert investigations.spent(store, 3)[1] == 0.5  # costs so far moved to the ledger, once
     conv = conversations.start(store, "alice", "hi")
     assert chat.messages_of(store, conv)[0]["id"] == 4  # the deleted message's id isn't given out again

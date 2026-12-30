@@ -9,6 +9,10 @@ Configuration can be read (read_file, find_files, service_config): files under
 the allowed folders and /etc, never credentials (policy.CONFIG_DENY) or data
 dumps, masked like everything else. Network checks (port_check, http_check)
 connect only to this server's own addresses (localnet.py).
+
+Inside containers (container_files, container_file), through the runtime's
+archive API or the Docker gateway: a folder's names, or one file, masked, by
+policy.CONTAINER_DENY. Environment variables: names only, never values.
 """
 
 from __future__ import annotations
@@ -27,9 +31,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from holmes_node import localnet
-from holmes_node.containers import ApiError, ContainerApi
+from holmes_node.containers import GATEWAY_SOCKETS, ApiError, ContainerApi
+from holmes_node.docker_gateway import env_names
 from holmes_node.models import App
-from holmes_node.policy import is_config_allowed, is_config_readable
+from holmes_node.policy import is_config_allowed, is_config_readable, is_container_path_allowed
 from holmes_node.redact import redact_config, redact_text
 
 MAX_OUTPUT = 256 * 1024
@@ -161,6 +166,9 @@ class Context:
     """What tools may ask the server for: an app from its own inventory."""
 
     def app(self, app_id: str) -> App:  # pragma: no cover - implemented by the session
+        raise NotImplementedError
+
+    def apps(self) -> List[App]:  # pragma: no cover - implemented by the session
         raise NotImplementedError
 
 
@@ -306,11 +314,16 @@ def container_summary(data: Dict[str, Any]) -> Dict[str, Any]:
                     "rw": m.get("RW")} for m in (data.get("Mounts") or [])],
         "ports": net.get("Ports"),
         "networks": sorted((net.get("Networks") or {}).keys()),
+        "working_dir": config.get("WorkingDir") or None,
+        "user": config.get("User") or None,
+        # names only, never values: through the gateway (EnvNames), or cut here from a socket of the agent's own
+        "env_names": (env_names(config["EnvNames"]) if isinstance(config.get("EnvNames"), list)
+                      else env_names(config.get("Env"))),
     }
 
 
-def _container_inspect(params: Dict[str, Any], ctx: Context) -> ToolResult:
-    _no_extra(params, ("app",))
+def _container(params: Dict[str, Any], ctx: Context) -> Tuple[App, str, str]:
+    """The container an app id names: (app, runtime socket, container id)."""
     app_id = params.get("app")
     if not isinstance(app_id, str):
         raise ToolError("app must be an app id from the inventory")
@@ -318,7 +331,13 @@ def _container_inspect(params: Dict[str, Any], ctx: Context) -> ToolResult:
     sock = _container_socket(app)
     if app.kind != "container" or not app.container_id or not sock:
         raise ToolError(f"{app_id} is not a container this server can reach through a runtime socket")
-    path = f"/containers/{quote(app.container_id, safe='')}/json"
+    return app, sock, app.container_id
+
+
+def _container_inspect(params: Dict[str, Any], ctx: Context) -> ToolResult:
+    _no_extra(params, ("app",))
+    app, sock, cid = _container(params, ctx)
+    path = f"/containers/{quote(cid, safe='')}/json"
     try:
         data = ContainerApi(sock).get(path)
     except ApiError as e:
@@ -346,11 +365,7 @@ def _read_file(params: Dict[str, Any], ctx: Context) -> ToolResult:
     path = params.get("path")
     if not isinstance(path, str) or not is_config_readable(path):
         raise ToolError(_POLICY + "; data files (.sql, .csv, .db, dumps) are not shown either")
-    first = _int(params, "from_line", 1, 1, 10 ** 7)
-    count = _int(params, "lines", 400, 1, 2000)
-    find = params.get("find")
-    if find is not None and (not isinstance(find, str) or not 0 < len(find) <= 200 or "\x00" in find):
-        raise ToolError("find must be text of 1 to 200 characters")
+    first, count, find = _page(params)
     real = os.path.realpath(path)
     shown = f"read {path}" + (f" (-> {real})" if real != os.path.normpath(path) else "")
     try:
@@ -375,8 +390,23 @@ def _read_file(params: Dict[str, Any], ctx: Context) -> ToolResult:
         data = f.read(MAX_READ + 1)
     head = (f"{real}  {st.st_size} bytes  modified {time.strftime('%Y-%m-%d %H:%M:%S %z', time.localtime(st.st_mtime))}"
             f"  {_owner(st)} {stat.filemode(st.st_mode)}")
+    return ToolResult(shown, 0, _numbered(head, data, first, count, find))
+
+
+def _page(params: Dict[str, Any]) -> Tuple[int, int, Optional[str]]:
+    """from_line, lines and find of a file read."""
+    first = _int(params, "from_line", 1, 1, 10 ** 7)
+    count = _int(params, "lines", 400, 1, 2000)
+    find = params.get("find")
+    if find is not None and (not isinstance(find, str) or not 0 < len(find) <= 200 or "\x00" in find):
+        raise ToolError("find must be text of 1 to 200 characters")
+    return first, count, find
+
+
+def _numbered(head: str, data: bytes, first: int, count: int, find: Optional[str]) -> str:
+    """A file's text, masked as a whole, then the lines asked for with their numbers: "head", "(note)", lines."""
     if b"\x00" in data[:8192]:
-        return ToolResult(shown, 0, head + "\n[binary file: not shown]\n")
+        return head + "\n[binary file: not shown]\n"
     cut = len(data) > MAX_READ
     # masked as a whole first: a page or a search must not show part of a key whose BEGIN line it leaves out
     text = redact_config(data[:MAX_READ].decode("utf-8", "replace"))
@@ -397,7 +427,7 @@ def _read_file(params: Dict[str, Any], ctx: Context) -> ToolResult:
     if cut:
         note += f"; only the first {MAX_READ // (1024 * 1024)} MB were read"
     body = "\n".join(f"{n:>6}  {line}" for n, line in numbered)
-    return ToolResult(shown, 0, _cap(f"{head}\n({note})\n{body}\n"))
+    return _cap(f"{head}\n({note})\n{body}\n")
 
 
 def _opened_path(fd: int) -> Optional[str]:
@@ -433,6 +463,156 @@ def _service_config(params: Dict[str, Any], ctx: Context) -> ToolResult:
     _no_extra(params, ("unit", "user"))
     unit = _unit(params)
     return run_command(_systemctl_user(params) + ["cat", "--no-pager", "--", str(unit)])
+
+
+# ---------------------------------------------------------- inside containers
+
+_CONTAINER_POLICY = ("refused by this server's policy: credentials, keys, .env files, /run/secrets and /proc, /sys, "
+                     "/dev are never read inside a container")
+_OLD_GATEWAY = ("the Docker gateway on this server is older than this agent and can't read files in containers; "
+                "update both with ./fleet install (sudo on the server, once)")
+
+
+def _old_gateway(error: str, feature: str) -> bool:
+    """A gateway from before 0.5.0 refuses what it doesn't know with its list of what it allows."""
+    said = error.split("HTTP 403", 1)[1] if "HTTP 403" in error else ""
+    return "allows only reading containers" in said and feature not in said
+
+
+def _container_files_of(app: App, sock: str, cid: str, path: str) -> Dict[str, Any]:
+    try:
+        return ContainerApi(sock).files(cid, path)
+    except ApiError as e:
+        text = str(e)
+        if _old_gateway(text, "files?path"):
+            raise ToolError(_OLD_GATEWAY) from None
+        if "HTTP 404" in text:
+            raise ToolError(f"{path} does not exist in {app.name}") from None
+        raise ToolError(f"{path} in {app.name}: {text}") from None
+
+
+def _mtime(ts: Any) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M", time.localtime(ts)) if isinstance(ts, (int, float)) else "-"
+
+
+def _container_files(params: Dict[str, Any], ctx: Context) -> ToolResult:
+    _no_extra(params, ("app", "path"))
+    app, sock, cid = _container(params, ctx)
+    path = params.get("path", "/")
+    if not is_container_path_allowed(path, folder=True):
+        raise ToolError(f"{path!r}: {_CONTAINER_POLICY}")
+    shown = f"list {path} in {app.name}"
+    found = _container_files_of(app, sock, cid, path)
+    if found.get("kind") != "dir":
+        what = f"a link to {found.get('link')}" if found.get("kind") == "link" else "a file: container_file shows it"
+        return ToolResult(shown, 0, f"{path} in {app.name} is {what}\n")
+    entries = found.get("entries") or []
+    lines = [f"{path} in {app.name}: {len(entries)} entr{'y' if len(entries) == 1 else 'ies'}"
+             + (" (the listing was cut: open a folder further down)" if found.get("cut") else ""),
+             "KIND  MODE  OWNER  SIZE  MODIFIED  NAME"]
+    for e in entries:
+        mode = stat.filemode(e["mode"])[1:] if isinstance(e.get("mode"), int) else "-"
+        size = str(e["size"]) if isinstance(e.get("size"), int) else "-"
+        name = str(e.get("name", "")).replace("\n", "?")
+        link = f" -> {e['link']}" if e.get("link") else ""
+        lines.append(f"{e.get('kind', '?')}  {mode}  {e.get('owner') or '-'}  {size}  {_mtime(e.get('mtime'))}  {name}{link}")
+    return ToolResult(shown, 0, _cap("\n".join(lines) + "\n"))
+
+
+def _container_file(params: Dict[str, Any], ctx: Context) -> ToolResult:
+    _no_extra(params, ("app", "path", "from_line", "lines", "find"))
+    app, sock, cid = _container(params, ctx)
+    path = params.get("path")
+    if not is_container_path_allowed(path, content=True):
+        raise ToolError(f"{path!r}: {_CONTAINER_POLICY}; data files (.sql, .csv, .db, dumps) are not shown either")
+    first, count, find = _page(params)
+    shown = f"read {path} in {app.name}"
+    found = _container_files_of(app, sock, cid, str(path))
+    kind = found.get("kind")
+    if kind == "dir":
+        raise ToolError(f"{path} is a folder in {app.name}: container_files lists it")
+    if kind == "link":
+        return ToolResult(shown, 0, f"{path} in {app.name} is a link to {found.get('link')}: read that path\n")
+    if kind != "file":
+        raise ToolError(f"{path} in {app.name} is not a regular file")
+    size = found.get("size") or 0
+    mode = stat.filemode(found["mode"])[1:] if isinstance(found.get("mode"), int) else "-"
+    head = f"{path} in {app.name}  {size} bytes  modified {_mtime(found.get('mtime'))}  {found.get('owner') or '-'} {mode}"
+    data = found.get("data")
+    if data is None:
+        return ToolResult(shown, 0, f"{head}\n[larger than {MAX_READ // (1024 * 1024)} MB: not read]\n")
+    return ToolResult(shown, 0, _numbered(head, data, first, count, find))
+
+
+def _docker_disk(params: Dict[str, Any], ctx: Context) -> ToolResult:
+    _no_extra(params, ())
+    sockets: List[str] = []
+    for app in ctx.apps():
+        sock = _container_socket(app) if app.kind == "container" else None
+        if sock and sock not in sockets:
+            sockets.append(sock)
+    for gw in GATEWAY_SOCKETS:
+        if not sockets and os.path.exists(gw):
+            sockets.append(gw)
+    if not sockets:
+        raise ToolError("no container runtime this agent can reach on this server")
+    out = []
+    for sock in sockets[:3]:
+        try:
+            out.append(disk_summary(sock, ContainerApi(sock).disk_use()))
+        except ApiError as e:
+            text = str(e)
+            if _old_gateway(text, "/system/df"):
+                text = _OLD_GATEWAY.replace("can't read files in containers", "can't read Docker's disk use")
+            out.append({"socket": sock, "error": text[:500]})
+    return ToolResult("GET /system/df", 0 if any("error" not in o for o in out) else 1,
+                      _cap(json.dumps(out, indent=1, default=str) + "\n"))
+
+
+def _size(value: Any) -> int:
+    return value if isinstance(value, int) and value > 0 else 0
+
+
+def disk_summary(sock: str, data: Any) -> Dict[str, Any]:
+    """Docker's disk use, added up: what images, containers' own layers, volumes and build cache take, and what
+    nothing uses (what docker system prune would free), with the largest of each."""
+    data = data if isinstance(data, dict) else {}
+    images = [i for i in data.get("Images") or [] if isinstance(i, dict)]
+    containers = [c for c in data.get("Containers") or [] if isinstance(c, dict)]
+    volumes = [v for v in data.get("Volumes") or [] if isinstance(v, dict)]
+    cache = [b for b in data.get("BuildCache") or [] if isinstance(b, dict)]
+
+    def vsize(v: Dict[str, Any]) -> int:
+        return _size(v.get("Size") if "Size" in v else (v.get("UsageData") or {}).get("Size"))
+
+    def vrefs(v: Dict[str, Any]) -> Any:
+        return v.get("RefCount") if "RefCount" in v else (v.get("UsageData") or {}).get("RefCount")
+
+    def tag(i: Dict[str, Any]) -> str:
+        tags = [t for t in i.get("RepoTags") or [] if t and t != "<none>:<none>"]
+        return tags[0] if tags else str(i.get("Id", ""))[7:19] or "?"
+
+    unused_images = [i for i in images if not i.get("Containers")]
+    return {
+        "socket": sock,
+        "images": {"count": len(images), "bytes": _size(data.get("LayersSize")) or sum(_size(i.get("Size")) for i in images),
+                   "unused": len(unused_images), "unused_bytes": sum(_size(i.get("Size")) - _size(i.get("SharedSize"))
+                                                                     for i in unused_images)},
+        "largest_images": [{"name": tag(i), "bytes": _size(i.get("Size")), "containers": i.get("Containers")}
+                           for i in sorted(images, key=lambda i: -_size(i.get("Size")))[:10]],
+        "containers": {"count": len(containers), "bytes": sum(_size(c.get("SizeRw")) for c in containers),
+                       "stopped": sum(1 for c in containers if c.get("State") not in ("running", "restarting"))},
+        "largest_containers": [{"name": str((c.get("Names") or ["?"])[0]).lstrip("/"), "bytes": _size(c.get("SizeRw")),
+                                "state": c.get("State")}
+                               for c in sorted(containers, key=lambda c: -_size(c.get("SizeRw")))[:10]],
+        "volumes": {"count": len(volumes), "bytes": sum(vsize(v) for v in volumes),
+                    "unused": sum(1 for v in volumes if vrefs(v) == 0),
+                    "unused_bytes": sum(vsize(v) for v in volumes if vrefs(v) == 0)},
+        "largest_volumes": [{"name": str(v.get("Name", ""))[:80], "bytes": vsize(v), "containers": vrefs(v)}
+                            for v in sorted(volumes, key=lambda v: -vsize(v))[:10]],
+        "build_cache": {"count": len(cache), "bytes": sum(_size(b.get("Size")) for b in cache),
+                        "unused_bytes": sum(_size(b.get("Size")) for b in cache if not b.get("InUse") and not b.get("Shared"))},
+    }
 
 
 # ------------------------------------------------------------------ network
@@ -546,8 +726,17 @@ TOOLS: Dict[str, Tool] = {t.name: t for t in [
           "grep": "only entries matching this pattern (optional)"}, _journal),
     Tool("kernel", "Kernel messages (OOM killer, disk and network errors).",
          {"minutes": "how far back, 1-10080 (default 60)", "lines": "at most, 1-5000 (default 200)"}, _kernel),
-    Tool("container_inspect", "State, health, limits, mounts and ports of a container (no environment).",
-         {"app": "the container's app id from the inventory"}, _container_inspect),
+    Tool("container_inspect", "State, health, limits, mounts, ports and environment variable names (never their "
+         "values) of a container.", {"app": "the container's app id from the inventory"}, _container_inspect),
+    Tool("container_files", "What is in a folder inside a container (names, sizes, times; never contents).",
+         {"app": "the container's app id", "path": "a folder inside the container (default /)"}, _container_files),
+    Tool("container_file", "A configuration or text file inside a container, with line numbers, secrets masked. "
+         "Never credentials, keys, .env files, /run/secrets or data dumps.",
+         {"app": "the container's app id", "path": "a file inside the container", "from_line": "first line (default 1)",
+          "lines": "at most, 1-2000 (default 400)", "find": "only lines containing this text (optional)"},
+         _container_file),
+    Tool("docker_disk", "Disk used by container images, containers, volumes and build cache, and what nothing uses.",
+         {}, _docker_disk),
     Tool("list_dir", "Files in a folder (names, sizes, owners, times; never contents).",
          {"path": "a folder the path policy allows"}, _list_dir),
     Tool("cert_check", "The TLS certificate a port on this server presents: names, issuer, dates, days left.",

@@ -1,12 +1,13 @@
 """Client for Docker-compatible APIs (Docker, rootless Docker, Podman).
 
 Reads only (GET), except post(), which holmes_node/actions.py uses for one thing: restarting a
-container that root allowed in /etc/holmes-node/actions.json. Environment variables of containers
-are never read or returned.
+container that root allowed in /etc/holmes-node/actions.json. The values of containers' environment
+variables are never returned (only their names, see tools.container_summary).
 """
 
 from __future__ import annotations
 
+import base64
 import glob
 import http.client
 import json
@@ -15,6 +16,8 @@ import socket
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlencode
+
+from holmes_node.docker_gateway import read_archive
 
 _TIMEOUT = 5.0
 
@@ -107,6 +110,56 @@ class ContainerApi:
         if resp.status not in (200, 204):
             raise ApiError(f"POST {path} on {self.socket}: HTTP {resp.status} "
                            f"{body[:300].decode('utf-8', 'replace')}")
+
+    @property
+    def is_gateway(self) -> bool:
+        real = os.path.realpath(self.socket)
+        return any(real == os.path.realpath(g) for g in GATEWAY_SOCKETS)
+
+    def files(self, container_id: str, path: str) -> Dict[str, Any]:
+        """A file inside a container (its bytes, when small enough) or the names in a folder (docker_gateway's
+        read_archive). Through the gateway, which reads the archive itself; on a socket of the agent's own (rootless
+        Podman, the docker group), from the runtime's archive, read here the same way and never kept whole."""
+        cid = quote(container_id, safe="")
+        if self.is_gateway:
+            found = self.get(f"/containers/{cid}/files?path={quote(path, safe='/')}", max_bytes=4 * 1024 * 1024)
+            if not isinstance(found, dict):
+                raise ApiError(f"files of {container_id}: malformed answer")
+            data = found.get("data")
+            found["data"] = base64.b64decode(data) if isinstance(data, str) else None
+            return found
+        target = f"/containers/{cid}/archive?path={quote(path, safe='/')}"
+        conn = _UnixHTTPConnection(self.socket, timeout=30)
+        try:
+            conn.request("GET", target, headers={"Host": "localhost"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                body = resp.read(64 * 1024)
+                raise ApiError(f"GET {target} on {self.socket}: HTTP {resp.status} "
+                               f"{body[:300].decode('utf-8', 'replace')}")
+            return read_archive(resp, path)
+        except (OSError, http.client.HTTPException) as e:
+            raise ApiError(f"GET {target} on {self.socket}: {e}") from e
+        finally:
+            conn.close()
+
+    def disk_use(self) -> Any:
+        """GET /system/df: the runtime adds up every image, container and volume, which can take a while."""
+        conn = _UnixHTTPConnection(self.socket, timeout=60)
+        try:
+            conn.request("GET", "/system/df", headers={"Host": "localhost"})
+            resp = conn.getresponse()
+            body = resp.read(16 * 1024 * 1024 + 1)
+        except (OSError, http.client.HTTPException) as e:
+            raise ApiError(f"GET /system/df on {self.socket}: {e}") from e
+        finally:
+            conn.close()
+        if resp.status != 200 or len(body) > 16 * 1024 * 1024:
+            raise ApiError(f"GET /system/df on {self.socket}: HTTP {resp.status} {body[:300].decode('utf-8', 'replace')}")
+        try:
+            return json.loads(body)
+        except ValueError as e:
+            raise ApiError(f"GET /system/df on {self.socket}: invalid JSON") from e
 
     def get(self, path: str, max_bytes: int = 8 * 1024 * 1024) -> Any:
         body = self.get_raw(path, max_bytes)
