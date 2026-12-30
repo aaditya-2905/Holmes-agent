@@ -489,6 +489,10 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
           </>
         }
         actions={
+          <>
+          <a class="btn" href={href.ask({ server: s.name })} title="Ask about this server: the AI looks with read-only tools">
+            Ask the AI
+          </a>
           <Menu>
             <MenuItem onClick={() => setTab("agent")} hint="what it can see, the pinned host key">
               Agent and connection
@@ -497,6 +501,7 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
               Remove server
             </MenuItem>
           </Menu>
+          </>
         }
       />
       {removing && <RemoveServer name={s.name} onCancel={() => setRemoving(false)} />}

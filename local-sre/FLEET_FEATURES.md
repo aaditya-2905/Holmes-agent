@@ -153,7 +153,22 @@ The engineer chooses a fix and does it, or lets the AI do it once an approver ap
 | The LLM key is only in the investigator container; the puller and the UI never see it | ✅ |
 | Chat about an incident, starting from its signals, evidence, report and the earlier messages; the AI can check the servers again (read-only) | ✅ |
 
-### 8. UI (control plane)
+### 8. Ask the AI: a partner for the engineer (control plane + node agent)
+
+The engineer finds out what they need about any server or app without logging in to it.
+
+| Feature | Status |
+|---|---|
+| Ask about the whole fleet, a server, or one app, with no incident needed; from the Ask page, the server page or any app | ✅ |
+| The AI looks before it answers, with the same read-only tools as an investigation, across servers when needed; "What I checked" lists its tool calls under each answer | ✅ |
+| Conversations with follow-up questions, kept with who asked until someone deletes them; cost counts toward the daily budget (even after a delete), never held back | ✅ |
+| Open an incident from a conversation: investigated at once from what was found, two ways to fix it, approval flow; resolved by people only | ✅ |
+| Read config files (masked): the app's own config, its compose file, its unit file, config files inside a container | 📋 3k (agent 0.4.0) |
+| More views for the AI: environment variable names (never values), processes and live usage inside a container, Docker disk use, timers and cron, certificate expiry, package versions | 📋 3k |
+| Network checks from the server, to the server itself only (DNS, TCP, HTTP on its own addresses); no outbound calls | 📋 3k |
+| See it yourself, without the AI: a container's details, its config files, a live log viewer with search, a server's processes, ports, disks, services and timers | 📋 3l |
+
+### 9. UI (control plane)
 
 | Feature | Status |
 |---|---|
@@ -163,6 +178,7 @@ The engineer chooses a fix and does it, or lets the AI do it once an approver ap
 | **Apps**: per server, grouped by Compose project, other containers, services and OS services; state, CPU, memory (against its limit), restarts, open incidents; search and "needs a look"; log sources and rules per app | ✅ · 📋 across servers |
 | **Incidents**: list with filters (open/resolved/all, severity, server, app) and search | ✅ · 📋 category and time filters |
 | **Incident detail**: AI report with the two fix options as cards, evidence (charts around the trigger, logs with errors highlighted), activity timeline, chat | ✅ |
+| **Ask the AI**: new question with its scope, the conversations, each conversation with "What I checked" and "Open an incident" | ✅ |
 | Fixes from the incident: "I did this", "fixed it another way", what fixed it when resolving; let the AI do it, with the steps, a countdown to approve, approve and cancel | ✅ |
 | Acknowledge, resolve, investigate / re-investigate, delete; who did it goes in the timeline | ✅ |
 | Mark as noise: the incident is resolved and its alerts stop opening incidents (still recorded, counted; undo any time) | ✅ |
@@ -172,7 +188,7 @@ The engineer chooses a fix and does it, or lets the AI do it once an approver ap
 | Works with the keyboard; follows the system's light or dark setting; works on a phone | ✅ |
 | Overview: open incidents, incidents per day, noisiest apps, time to resolve | 💤 |
 
-### 9. Later
+### 10. Later
 
 | Feature | Status |
 |---|---|
@@ -200,3 +216,4 @@ The engineer chooses a fix and does it, or lets the AI do it once an approver ap
 | Where the UI runs | **Only on the control plane.** Servers run only the agent, with no UI and no web server |
 | Fixes | **The engineer decides.** Every report offers two ways; the engineer does one, or asks the AI to. The AI's steps run only after a named approver approves them (`./fleet user approver NAME`) |
 | LLM | Any LiteLLM model; free models (Gemini) are enough |
+| Ask the AI (2026-12-30) | Conversations are kept until someone deletes them. The AI may read config files (masked, credential files always refused). Network checks run from a server to that server only: no outbound calls |

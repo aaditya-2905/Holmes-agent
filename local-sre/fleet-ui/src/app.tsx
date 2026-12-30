@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, whenLoggedOut, type Overview } from "./api";
 import { Command, Dot, Notice, Spinner } from "./components/bits";
+import { AskPage, ConversationPage } from "./pages/Ask";
 import { IncidentPage } from "./pages/Incident";
 import { IncidentsPage } from "./pages/Incidents";
 import { ServerPage, ServersPage } from "./pages/Servers";
@@ -157,6 +158,8 @@ function Shell({ user, route, onLogout }: { user: string; route: ReturnType<type
     }
   };
   const onIncidents = route.page === "incidents" || route.page === "incident";
+  const onServers = route.page === "servers" || route.page === "server";
+  const onAsk = route.page === "ask" || route.page === "conversation";
   const hot = o ? o.incidents.critical + o.incidents.high > 0 : false;
   return (
     <div class="shell">
@@ -170,17 +173,21 @@ function Shell({ user, route, onLogout }: { user: string; route: ReturnType<type
         <nav class="side-nav" aria-label="Main">
           <a class={onIncidents ? "on" : ""} href={href.incidents()} aria-current={onIncidents ? "page" : undefined}>
             <IconAlert />
-            <span>Incidents</span>
+            <span class="nav-label">Incidents</span>
             {o && o.incidents.open > 0 && <span class={`nav-count ${hot ? "hot" : ""}`}>{o.incidents.open}</span>}
           </a>
-          <a class={!onIncidents ? "on" : ""} href={href.servers()} aria-current={!onIncidents ? "page" : undefined}>
+          <a class={onServers ? "on" : ""} href={href.servers()} aria-current={onServers ? "page" : undefined}>
             <IconServer />
-            <span>Servers</span>
+            <span class="nav-label">Servers</span>
             {o && o.servers.problems > 0 ? (
               <span class="nav-count hot" title="servers with a problem">{o.servers.problems}</span>
             ) : o && o.servers.total > 0 ? (
               <span class="nav-count">{o.servers.total}</span>
             ) : null}
+          </a>
+          <a class={onAsk ? "on" : ""} href={href.ask()} aria-current={onAsk ? "page" : undefined}>
+            <IconAsk />
+            <span class="nav-label">Ask the AI</span>
           </a>
         </nav>
         <div class="side-foot">
@@ -201,6 +208,8 @@ function Shell({ user, route, onLogout }: { user: string; route: ReturnType<type
           {route.page === "incidents" && <IncidentsPage query={route.query} overview={o} servers={serverNames} />}
           {route.page === "incident" && <IncidentPage key={route.id} id={Number(route.id)} />}
           {route.page === "servers" && <ServersPage cmd={o?.cmd ?? "./fleet"} startHint={o?.puller.start_hint ?? "./fleet start"} />}
+          {route.page === "ask" && <AskPage query={route.query} servers={serverNames} />}
+          {route.page === "conversation" && <ConversationPage key={route.id} id={Number(route.id)} servers={serverNames} />}
           {route.page === "server" && <ServerPage key={route.id} name={route.id!} cmd={o?.cmd ?? "./fleet"} startHint={o?.puller.start_hint ?? "./fleet start"} />}
         </div>
       </main>
@@ -223,6 +232,16 @@ function IconServer() {
       <rect x="3" y="3.5" width="14" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6" />
       <rect x="3" y="11" width="14" height="5.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6" />
       <path d="M6 6.25h.1M6 13.75h.1" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+    </svg>
+  );
+}
+
+function IconAsk() {
+  return (
+    <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M4 4.5h12a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3H4A1.5 1.5 0 0 1 2.5 13V6A1.5 1.5 0 0 1 4 4.5Z"
+        fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+      <path d="M7 9.5h.1M10 9.5h.1M13 9.5h.1" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
     </svg>
   );
 }

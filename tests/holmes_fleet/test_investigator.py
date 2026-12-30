@@ -7,11 +7,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from holmes_fleet import chat, cli, incidents, investigations
+from holmes_fleet import chat, cli, conversations, incidents, investigations
 from holmes_fleet.client import Address, Connection
 from holmes_fleet.incidents import IncidentEngine
 from holmes_fleet.investigations import SETTLE_MAX, SETTLE_MIN, Limits
 from holmes_fleet.investigator import (
+    ASK_PROMPT,
     CHAT_PROMPT,
     NODE_TOOLS,
     FleetTools,
@@ -175,7 +176,7 @@ def test_hourly_limit_and_daily_budget(fleet):
     clock.t += 3601
     assert investigations.auto_paused(store, limits, clock()) is None
     with store.tx() as db:  # spent more than the budget in the last 24 h
-        db.execute("UPDATE investigations SET cost=2.0")
+        db.execute("UPDATE spend SET cost=2.0")
     assert "budget is $1.00" in investigations.auto_paused(store, limits, clock())
     assert investigations.next_job(store, Limits(auto_per_hour=1, daily_budget_usd=0), clock()) is not None
 
@@ -678,6 +679,44 @@ def test_chat_failure_and_recovery(node_fleet):
     assert store.query("SELECT COUNT(*) AS n FROM chat")[0]["n"] == 0
 
 
+def test_a_conversation_is_answered_about_its_scope(node_fleet):
+    store, clock, signal, connect, _ = node_fleet
+    clock.t = time.time()
+    store.update_server("web-01", inventory={"host": {}, "apps": [
+        {"id": "docker:api", "name": "api", "kind": "container", "runtime": "docker", "role": "app",
+         "state": "running", "resources": {}}]}, inventory_at=clock.t)
+    signal("error_burst")  # incident #1, on api
+    conv = conversations.start(store, "alice", "Why is api slow?", server="web-01", app="docker:api", now=clock.t)
+    fake = FakeLLM([{"tools": [("fleet_run_tool", {"server": "web-01", "tool": "uptime"})]},
+                    {"content": "It is not slow now: the load is low."}])
+    try:
+        llm, model = _llm(fake)
+        assert Investigator(store, llm, model, Limits(), connect=connect, clock=clock).chat_once() is True
+    finally:
+        fake.close()
+
+    first = fake.requests[0]
+    assert first["messages"][0]["content"] == ASK_PROMPT
+    context = first["messages"][1]["content"]
+    assert context.startswith("# What we are talking about: app api (id docker:api) on web-01\n")
+    assert "- api: id=docker:api" in context and "- error_burst on api: 1x" in context
+    assert "- #1 high open: web-01: api: sudden burst of errors" in context
+    assert first["messages"][-1] == {"role": "user", "content": "Why is api slow?"}
+    assert "fleet_read_evidence" not in [t["function"]["name"] for t in first["tools"]]  # no incident, no evidence
+    answer = chat.messages_of(store, conv)[-1]
+    assert answer["text"] == "It is not slow now: the load is low." and answer["conversation_id"] == conv
+    assert [c["tool"] for c in json.loads(answer["tool_calls"])] == ["fleet_run_tool"]
+
+    # an incident opened from it tells the investigation what the conversation found
+    inc_id = conversations.open_incident(store, conv, "alice", "api is slow", now=clock.t)
+    context = incident_context(store, inc_id, FleetTools(store, Sessions(store, connect), inc_id, clock), clock.t)
+    assert "## How it was opened" in context and "about app api (id docker:api) on web-01" in context
+    assert "**alice:** Why is api slow?" in context and "**AI:** It is not slow now: the load is low." in context
+    tools = FleetTools(store, Sessions(store, connect), None, clock)
+    history = tools.incident_history({})  # in a conversation, every incident counts
+    assert "#1 " in history and "#2 " in history
+
+
 def test_chat_cost_counts_toward_the_budget(fleet):
     store, clock, signal = fleet
     signal("container_died")
@@ -686,3 +725,9 @@ def test_chat_cost_counts_toward_the_budget(fleet):
     chat.answer(store, chat.next_question(store), "because", "m", cost=10.5)
     assert investigations.spent(store)[1] == 10.5
     assert "budget" in investigations.auto_paused(store, Limits(daily_budget_usd=10))
+    chat.ask(store, inc["id"], "and now?", "alice")
+    late = chat.next_question(store)
+    incidents.delete(store, [inc["id"]])  # deleting it doesn't give the money back
+    chat.answer(store, late, "too late", "m", cost=0.5)  # nor does an answer that finishes after the delete
+    assert investigations.spent(store)[1] == 11.0
+    assert investigations.spent(store, time.time() + 86401)[1] == 0

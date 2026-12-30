@@ -9,13 +9,14 @@ the control plane.
 - [3. Add servers](#3-add-servers)
 - [4. Going live: checklist](#4-going-live-checklist)
 - [5. Every day](#5-every-day)
-- [6. The AI investigation](#6-the-ai-investigation)
-- [7. Fixing a problem](#7-fixing-a-problem)
-- [8. Letting the AI do it](#8-letting-the-ai-do-it)
-- [9. Tuning alerts](#9-tuning-alerts)
-- [10. Backups, upgrades and moving](#10-backups-upgrades-and-moving)
-- [11. Troubleshooting](#11-troubleshooting)
-- [12. Without Docker](#12-without-docker)
+- [6. Ask the AI about anything](#6-ask-the-ai-about-anything)
+- [7. The AI investigation](#7-the-ai-investigation)
+- [8. Fixing a problem](#8-fixing-a-problem)
+- [9. Letting the AI do it](#9-letting-the-ai-do-it)
+- [10. Tuning alerts](#10-tuning-alerts)
+- [11. Backups, upgrades and moving](#11-backups-upgrades-and-moving)
+- [12. Troubleshooting](#12-troubleshooting)
+- [13. Without Docker](#13-without-docker)
 
 ## 1. What you need
 
@@ -27,7 +28,7 @@ evidence, which is kept until you delete it. It needs:
 - outgoing HTTPS to your LLM provider.
 
 Nothing connects to the control plane, so it can sit behind NAT. Everything it keeps is in one
-Docker volume, so it can move to another machine later (see [section 10](#10-backups-upgrades-and-moving)).
+Docker volume, so it can move to another machine later (see [section 11](#11-backups-upgrades-and-moving)).
 
 **Each server** needs:
 
@@ -99,7 +100,7 @@ Run the same command again to **upgrade** the agent. Its settings, data and pinn
 | `--from 203.0.113.7` | Accept the control plane's key only from this address |
 | `--no-groups` | Don't add the agent's user to `systemd-journal` and `adm` |
 | `--no-docker-gateway` | Don't set up the Docker gateway |
-| `--allow-restarts WHAT` | Which apps the AI may restart once you approve a fix (see [section 8](#8-letting-the-ai-do-it)) |
+| `--allow-restarts WHAT` | Which apps the AI may restart once you approve a fix (see [section 9](#9-letting-the-ai-do-it)) |
 | `--no-restarts` | Nothing may be restarted any more |
 
 `./fleet install --help` shows them all.
@@ -158,7 +159,7 @@ ssh holmes@10.0.0.5 'sh holmes_node/install.sh --key "ssh-ed25519 AAAA... holmes
 **Incidents** lists what's open, most severe first, with the AI's one-line summary. You can filter
 by status, severity, server and app, and search. Open an incident to see:
 
-- **AI report**: the AI's findings and the two ways to fix it (sections 6 to 8);
+- **AI report**: the AI's findings and the two ways to fix it (sections 7 to 9);
 - **Evidence**: metrics as charts around the moment the rule fired, with the threshold, and logs
   with the errors highlighted;
 - **Activity**: the timeline, with what happened when and who did what;
@@ -204,7 +205,36 @@ has:
 ./fleet help             # every command
 ```
 
-## 6. The AI investigation
+## 6. Ask the AI about anything
+
+You don't need an incident, or an SSH login, to find something out. Open **Ask the AI** in the sidebar, choose
+what the question is about, and ask:
+
+- **Every server**: "Is anything wrong right now?", "Which server has the least free disk?"
+- **A server**: "What uses the most memory on web-01?", "Why is web-01 slow?"
+- **An app**: "Why does api restart?", "Show me api's recent errors and what they mean", "How is api set up: image,
+  limits, ports, mounts?"
+
+The server page has an **Ask the AI** button, and each app under **Apps** has an **Ask the AI about it** link, so
+the question starts already scoped.
+
+The AI looks before it answers, with the same read-only tools as an investigation: the app list, logs, memory,
+disks, processes, the journal, container state, and the alert history. It can look at other servers when the
+question needs them. Under each answer, **What I checked** lists every tool call it made. Ask follow-up questions
+in the same conversation; the AI remembers it. It answers one question at a time.
+
+**Open an incident** when the AI finds a real problem. The incident is on the conversation's server, about its
+app (or the server), with the title and severity you give it. The AI investigates it at once, starting from what
+the conversation found, and writes the usual report with two ways to fix it (sections 7 to 9). An incident opened
+this way never closes on its own, because nothing fired for it: resolve it when it's fixed. Alerts don't join it;
+they open incidents of their own as usual. Before you open one, the form lists the incidents already open about the
+same server or app: if one of them is the same problem, ask the AI on that incident instead.
+
+Conversations are kept, with who asked, until someone deletes one (**More → Delete conversation**; an incident
+opened from it is kept). What they cost counts toward the daily budget, even after a delete, but questions are never
+held back.
+
+## 7. The AI investigation
 
 **When it runs.** High and critical incidents are investigated automatically, once each. This
 happens a few minutes after the incident opens, once the logs from after the event are in. Any
@@ -242,7 +272,7 @@ budget.
 **Read the commands before you run them.** The AI wrote them after reading your servers' logs, and
 logs are text anyone could have written.
 
-## 7. Fixing a problem
+## 8. Fixing a problem
 
 You choose a fix and do it yourself. Then tell Holmes Fleet what you did:
 
@@ -260,7 +290,7 @@ The result goes on the incident's timeline. The next investigation of the same p
 server and app within 30 days, is told what was tried and how it went. A fix that failed isn't
 offered again as if it were new, and a restart is never offered as the way to remove the cause.
 
-## 8. Letting the AI do it
+## 9. Letting the AI do it
 
 On an option, click **Let the AI do it**. The AI checks the server and prepares the steps. You see
 each step with the AI's note: what it changes, the risk, and what is left for you to do.
@@ -270,7 +300,7 @@ each step with the AI's note: what it changes, the risk, and what is left for yo
 - The steps are checked when they're prepared, again when they're approved, and again by the agent
   on the server.
 - You can **Cancel** before the steps run, including after approving them.
-- After the steps run, the fix is watched like one you did yourself (section 7).
+- After the steps run, the fix is watched like one you did yourself (section 8).
 
 **Only two kinds of step** exist, and a plan has at most five:
 
@@ -295,7 +325,7 @@ restarted through the Docker gateway, which checks the file itself. Services are
 ones. Each app can be restarted at most once every 5 minutes, whatever is asked. The server's
 **Agent** tab shows what the AI may restart.
 
-## 9. Tuning alerts
+## 10. Tuning alerts
 
 All of these are done in the UI:
 
@@ -312,7 +342,7 @@ The puller sends each change to the server within seconds. The server checks it 
 own policy, and the server's page lists who changed what. To refuse every change from the control
 plane on a server, set `"remote_changes": false` in `~/.config/holmes-node/config.json` there.
 
-## 10. Backups, upgrades and moving
+## 11. Backups, upgrades and moving
 
 ```bash
 ./fleet backup                         # everything, as holmes-fleet-backup-DATE.tar.gz
@@ -344,7 +374,7 @@ The servers need no change, because the SSH key moves with the backup.
   delete `/etc/systemd/system/holmes-docker-gateway.*`, `/usr/local/lib/holmes-docker-gateway` and
   the user `holmes-gw`.
 
-## 11. Troubleshooting
+## 12. Troubleshooting
 
 `./fleet` and the UI give the reason a server can't be pulled, and since when.
 
@@ -368,7 +398,7 @@ On a server, `python3 -m holmes_node` shows what the agent sees, `inventory` lis
 `signals` shows what it detected. Every request from the control plane is in
 `~/.local/state/holmes-node/audit.log`.
 
-## 12. Without Docker
+## 13. Without Docker
 
 The same commands work as `python3 -m holmes_fleet ...`, with data in `~/.local/share/holmes-fleet`:
 

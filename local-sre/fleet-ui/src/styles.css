@@ -398,6 +398,19 @@ p {
   .content {
     padding: 20px 16px 48px;
   }
+  .side-nav a {
+    white-space: nowrap;
+  }
+}
+@media (max-width: 560px) {
+  .side-nav .nav-label {  /* icons and counts only; screen readers still read the name */
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 }
 
 /* ---------------------------------------------------------- page head */
@@ -2588,4 +2601,99 @@ a.row-title:hover {
 }
 .plan .actions {
   margin-top: 8px;
+}
+
+/* ------------------------------------------------------------ ask the AI */
+.ask-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ask-form textarea {
+  width: 100%;
+  resize: vertical;
+}
+.ask-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.ask-scope .field-stack {
+  min-width: 200px;
+}
+.ask-foot {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ask-examples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.ask-examples .chip {
+  height: auto;
+  min-height: 28px;
+  padding: 4px 11px;
+  text-align: left;
+  white-space: normal;
+}
+.msg-checks {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.msg-checks summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.msg-checks ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+.msg-checks code {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.open-incident-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 10px;
+}
+.open-incident-fields .grow {
+  flex: 1 1 280px;
+}
+.app-ask {
+  margin: 4px 0 12px;
+}
+.open-here {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.open-here ul {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+.open-here li + li {
+  margin-top: 4px;
+}
+.sr-only {  /* read out, not shown */
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .ask-foot {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
 }

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useState } from "preact/hooks";
 import { api, type FixInput, type IncidentDetail, type Run } from "../api";
 import { Ago, Card, Facts, Menu, MenuItem, Notice, PageHeader, SeverityBadge, Spinner, StatusBadge, Tabs, shortTitle } from "../components/bits";
 import { Evidence } from "../components/Evidence";
+import { ChatThread } from "../components/Chat";
 import { AiBlocked, FixOptions, ResolveBox, fixState } from "../components/Fixes";
 import { ruleLabel } from "../components/Rules";
 import { Markdown } from "../components/Markdown";
@@ -130,81 +131,21 @@ function AiSection({ inc, act, busy, onAsk, reload }: {
 }
 
 function Chat({ inc, reload }: { inc: IncidentDetail; reload: () => Promise<void> }) {
-  const [text, setText] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
-  const pending = inc.chat.find((m) => m.status === "waiting" || m.status === "answering");
-  const count = inc.chat.length;
-  useEffect(() => {
-    // the newest message in view, inside the chat box only: opening an incident must not jump the page
-    if (box.current) box.current.scrollTop = box.current.scrollHeight;
-  }, [count]);
-
-  const send = async (e: Event) => {
-    e.preventDefault();
-    if (!text.trim() || sending) return;
-    setSending(true);
-    setError(null);
-    try {
-      await api.ask(inc.id, text);
-      setText("");
-      await reload();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSending(false);
-    }
-  };
-
   return (
     <Card title="Ask the AI">
-      {inc.chat.length === 0 && (
-        <p class="muted">
-          Ask about this incident: the AI knows its signals, evidence and report, and can check the servers again
-          (read-only).
-        </p>
-      )}
-      <div class="chat" ref={box}>
-        {inc.chat.map((m) => (
-          <div key={m.id} class={`msg msg-${m.role}`}>
-            <div class="msg-who muted small">
-              {m.role === "ai" ? "AI" : m.author} · {when(m.ts)}
-              {m.cost ? ` · ${money(m.cost)}` : ""}
-            </div>
-            {m.role === "ai" ? <Markdown src={m.text} /> : <div class="msg-text">{m.text}</div>}
-            {m.status === "answering" && (
-              <div class="muted small">
-                <Spinner /> Working on it{m.progress ? <span class="mono">: {m.progress}</span> : "…"}
-              </div>
-            )}
-            {m.status === "waiting" && (
-              <div class="muted small">
-                <Spinner /> Waiting for the AI…
-              </div>
-            )}
-            {m.status === "failed" && <div class="err small">No answer: {m.error}</div>}
-          </div>
-        ))}
-      </div>
-      {pending && <AiBlocked ai={inc.ai} />}
-      <form class="composer" onSubmit={send}>
-        <textarea
-          rows={2}
-          placeholder={pending ? "Wait for the answer…" : "e.g. Is it still happening? What changed before it started?"}
-          value={text}
-          disabled={!!pending}
-          maxLength={4000}
-          onInput={(e) => setText((e.target as HTMLTextAreaElement).value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) send(e);
-          }}
-        />
-        <button type="submit" class="btn primary" disabled={!!pending || sending || !text.trim()}>
-          Ask
-        </button>
-      </form>
-      {error && <div class="err small">{error}</div>}
+      <ChatThread
+        messages={inc.chat}
+        ai={inc.ai}
+        empty={
+          <p class="muted">
+            Ask about this incident: the AI knows its signals, evidence and report, and can check the servers again
+            (read-only).
+          </p>
+        }
+        placeholder="e.g. Is it still happening? What changed before it started?"
+        onSend={(text) => api.ask(inc.id, text)}
+        onSent={reload}
+      />
     </Card>
   );
 }
@@ -359,7 +300,8 @@ export function IncidentPage({ id }: { id: number }) {
       {confirmDelete && (
         <div class="confirm-box danger">
           <p>
-            <b>Delete #{inc.id} for good?</b> Its evidence, report and conversation go with it.
+            <b>Delete #{inc.id} for good?</b> Its evidence, report and chat go with it
+            {inc.conversation ? " (the conversation it was opened from is kept)" : ""}.
             {noise ? " Its alerts open incidents again." : ""}
           </p>
           <div class="actions">
@@ -470,7 +412,8 @@ export function IncidentPage({ id }: { id: number }) {
                 ["Severity", <SeverityBadge severity={inc.severity} />],
                 ["Server", <a href={href.server(inc.server)}>{inc.server}</a>],
                 ["Apps", apps.length ? apps.map((a) => a.name).join(", ") : null],
-                ["Kind", inc.categories.join(", ")],
+                ["Kind", inc.categories.map((c) => (c === "manual" ? "opened by hand" : c)).join(", ")],
+                ["Opened from", inc.conversation ? <a href={href.conversation(inc.conversation.id)}>{inc.conversation.title}</a> : null],
                 ["Opened", <span title={fullTime(inc.opened_at)}>{when(inc.opened_at)}</span>],
                 [resolved ? "Resolved" : "Last signal",
                   resolved ? (

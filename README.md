@@ -75,6 +75,11 @@ You can also ask the AI questions about the incident in a chat.
 Either way, the control plane then watches whether the fix held. The next investigation of the same
 problem is told what was tried and how it went, so a fix that failed isn't offered again as new.
 
+**6. Answers your questions about any server or app.** No incident, and no SSH login, needed. Ask about the
+whole fleet, a server or one app: "why does api restart?", "what fills the disk on web-01?", "how is api set
+up?". The AI looks with read-only tools before it answers, and lists what it checked. When it finds a real
+problem, open an incident from the conversation and the AI investigates it fully.
+
 ## How it works
 
 ```
@@ -165,6 +170,7 @@ without sudo, and troubleshooting.
   it as noise or delete it.
 - **Servers** shows each server's live CPU, memory and disks, and its apps grouped by Compose
   project, with their alert rules and log sources.
+- **Ask the AI** answers questions about any server or app, in conversations that are kept.
 
 **From the command line:**
 
@@ -211,9 +217,10 @@ muted alerts are changed in the UI, per server or per app.
 
 ## Status
 
-Holmes Fleet runs on real servers today (server agent 0.3.1). Slack and email
-notifications, an mTLS transport where SSH isn't allowed, Kubernetes clusters and SSO logins are
-planned.
+Holmes Fleet runs on real servers today (server agent 0.3.1). Next: the AI reads config files and
+checks a server's own network endpoints, and the UI shows a container's details, config and live logs
+directly. Slack and email notifications, an mTLS transport where SSH isn't allowed, Kubernetes clusters
+and SSO logins are planned.
 
 ## Also in this repository: the local assistant
 

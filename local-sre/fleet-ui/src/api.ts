@@ -153,6 +153,31 @@ export interface ChatMessage {
   progress: string | null;
   error: string | null;
   cost: number;
+  /** what the AI looked at to answer (its tool calls) */
+  tool_calls?: { call: string; status: string | null }[];
+}
+
+/** Ask the AI about a server, one of its apps, or the whole fleet (no incident needed). */
+export interface ConversationSummary {
+  id: number;
+  title: string;
+  server: string | null;
+  app: string | null;
+  app_name: string | null;
+  created_by: string;
+  created_at: number;
+  last_at: number;
+  incident_id: number | null;
+  questions?: number;
+  pending?: boolean;
+}
+
+export interface ConversationDetail extends ConversationSummary {
+  incident: Pick<IncidentSummary, "id" | "title" | "status" | "severity" | "investigation" | "resolved_by"> | null;
+  /** Incidents still open about the same server or app (not the one opened from here). */
+  open_here: Pick<IncidentSummary, "id" | "title" | "status" | "severity">[];
+  messages: ChatMessage[];
+  ai: AiStatus;
 }
 
 export interface AiStatus {
@@ -185,6 +210,8 @@ export interface IncidentDetail extends IncidentSummary {
   investigations: Run[];
   report: Run | null;
   chat: ChatMessage[];
+  /** the conversation it was opened from (category "manual") */
+  conversation?: { id: number; title: string } | null;
   ai: AiStatus;
   mutes: Mute[];
   fixes: Fix[];
@@ -440,4 +467,17 @@ export const api = {
   unmuteOne: (server: string, fingerprint: string) =>
     request<{ result: string }>("POST", `/api/servers/${enc(server)}/unmute`, { fingerprint }),
   removeServer: (server: string) => request<{ result: string }>("POST", `/api/servers/${enc(server)}/remove`, {}),
+  conversations: (q: { server?: string; app?: string } = {}) =>
+    request<{ conversations: ConversationSummary[] }>(
+      "GET",
+      "/api/conversations?" + new URLSearchParams(Object.entries(q).filter(([, v]) => v) as [string, string][]).toString(),
+    ),
+  startConversation: (text: string, server?: string | null, app?: string | null) =>
+    request<{ conversation: number }>("POST", "/api/conversations", { text, server: server || null, app: app || null }),
+  conversation: (id: number) => request<ConversationDetail>("GET", `/api/conversations/${id}`),
+  askInConversation: (id: number, text: string) =>
+    request<{ result: string }>("POST", `/api/conversations/${id}/ask`, { text }),
+  openIncident: (id: number, title: string, severity: string, server?: string | null) =>
+    request<{ incident: number }>("POST", `/api/conversations/${id}/incident`, { title, severity, server: server || null }),
+  deleteConversation: (id: number) => request<{ result: string }>("POST", `/api/conversations/${id}/delete`, {}),
 };

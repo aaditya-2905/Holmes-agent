@@ -263,6 +263,10 @@ function AppDetail({ a, s, locked, send }: { a: App; s: ServerDetail; locked: bo
             </Fragment>
           ))}
       </dl>
+      <p class="app-ask">
+        <a href={href.ask({ server: s.name, app: a.id })}>Ask the AI about {a.name}</a>
+        <span class="muted small"> · how it is doing, its errors, how it is set up</span>
+      </p>
       <div class="app-detail-cols">
         <div>
           <AppAlerts a={a} s={s} locked={locked} send={send} />

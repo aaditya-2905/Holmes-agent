@@ -87,7 +87,7 @@ export const SERVER_STATE: Record<string, string> = {
 // ------------------------------------------------------------------ route
 
 export interface Route {
-  page: "incidents" | "incident" | "servers" | "server";
+  page: "incidents" | "incident" | "servers" | "server" | "ask" | "conversation";
   id?: string;
   query: URLSearchParams;
 }
@@ -100,6 +100,8 @@ function parse(): Route {
   if (parts[0] === "incidents" && parts[1]) return { page: "incident", id: parts[1], query };
   if (parts[0] === "servers" && parts[1]) return { page: "server", id: parts[1], query };
   if (parts[0] === "servers") return { page: "servers", query };
+  if (parts[0] === "ask" && parts[1]) return { page: "conversation", id: parts[1], query };
+  if (parts[0] === "ask") return { page: "ask", query };
   return { page: "incidents", query };
 }
 
@@ -124,6 +126,12 @@ export const href = {
   incident: (id: number) => `#/incidents/${id}`,
   servers: () => "#/servers",
   server: (name: string) => `#/servers/${encodeURIComponent(name)}`,
+  /** Ask the AI; with a server (and an app) the new question is about it */
+  ask: (q?: { server?: string | null; app?: string | null }) => {
+    const qs = new URLSearchParams(Object.entries(q ?? {}).filter(([, v]) => v) as [string, string][]).toString();
+    return "#/ask" + (qs ? `?${qs}` : "");
+  },
+  conversation: (id: number) => `#/ask/${id}`,
 };
 
 // -------------------------------------------------------------------- data

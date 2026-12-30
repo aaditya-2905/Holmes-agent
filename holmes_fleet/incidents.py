@@ -54,6 +54,8 @@ CATEGORY = {
     "server_unreachable": "connectivity",
     "watcher_stopped": "monitoring",
 }
+# Opened by an engineer from a conversation (conversations.py): takes no alerts, resolved by people only.
+MANUAL = "manual"
 # Raised by the control plane itself: never investigated automatically, never noise.
 CONTROL_PLANE_RULES = ("server_unreachable", "watcher_stopped")
 NOT_AUTOMATIC = ("connectivity", "monitoring")
@@ -160,9 +162,10 @@ class IncidentEngine:
             return
         subject = [sig["subject_kind"], sig["subject_id"], sig["subject_name"]]
         cat = category(sig["rule"])
+        # one an engineer opened by hand (conversations.py) never takes alerts: they open incidents of their own
         active = db.execute(
-            f"SELECT * FROM incidents WHERE server=? AND status IN ({','.join('?' * len(ACTIVE))}) "
-            "ORDER BY last_signal_at DESC", (sig["server"],) + ACTIVE).fetchall()
+            f"SELECT * FROM incidents WHERE server=? AND status IN ({','.join('?' * len(ACTIVE))}) AND category != ? "
+            "ORDER BY last_signal_at DESC", (sig["server"],) + ACTIVE + (MANUAL,)).fetchall()
 
         if sig["status"] == "resolved":
             inc = next((i for i in active if sig["fingerprint"] in json.loads(i["firing"])), None)
@@ -257,7 +260,9 @@ class IncidentEngine:
     # ------------------------------------------------------ auto-resolve
 
     def _sweep(self, db, now: float, result: EngineResult) -> None:
-        for inc in db.execute("SELECT * FROM incidents WHERE status IN ('open','investigated','acknowledged')"):
+        # one opened from a conversation has nothing that fires and clears: only people resolve it
+        for inc in db.execute("SELECT * FROM incidents WHERE status IN ('open','investigated','acknowledged') "
+                              "AND category != ?", (MANUAL,)):
             if json.loads(inc["firing"]):
                 continue
             quiet = now - inc["last_activity_at"]
@@ -393,7 +398,7 @@ def _alert_names(fingerprints: Sequence[str]) -> str:
 
 
 def mark_noise(store: Store, incident_id: int, by: str, now: Optional[float] = None) -> str:
-    """Resolve it and mute its alerts. Returns noise | missing | connectivity | already."""
+    """Resolve it and mute its alerts. Returns noise | missing | connectivity | nothing | already."""
     now = now or time.time()
     with store.tx() as db:
         inc = db.execute("SELECT * FROM incidents WHERE id=?", (incident_id,)).fetchone()
@@ -403,7 +408,7 @@ def mark_noise(store: Store, incident_id: int, by: str, now: Optional[float] = N
             return "already"
         fingerprints = _fingerprints(db, incident_id)
         if not fingerprints:  # only "server unreachable" or "watcher stopped": never noise
-            return "connectivity"
+            return "nothing" if inc["category"] == MANUAL else "connectivity"  # opened by hand, no alerts in it
         for fp in fingerprints:
             db.execute("INSERT OR REPLACE INTO mutes (server, fingerprint, incident_id, created_by, created_at) "
                        "VALUES (?,?,?,?,?)", (inc["server"], fp, incident_id, by, now))
@@ -475,6 +480,7 @@ def delete(store: Store, incident_ids: Sequence[int]) -> int:
             db.execute("DELETE FROM incident_events WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM investigations WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM chat WHERE incident_id=?", (incident_id,))
+            db.execute("UPDATE conversations SET incident_id=NULL WHERE incident_id=?", (incident_id,))
             db.execute("DELETE FROM mutes WHERE incident_id=?", (incident_id,))  # its alerts open incidents again
             fixes.delete_for(db, [incident_id])
             plans.delete_for(db, [incident_id])

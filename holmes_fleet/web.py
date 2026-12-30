@@ -4,8 +4,8 @@
 
 It serves the page (local-sre/fleet-ui, built) and a JSON API over the same store
 the command line uses. It never connects to the servers and never sees the LLM
-key: an engineer's "investigate" or chat question is a row in the store that the
-investigator picks up, like ``./fleet investigate N``; a rule change or a new
+key: an engineer's "investigate", chat question or conversation (Ask the AI) is a
+row in the store that the investigator picks up, like ``./fleet investigate N``; a rule change or a new
 server is a row the puller carries out (it holds the SSH key, see changes.py).
 
 Security:
@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from holmes_fleet import __version__, changes, chat, fixes, incidents, investigations, plans, users
+from holmes_fleet import __version__, changes, chat, conversations, fixes, incidents, investigations, plans, users
 from holmes_fleet.incidents import ACTIVE
 from holmes_fleet.settings import ChangeError
 from holmes_fleet.store import NAME, SIGNAL_ID, Server, Store, StoreError
@@ -120,6 +120,11 @@ def _loads(text: Optional[str], default: Any) -> Any:
         return json.loads(text) if text else default
     except ValueError:
         return default
+
+
+def _opt_str(value: Any) -> Optional[str]:
+    """A name the page sent, or None: only strings count."""
+    return value[:200] if isinstance(value, str) and value.strip() else None
 
 
 def _server_state(s: Server) -> str:
@@ -278,9 +283,25 @@ def incident_detail(store: Store, incident_id: int) -> Dict[str, Any]:
     out["fix_watch_seconds"] = fixes.WATCH_FOR
     out["plans"] = [plans.plan_json(p) for p in plans.of_incident(store, incident_id)]
     out["approvers"] = users.approvers(store)
-    out["chat"] = [{k: m[k] for k in ("id", "role", "author", "text", "ts", "status", "progress", "error", "cost")}
-                   for m in chat.conversation(store, incident_id)]
+    out["chat"] = [chat.message_json(m) for m in chat.conversation(store, incident_id)]
+    conv = conversations.of_incident(store, incident_id)
+    out["conversation"] = {"id": conv["id"], "title": conv["title"]} if conv is not None else None
     out["mutes"] = [mute_json(m) for m in incidents.mutes(store, incident_id=incident_id)]
+    out["ai"] = ai_status(store)
+    return out
+
+
+def conversation_detail(store: Store, conversation_id: int) -> Dict[str, Any]:
+    conv = conversations.get(store, conversation_id)
+    if conv is None:
+        raise HttpError(404, f"there is no conversation #{conversation_id} (it may have been deleted)")
+    out = conversations.summary_json(conv)
+    inc = incidents.get(store, conv["incident_id"]) if conv["incident_id"] is not None else None
+    out["incident"] = {k: inc[k] for k in ("id", "title", "status", "severity", "investigation", "resolved_by")} \
+        if inc is not None else None
+    out["open_here"] = [{k: r[k] for k in ("id", "title", "status", "severity")}
+                        for r in conversations.same_scope(store, conv)]
+    out["messages"] = [chat.message_json(m) for m in chat.messages_of(store, conversation_id)]
     out["ai"] = ai_status(store)
     return out
 
@@ -531,6 +552,10 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
     ("POST", re.compile(r"^/api/servers/([^/]+)/unmute$"), "unmute_one"),
     ("POST", re.compile(r"^/api/servers/([^/]+)/remove$"), "remove_server"),
     ("GET", re.compile(r"^/api/changes/(\d+)$"), "change"),
+    ("GET", re.compile(r"^/api/conversations$"), "conversations"),
+    ("POST", re.compile(r"^/api/conversations$"), "start_conversation"),
+    ("GET", re.compile(r"^/api/conversations/(\d+)$"), "conversation"),
+    ("POST", re.compile(r"^/api/conversations/(\d+)/(ask|incident|delete)$"), "conversation_action"),
 ]
 
 
@@ -719,6 +744,22 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"plan": plan_id})
         elif name == "plan_decision":
             self._plan_decision(user, int(args[0]), args[1])
+        elif name == "conversations":
+            rows = conversations.listing(store, server=query.get("server") or None, app=query.get("app") or None)
+            self._json(200, {"conversations": [conversations.summary_json(r) for r in rows]})
+        elif name == "start_conversation":
+            body = self._body()
+            try:
+                conversation_id = conversations.start(store, user, str(body.get("text") or ""),
+                                                      server=_opt_str(body.get("server")), app=_opt_str(body.get("app")))
+            except conversations.ConversationError as e:
+                raise HttpError(400, str(e)) from None
+            log.info("%s started conversation #%d", user, conversation_id)
+            self._json(200, {"conversation": conversation_id})
+        elif name == "conversation":
+            self._json(200, conversation_detail(store, int(args[0])))
+        elif name == "conversation_action":
+            self._conversation_action(user, int(args[0]), args[1])
         elif name == "change":
             change = changes.get(store, int(args[0]))
             if change is None:
@@ -768,6 +809,8 @@ class Handler(BaseHTTPRequestHandler):
             if result == "connectivity":
                 raise HttpError(400, "a server that can't be reached, or isn't being watched, is never noise: "
                                      "fix the connection or start the watcher again, or remove the server")
+            if result == "nothing":
+                raise HttpError(400, "this incident was opened by hand and has no alerts to mute: resolve it instead")
         elif action == "unmute":
             result = incidents.unmute(store, incident_id, by=user)
         else:
@@ -858,6 +901,32 @@ class Handler(BaseHTTPRequestHandler):
                 "empty": "type a question", "too long": f"keep it under {chat.MAX_QUESTION} characters"}[result])
         log.info("%s asked about #%d", user, incident_id)
         self._json(200, {"result": result})
+
+    def _conversation_action(self, user: str, conversation_id: int, action: str) -> None:
+        store = self.server.store
+        if conversations.get(store, conversation_id) is None:
+            raise HttpError(404, f"there is no conversation #{conversation_id} (it may have been deleted)")
+        body = self._body()
+        if action == "ask":
+            result = conversations.ask(store, conversation_id, str(body.get("text") or ""), user)
+            if result != "asked":
+                raise HttpError(409 if result == "busy" else 404 if result == "missing" else 400, {
+                    "busy": "wait for the answer to the last question first", "missing": "the conversation was deleted",
+                    "empty": "type a question", "too long": f"keep it under {chat.MAX_QUESTION} characters"}[result])
+            self._json(200, {"result": result})
+        elif action == "incident":
+            try:
+                incident_id = conversations.open_incident(
+                    store, conversation_id, user, str(body.get("title") or ""),
+                    severity=str(body.get("severity") or "medium"), server=_opt_str(body.get("server")))
+            except conversations.ConversationError as e:
+                raise HttpError(409 if "already open" in str(e) else 400, str(e)) from None
+            log.info("%s opened incident #%d from conversation #%d", user, incident_id, conversation_id)
+            self._json(200, {"incident": incident_id})
+        else:
+            conversations.delete(store, [conversation_id])
+            log.info("%s deleted conversation #%d", user, conversation_id)
+            self._json(200, {"result": "deleted"})
 
     # the page ------------------------------------------------------------
 
