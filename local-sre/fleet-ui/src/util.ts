@@ -87,8 +87,12 @@ export const SERVER_STATE: Record<string, string> = {
 // ------------------------------------------------------------------ route
 
 export interface Route {
-  page: "incidents" | "incident" | "servers" | "server" | "ask" | "conversation";
+  page: "incidents" | "incident" | "servers" | "server" | "app" | "ask" | "conversation";
   id?: string;
+  /** a server's tab (overview, apps, system, incidents, settings), or an app's */
+  tab?: string;
+  /** on an app's page: its id */
+  app?: string;
   query: URLSearchParams;
 }
 
@@ -98,7 +102,9 @@ function parse(): Route {
   const query = new URLSearchParams(qs ?? "");
   const parts = path.split("/").filter(Boolean).map(decodeURIComponent);
   if (parts[0] === "incidents" && parts[1]) return { page: "incident", id: parts[1], query };
-  if (parts[0] === "servers" && parts[1]) return { page: "server", id: parts[1], query };
+  if (parts[0] === "servers" && parts[1] && parts[2] === "apps" && parts[3])
+    return { page: "app", id: parts[1], app: parts[3], tab: parts[4], query };
+  if (parts[0] === "servers" && parts[1]) return { page: "server", id: parts[1], tab: parts[2], query };
   if (parts[0] === "servers") return { page: "servers", query };
   if (parts[0] === "ask" && parts[1]) return { page: "conversation", id: parts[1], query };
   if (parts[0] === "ask") return { page: "ask", query };
@@ -108,9 +114,13 @@ function parse(): Route {
 export function useRoute(): Route {
   const [route, setRoute] = useState(parse);
   useEffect(() => {
+    let page = location.hash.split("?")[0];
     const on = () => {
       setRoute(parse());
-      window.scrollTo(0, 0);
+      // a new page starts at the top; a change of filter on the same one (?view=, ?path=) keeps its place
+      const now = location.hash.split("?")[0];
+      if (now !== page) window.scrollTo(0, 0);
+      page = now;
     };
     window.addEventListener("hashchange", on);
     return () => window.removeEventListener("hashchange", on);
@@ -125,7 +135,15 @@ export const href = {
   },
   incident: (id: number) => `#/incidents/${id}`,
   servers: () => "#/servers",
-  server: (name: string) => `#/servers/${encodeURIComponent(name)}`,
+  server: (name: string, tab?: string, q?: Record<string, string | null | undefined>) => {
+    const qs = new URLSearchParams(Object.entries(q ?? {}).filter(([, v]) => v) as [string, string][]).toString();
+    return `#/servers/${encodeURIComponent(name)}` + (tab ? `/${tab}` : "") + (qs ? `?${qs}` : "");
+  },
+  app: (server: string, app: string, tab?: string, q?: Record<string, string | null | undefined>) => {
+    const qs = new URLSearchParams(Object.entries(q ?? {}).filter(([, v]) => v) as [string, string][]).toString();
+    return `#/servers/${encodeURIComponent(server)}/apps/${encodeURIComponent(app)}` + (tab ? `/${tab}` : "") +
+      (qs ? `?${qs}` : "");
+  },
   /** Ask the AI; with a server (and an app) the new question is about it */
   ask: (q?: { server?: string | null; app?: string | null }) => {
     const qs = new URLSearchParams(Object.entries(q ?? {}).filter(([, v]) => v) as [string, string][]).toString();

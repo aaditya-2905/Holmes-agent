@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, type Change, type ServerDetail, type ServerSettings, type ServerSummary } from "../api";
 import { AppsTab, type Send } from "../components/Apps";
+import { SYSTEM_VIEWS, SystemTab, type SystemView } from "../components/System";
 import { Ago, Card, Command, Dot, Facts, IncidentListHead, IncidentRow, Menu, MenuItem, Notice, PageHeader, Spinner, Stat, Tabs, type Tone } from "../components/bits";
 import { Overview } from "../components/Overview";
 import { ServerRules, ruleLabel } from "../components/Rules";
 import { Meter, limit, olderAgent, serverIssues } from "../components/Usage";
 import { SERVER_STATE, href, size, usePoll, useTick, when } from "../util";
 
-function serverTone(s: Pick<ServerSummary, "state" | "watcher">): Tone {
+export function serverTone(s: Pick<ServerSummary, "state" | "watcher">): Tone {
   if (s.state === "new") return "idle";
   if (s.state !== "ok") return "bad";
   return s.watcher && s.watcher !== "running" ? "warn" : "ok";
@@ -249,7 +250,9 @@ function ServerRow({ s, now, latest }: { s: ServerSummary; now: number; latest: 
         </>
       ) : (
         <td colSpan={3} class="muted small">
-          {s.state === "new" ? "Not pulled yet" : s.agent_version ? `Update the agent (${s.agent_version}) to see usage` : "–"}
+          {s.state === "new" ? "Not pulled yet"
+            : s.watcher && s.watcher !== "running" ? "No usage: the agent's watcher isn't running"
+            : old ? `Update the agent (${s.agent_version}) to see usage` : "No usage reported yet"}
         </td>
       )}
       <td class="num">{s.apps}</td>
@@ -354,7 +357,7 @@ export function ServersPage({ cmd, startHint }: { cmd: string; startHint: string
 // ------------------------------------------------------------------ one server
 
 /** Why the settings can't be changed from here, or null. */
-function lockReason(s: ServerDetail): string | null {
+export function lockReason(s: ServerDetail): string | null {
   const st = s.settings;
   if (!st) return `${s.name}'s alert rules show up here after its next pull.`;
   if (st.error) return `The config file on ${s.name} is not valid, so it can't be changed from here: ${st.error}. Fix ${st.path} on the server.`;
@@ -414,11 +417,23 @@ function RemoveServer({ name, onCancel }: { name: string; onCancel: () => void }
   );
 }
 
-type ServerTab = "overview" | "apps" | "incidents" | "rules" | "agent";
+type ServerTab = "overview" | "apps" | "system" | "incidents" | "settings";
+const SERVER_TABS: ServerTab[] = ["overview", "apps", "system", "incidents", "settings"];
+/** links from before the tabs were merged */
+const OLD_TABS: Record<string, ServerTab> = { rules: "settings", agent: "settings" };
 
-export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string; startHint: string }) {
+export function ServerPage({ name, tab: given, query, cmd, startHint }: {
+  name: string;
+  tab?: string;
+  query: URLSearchParams;
+  cmd: string;
+  startHint: string;
+}) {
   const now = useTick();
-  const [tab, setTab] = useState<ServerTab>("overview");
+  const tab: ServerTab = SERVER_TABS.includes(given as ServerTab) ? (given as ServerTab) : OLD_TABS[given ?? ""] ?? "overview";
+  const setTab = (t: ServerTab) => (location.hash = href.server(name, t === "overview" ? undefined : t));
+  const view = query.get("view");
+  const systemView: SystemView = SYSTEM_VIEWS.some(([v]) => v === view) ? (view as SystemView) : "processes";
   const [removing, setRemoving] = useState(false);
   const [unmuting, setUnmuting] = useState<string | null>(null);
   const [unmuteError, setUnmuteError] = useState<string | null>(null);
@@ -494,7 +509,7 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
             Ask the AI
           </a>
           <Menu>
-            <MenuItem onClick={() => setTab("agent")} hint="what it can see, the pinned host key">
+            <MenuItem onClick={() => setTab("settings")} hint="what it can see, the pinned host key">
               Agent and connection
             </MenuItem>
             <MenuItem danger onClick={() => setRemoving(true)} hint="incidents and evidence are kept">
@@ -546,17 +561,19 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
         tabs={[
           { id: "overview", label: "Overview", alert: issues.length > 0 },
           { id: "apps", label: "Apps", count: ownApps },
+          { id: "system", label: "System" },
           { id: "incidents", label: "Incidents", count: openIncidents || null, alert: openIncidents > 0 },
-          { id: "rules", label: "Alert rules", count: (changedRules + changedApps + s.mutes.length) || null },
-          { id: "agent", label: "Agent", alert: missing.length > 0 },
+          { id: "settings", label: "Settings", count: (changedRules + changedApps + s.mutes.length) || null, alert: missing.length > 0 },
         ]}
       />
 
       {tab === "overview" && (
-        <Overview s={s} now={now} cmd={cmd} onApps={() => setTab("apps")} onIncidents={() => setTab("incidents")} />
+        <Overview s={s} now={now} cmd={cmd} />
       )}
 
-      {tab === "apps" && <AppsTab s={s} locked={editLocked} send={send} />}
+      {tab === "apps" && <AppsTab s={s} />}
+
+      {tab === "system" && <SystemTab s={s} view={systemView} query={query} />}
 
       {tab === "incidents" && (
         <Card
@@ -577,9 +594,22 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
         </Card>
       )}
 
-      {tab === "rules" && (
+      {tab === "settings" && (
         <>
+          <div class="jump" role="navigation" aria-label="Settings sections">
+            {([
+              ["set-rules", "Alert rules"],
+              ...(s.mutes.length ? [["set-mutes", `Muted alerts (${s.mutes.length})`]] : []),
+              ...(s.changes.length ? [["set-changes", `Changes (${s.changes.length})`]] : []),
+              ["set-agent", missing.length ? `Agent (${missing.length} to grant)` : "Agent and connection"],
+            ] as [string, string][]).map(([id, label]) => (
+              <button key={id} type="button" class="chip" onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" })}>
+                {label}
+              </button>
+            ))}
+          </div>
           {locked && <Notice kind="warn">{locked}</Notice>}
+          <div id="set-rules" class="anchor" />
           <Card
             flush
             title="Alert rules"
@@ -596,9 +626,10 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
             <p class="muted small card-foot">
               {s.settings?.at && <>As {s.name} reported them {when(s.settings.at)}. </>}
               {!locked &&
-                `Changes go to ${s.name}, which checks them again; its agent uses them within one check (10 s). To change a rule for one app only, or to stop watching an app, select the app under Apps.`}
+                `Changes go to ${s.name}, which checks them again; its agent uses them within one check (10 s). To change a rule for one app only, or to stop watching an app, open the app under Apps.`}
             </p>
           </Card>
+          {s.mutes.length > 0 && <div id="set-mutes" class="anchor" />}
           {s.mutes.length > 0 && (
             <Card flush title={`Muted alerts (${s.mutes.length})`} actions={<span class="muted small">marked as noise: recorded, but they open no incident</span>}>
               <table class="table">
@@ -642,16 +673,13 @@ export function ServerPage({ name, cmd, startHint }: { name: string; cmd: string
               </table>
             </Card>
           )}
+          {s.changes.length > 0 && <div id="set-changes" class="anchor" />}
           {s.changes.length > 0 && (
             <Card title={`Changes made from here (${s.changes.length})`}>
               <Changes changes={s.changes} now={now} />
             </Card>
           )}
-        </>
-      )}
-
-      {tab === "agent" && (
-        <>
+          <h2 id="set-agent" class="section-title anchor">Agent and connection</h2>
           {missing.length > 0 && (
             <Card title={`What the agent can't see (${missing.length})`} class="card-warn">
               <p class="muted small">Grant these on the server to get fuller evidence. Nothing here needs root at run time.</p>

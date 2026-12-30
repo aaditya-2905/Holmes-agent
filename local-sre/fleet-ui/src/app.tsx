@@ -1,10 +1,11 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, whenLoggedOut, type Overview } from "./api";
+import { api, whenLoggedOut, type Overview, type ServerSummary } from "./api";
 import { Command, Dot, Notice, Spinner } from "./components/bits";
 import { AskPage, ConversationPage } from "./pages/Ask";
 import { IncidentPage } from "./pages/Incident";
 import { IncidentsPage } from "./pages/Incidents";
-import { ServerPage, ServersPage } from "./pages/Servers";
+import { AppPage } from "./pages/AppPage";
+import { ServerPage, ServersPage, serverTone } from "./pages/Servers";
 import { ago, href, money, usePoll, useRoute } from "./util";
 
 function Login({ onDone }: { onDone: (user: string) => void }) {
@@ -148,7 +149,7 @@ export function App() {
 
 function Shell({ user, route, onLogout }: { user: string; route: ReturnType<typeof useRoute>; onLogout: () => void }) {
   const { data: o, error } = usePoll(() => api.overview(), 15000, []);
-  const { data: servers } = usePoll(() => api.servers(), 60000, []);
+  const { data: servers } = usePoll(() => api.servers(), 20000, []);
   const serverNames = servers?.servers.map((s) => s.name) ?? [];
   const logout = async () => {
     try {
@@ -158,7 +159,7 @@ function Shell({ user, route, onLogout }: { user: string; route: ReturnType<type
     }
   };
   const onIncidents = route.page === "incidents" || route.page === "incident";
-  const onServers = route.page === "servers" || route.page === "server";
+  const onServers = route.page === "servers" || route.page === "server" || route.page === "app";
   const onAsk = route.page === "ask" || route.page === "conversation";
   const hot = o ? o.incidents.critical + o.incidents.high > 0 : false;
   return (
@@ -190,6 +191,9 @@ function Shell({ user, route, onLogout }: { user: string; route: ReturnType<type
             <span class="nav-label">Ask the AI</span>
           </a>
         </nav>
+        {servers && servers.servers.length > 0 && (
+          <SideServers servers={servers.servers} current={route.page === "server" || route.page === "app" ? route.id : undefined} />
+        )}
         <div class="side-foot">
           <SystemStatus o={o} />
           <div class="side-user">
@@ -210,10 +214,31 @@ function Shell({ user, route, onLogout }: { user: string; route: ReturnType<type
           {route.page === "servers" && <ServersPage cmd={o?.cmd ?? "./fleet"} startHint={o?.puller.start_hint ?? "./fleet start"} />}
           {route.page === "ask" && <AskPage query={route.query} servers={serverNames} />}
           {route.page === "conversation" && <ConversationPage key={route.id} id={Number(route.id)} servers={serverNames} />}
-          {route.page === "server" && <ServerPage key={route.id} name={route.id!} cmd={o?.cmd ?? "./fleet"} startHint={o?.puller.start_hint ?? "./fleet start"} />}
+          {route.page === "server" && (
+            <ServerPage key={route.id} name={route.id!} tab={route.tab} query={route.query} cmd={o?.cmd ?? "./fleet"}
+              startHint={o?.puller.start_hint ?? "./fleet start"} />
+          )}
+          {route.page === "app" && <AppPage key={`${route.id}/${route.app}`} server={route.id!} appId={route.app!} tab={route.tab} query={route.query} />}
         </div>
       </main>
     </div>
+  );
+}
+
+/** Every server, one click away: its state and its open incidents. */
+function SideServers({ servers, current }: { servers: ServerSummary[]; current?: string }) {
+  return (
+    <nav class="side-servers" aria-label="Servers">
+      <div class="side-section">Servers</div>
+      {servers.map((s) => (
+        <a key={s.name} href={href.server(s.name)} class={s.name === current ? "on" : ""}
+          aria-current={s.name === current ? "page" : undefined} title={s.address}>
+          <Dot tone={serverTone(s)} />
+          <span class="nav-label">{s.name}</span>
+          {s.open_incidents > 0 && <span class="nav-count hot" title="open incidents">{s.open_incidents}</span>}
+        </a>
+      ))}
+    </nav>
   );
 }
 

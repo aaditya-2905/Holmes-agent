@@ -221,9 +221,10 @@ muted alerts are changed in the UI, per server or per app.
 
 ## Status
 
-Holmes Fleet runs on real servers today (server agent 0.4.0). Next: the UI shows a container's
-details, config and live logs directly, without asking the AI. Slack and email notifications, an mTLS transport where SSH isn't allowed, Kubernetes clusters
-and SSO logins are planned.
+Holmes Fleet runs on real servers today (server agent 0.5.0). The UI shows each server's processes,
+ports, disks, services, journal and files, and each app's setup, live logs and files, without asking the AI
+and without an SSH login. Slack and email notifications, an mTLS transport where SSH isn't allowed,
+Kubernetes clusters and SSO logins are planned.
 
 ## Also in this repository: the local assistant
 

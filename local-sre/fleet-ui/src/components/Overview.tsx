@@ -21,13 +21,43 @@ function UpdateHint({ s, cmd }: { s: ServerDetail; cmd: string }) {
   );
 }
 
-export function Overview({ s, now, cmd, onApps, onIncidents }: {
-  s: ServerDetail;
-  now: number;
-  cmd: string;
-  onApps: () => void;
-  onIncidents: () => void;
-}) {
+/** The server's local file systems as its watcher last reported them. */
+export function DiskTable({ s }: { s: ServerDetail }) {
+  const u = s.usage;
+  const st = s.settings;
+  if (!u) return <p class="muted card-pad">Comes with the updated agent.</p>;
+  if (u.disks.length === 0) return <p class="muted card-pad">No local disks found.</p>;
+  return (
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Mount</th>
+          <th>Used</th>
+          <th class="num">Free</th>
+        </tr>
+      </thead>
+      <tbody>
+        {u.disks.map((d) => (
+          <tr key={d.mount}>
+            <td>
+              <span class="row-title mono-text">{d.mount}</span>
+              <div class="muted small">
+                {d.device} · {d.fstype}
+              </div>
+            </td>
+            <td class="meter-cell">
+              <Meter value={d.used_pct} at={limit("disk_space", st)} stale={u.stale}
+                note={d.inodes_used_pct != null && d.inodes_used_pct >= 50 ? `inodes ${pct(d.inodes_used_pct)}` : undefined} />
+            </td>
+            <td class="num">{size(d.free_bytes)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+export function Overview({ s, now, cmd }: { s: ServerDetail; now: number; cmd: string }) {
   const u = s.usage;
   const st = s.settings;
   const old = olderAgent(s.agent_version, s.agent_latest);
@@ -49,9 +79,9 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
 
   return (
     <>
-      {!u && s.state === "ok" && (
+      {!u && s.state === "ok" && old && (
         <Notice kind="info">
-          {old ? `${s.name} runs agent ${s.agent_version}; ${s.agent_latest} adds` : "Update the agent for"} live CPU, memory and
+          {`${s.name} runs agent ${s.agent_version}; ${s.agent_latest} adds`} live CPU, memory and
           disk use, per-app CPU and the last hour's trend. <UpdateHint s={s} cmd={cmd} />
         </Notice>
       )}
@@ -87,9 +117,7 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
           flush
           title="Busiest apps"
           actions={
-            <button type="button" class="link" onClick={onApps}>
-              All {apps.length} apps →
-            </button>
+            <a href={href.server(s.name, "apps")}>All {apps.length} apps →</a>
           }
         >
           {busiest.length === 0 ? (
@@ -105,9 +133,9 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
               </thead>
               <tbody>
                 {busiest.map((a) => (
-                  <tr key={a.id}>
+                  <tr key={a.id} class="clickable" onClick={() => (location.hash = href.app(s.name, a.id))}>
                     <td>
-                      <span class="row-title">{a.name}</span>
+                      <a class="row-title" href={href.app(s.name, a.id)}>{a.name}</a>
                       {!isUp(a.state) && <span class="warn-text small"> · {a.state}</span>}
                       {a.project && <div class="muted small">{a.project}</div>}
                     </td>
@@ -125,9 +153,7 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
           title={open.length ? `Open incidents (${open.length})` : "Recent incidents"}
           actions={
             s.incidents.length > 0 ? (
-              <button type="button" class="link" onClick={onIncidents}>
-                All →
-              </button>
+              <a href={href.server(s.name, "incidents")}>All →</a>
             ) : undefined
           }
         >
@@ -156,39 +182,8 @@ export function Overview({ s, now, cmd, onApps, onIncidents }: {
 
         </div>
         <div class="overview-side">
-        <Card flush title="Disks" actions={u?.disks.length ? <span class="muted small">local file systems</span> : undefined}>
-          {!u ? (
-            <p class="muted card-pad">Comes with the updated agent.</p>
-          ) : u.disks.length === 0 ? (
-            <p class="muted card-pad">No local disks found.</p>
-          ) : (
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>Mount</th>
-                  <th>Used</th>
-                  <th class="num">Free</th>
-                </tr>
-              </thead>
-              <tbody>
-                {u.disks.map((d) => (
-                  <tr key={d.mount}>
-                    <td>
-                      <span class="row-title mono-text">{d.mount}</span>
-                      <div class="muted small">
-                        {d.device} · {d.fstype}
-                      </div>
-                    </td>
-                    <td class="meter-cell">
-                      <Meter value={d.used_pct} at={limit("disk_space", st)} stale={stale}
-                        note={d.inodes_used_pct != null && d.inodes_used_pct >= 50 ? `inodes ${pct(d.inodes_used_pct)}` : undefined} />
-                    </td>
-                    <td class="num">{size(d.free_bytes)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+        <Card flush title="Disks" actions={<a href={href.server(s.name, "system", { view: "disks" })}>What takes the space →</a>}>
+          <DiskTable s={s} />
         </Card>
 
         <Card title="System">

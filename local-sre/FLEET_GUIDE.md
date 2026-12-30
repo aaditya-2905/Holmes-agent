@@ -168,15 +168,38 @@ by status, severity, server and app, and search. Open an incident to see:
 You can also **Acknowledge** an incident (someone is on it), **Resolve** it, **Investigate** it
 again, mark it as noise, or delete it with its evidence.
 
-**Servers** shows each server's state and live CPU, memory and fullest disk. Each server's page
-has:
+**Servers** shows each server's state and live CPU, memory and fullest disk; every server is also
+in the sidebar, with its open incidents. Each server's page has:
 
 - **Overview**: figures, the last hour, disks, the busiest apps, open incidents and system facts;
-- **Apps**: grouped by Compose project, with search and "needs a look". Select an app for its log
-  sources and its own rules;
+- **Apps**: grouped by Compose project, with search and "needs a look". Select an app to open its
+  page;
+- **System**: what you would otherwise SSH in for (see **See it yourself** below);
 - **Incidents**: this server's incidents;
-- **Alert rules**: the server's rules, the apps with their own rules, and muted alerts;
-- **Agent**: its version, what it can't see and how to grant it, and which apps the AI may restart.
+- **Settings**: the server's alert rules, muted alerts, the changes made from the UI, and the agent:
+  its version, what it can't see and how to grant it, and which apps the AI may restart.
+
+Each **app's page** has its overview (CPU, memory, restarts, and the container's setup or the
+service's status), **Logs**, **Files** (a container's own files, or a service's unit file and the
+config files it names), **Alerts and logs** (its own rules and log sources) and **Incidents**.
+
+**See it yourself.** Without asking the AI, and without logging in to the server:
+
+| Where | What |
+|---|---|
+| System → Processes | the busiest processes by CPU or memory; select one for its whole command line; **Live** reads again every 5 s |
+| System → Ports | what listens, on which addresses, and which process; select a port for who is connected and to check it from the server itself (open? what does it answer over HTTP or HTTPS? its certificate) |
+| System → Disks | every file system; **What takes the space**, folder by folder; Docker's disk use (largest images, volumes and containers, what nothing uses) |
+| System → Services, Timers | services and their state (select one for its page), failed units, scheduled jobs and when they last and next run |
+| System → Journal | the system journal or kernel messages, by service, level and time, searched on the server; **Live** |
+| System → Files | configuration under `/etc` and the app folders: browse, read with line numbers and search, find a file by name |
+| An app → Overview | a container's image, command, working folder, user, health checks, restart policy, limits, ports, mounts (open them) and environment variable *names* |
+| An app → Logs | its logs as they come (**Live**, every 5 s): filter by text or regular expression, errors only, wrap |
+| An app → Files | the files inside its container (agent 0.5.0), or its unit file and the config files it names |
+
+Everything is read by the agent, under the same rules as for the AI (the table in section 6):
+secrets are masked, credential files are refused, and nothing can be changed. A view that needs a
+newer agent says so, with the command to update it.
 
 **How incidents behave:**
 
@@ -240,14 +263,16 @@ newer; older agents have the first two only):
 
 | | What | Never |
 |---|---|---|
-| Apps and the host | apps and their state, logs, a container's setup (image, limits, mounts, ports, health), memory, disks, processes, the journal, kernel messages, failed units, timers, installed package versions | a container's environment variables |
+| Apps and the host | apps and their state, logs, a container's setup (image, limits, mounts, ports, health, environment variable names), memory, disks, processes, the journal, kernel messages, failed units, timers, installed package versions, Docker's disk use | a container's environment variable values |
+| Inside containers (agent 0.5.0) | the container's own files, by the same rules as configuration below: a folder listing, or a file with line numbers, secrets masked | `/proc`, `/sys`, `/dev`, `/run/secrets`, and the files refused below |
 | Configuration | files under `/etc`, `/opt`, `/srv`, `/home`, `/var/lib`, `/var/www`, `/usr/local`, `/tmp`, `/var/log`: nginx, systemd units with their drop-ins, compose files, an app's config. Shown with line numbers, secrets masked (`password=`, tokens, keys, `user:pass@` in URLs) | `/etc/shadow`, sudoers, SSH keys, TLS private keys, `.env` files, kubeconfigs, VPN and Wi-Fi secrets, data dumps (`.sql`, `.csv`, `.db`) |
 | Network, from the server itself | listening ports and their processes, connections to a port and from where, routes, whether a port is open, what a web page on the server answers (status, timings, headers), the TLS certificate a port presents and when it expires | another host or the internet: checks connect only to the server's own addresses, and only to a port a process on the server listens on; names aren't resolved, redirects aren't followed, and a check stops after 10 s |
 
 The agent never runs as root, so it can only read files its user can read. If the AI says a file is not readable,
 and you want it to read it, make it readable by the agent's group, for example
-`sudo chgrp holmes /opt/shop/config.yml && sudo chmod g+r /opt/shop/config.yml`. A file inside a container can't be
-read; one mounted from the server (the container's mounts list them) can, at its path on the server.
+`sudo chgrp holmes /opt/shop/config.yml && sudo chmod g+r /opt/shop/config.yml`. Files inside a container are read
+through the Docker gateway (agent 0.5.0); with an older agent, read one mounted from the server (the container's
+mounts list them) at its path on the server.
 
 ## 7. The AI investigation
 
@@ -376,7 +401,8 @@ The servers need no change, because the SSH key moves with the backup.
 
 - the control plane: `git pull`, then `./fleet start`. Data is migrated automatically;
 - the agents: `./fleet install NAME you@HOST` once per server. The UI flags agents older than the
-  control plane expects.
+  control plane expects. It asks for sudo on the server when the Docker gateway changes too, as it
+  does from agent 0.5.0 (files inside containers, environment variable names, Docker's disk use).
 
 **Removing:**
 
@@ -406,7 +432,8 @@ The servers need no change, because the SSH key moves with the backup.
 | There's no **Let the AI do it** button | Nobody can approve yet (the page says so: `./fleet user approver NAME`), the incident is resolved, or a fix is already recorded for this report |
 | A restart step is refused | That app isn't in the server's allowed list (the **Agent** tab shows the list), or it was restarted less than 5 minutes ago. For services, the server needs polkit 0.106+ |
 | An agent is flagged as old | `./fleet install NAME you@HOST` |
-| The AI says a tool "needs holmes-node 0.4.0" | That server's agent is older: `./fleet install NAME you@HOST` |
+| The AI or a page says something "needs holmes-node 0.4.0" (or 0.5.0) | That server's agent is older: `./fleet install NAME you@HOST` |
+| "The Docker gateway on this server is older than its agent" | Run `./fleet install NAME you@HOST` again: it updates the gateway too, and asks for sudo on the server once |
 | The AI says a file isn't readable | The agent's user can't read it. Make it readable by the agent's group (section 6), or leave it private |
 | Containers show as "redis-server (1a0006948fd9)" | The Docker gateway isn't set up: run `./fleet install` again, without `--no-docker-gateway` |
 | `./fleet start` fails because port 8090 is taken | `FLEET_UI_PORT=9000 ./fleet start` |

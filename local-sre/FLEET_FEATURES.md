@@ -167,8 +167,8 @@ The engineer finds out what they need about any server or app without logging in
 | More for the AI: systemd timers, installed package versions, listening ports with their process | ✅ 3k |
 | Network checks on the server itself: is a port open, what a web page answers (status, timings, headers, start of the body), the certificate a port presents and its expiry, connections to a port by the other end, routes. Own addresses only, names never resolved, redirects never followed | ✅ 3k |
 | A clear message when a server's agent is too old for a tool, so the AI uses the others and says to update it | ✅ 3k |
-| Through the Docker gateway (needs root on each server to update it): environment variable names, files inside a container, Docker disk use | 📋 later |
-| See it yourself, without the AI: a container's details, its config files, a live log viewer with search, a server's processes, ports, disks, services and timers | 📋 3l |
+| Through the Docker gateway (needs sudo on each server once to update it): environment variable names (never values), files inside a container, Docker disk use | ✅ 3k+ (agent 0.5.0) |
+| See it yourself, without the AI: a container's details, its config files, a live log viewer with search, a server's processes, ports, disks, services and timers | ✅ 3l |
 
 ### 9. UI (control plane)
 
@@ -186,7 +186,10 @@ The engineer finds out what they need about any server or app without logging in
 | Mark as noise: the incident is resolved and its alerts stop opening incidents (still recorded, counted; undo any time) | ✅ |
 | Edit rules for a server and per app, stop watching an app, edit log sources; who changed what is listed | ✅ |
 | Add a server (compare its host key fingerprint first) and remove one | ✅ |
-| Each server's Agent tab: version, what it can't see and how to grant it, which apps the AI may restart | ✅ |
+| Each server's **System** tab: processes (live, sort, filter), ports (who is connected, local checks), disks (what takes the space, Docker's disk use), services, timers, the journal (unit, level, search, live), files (browse, read, find) | ✅ 3l |
+| A page per app: its setup (image, command, limits, ports, mounts, health, environment variable names) or the service's status; live logs with search and errors only; its files, or its unit file and the config files it names; its alerts, log sources and incidents | ✅ 3l |
+| Every server in the sidebar with its state and open incidents; pages, tabs and views in the address (Back and links work) | ✅ 3l |
+| Each server's **Settings** tab: alert rules, muted alerts, changes made from the UI, the agent's version, what it can't see and how to grant it, which apps the AI may restart | ✅ |
 | Works with the keyboard; follows the system's light or dark setting; works on a phone | ✅ |
 | Overview: open incidents, incidents per day, noisiest apps, time to resolve | 💤 |
 

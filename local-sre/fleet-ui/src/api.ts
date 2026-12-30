@@ -393,6 +393,40 @@ export interface EvidenceContent {
   signal_ts?: number;
 }
 
+/** A look at a server, run by the puller through the agent (holmes_fleet/looks.py). */
+export interface LogSourceText {
+  source: number;
+  kind: string;
+  ref: string;
+  via: string;
+  readable: boolean;
+  text?: string;
+  note?: string;
+}
+
+export interface LookResult {
+  command?: string | null;
+  exit_code?: number | null;
+  output?: string;
+  /** rows, where the output has a known shape (processes, ports, folders, files...) */
+  parsed?: any;
+  /** logs: what each source holds */
+  sources?: LogSourceText[];
+}
+
+export interface Look {
+  id: number;
+  server: string;
+  tool: string;
+  args: Record<string, unknown>;
+  requested_by: string;
+  requested_at: number;
+  status: "waiting" | "running" | "done" | "failed";
+  error: string | null;
+  done_at: number | null;
+  result: LookResult | null;
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -480,4 +514,13 @@ export const api = {
   openIncident: (id: number, title: string, severity: string, server?: string | null) =>
     request<{ incident: number }>("POST", `/api/conversations/${id}/incident`, { title, severity, server: server || null }),
   deleteConversation: (id: number) => request<{ result: string }>("POST", `/api/conversations/${id}/delete`, {}),
+  /** Look at a server (processes, a file, an app's logs...): queued for the puller, then waited for. */
+  look: async (server: string, tool: string, args: Record<string, unknown> = {}): Promise<Look> => {
+    const { look } = await request<{ look: number }>("POST", `/api/servers/${enc(server)}/look`, { tool, args });
+    for (let i = 0; i < 10; i++) {
+      const found = await request<Look>("GET", `/api/looks/${look}?wait=1`);
+      if (found.status === "done" || found.status === "failed") return found;
+    }
+    throw new ApiError(504, "the server didn't answer within a few minutes; is the puller running?");
+  },
 };
